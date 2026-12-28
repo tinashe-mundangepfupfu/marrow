@@ -427,6 +427,81 @@ static CURLcode marrow_configure_easy(
     return rc;
 }
 
+/* ============================ Idle Connections ============================ */
+
+/* An easy handle keeps its live connections across curl_easy_reset, so parking handles avoids a TCP
+   and TLS handshake for each request. A handle is only reused for the same CA, client certificate,
+   private key and TLS flags: a connection authenticated as one identity never serves another. */
+#define MARROW_TLS_MAX_IDLE 8
+
+typedef struct {
+    CURL *easy;
+    uint64_t identity;
+} marrow_tls_idle_t;
+
+static pthread_mutex_t g_marrow_idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static marrow_tls_idle_t g_marrow_idle[MARROW_TLS_MAX_IDLE];
+static size_t g_marrow_idle_len = 0;
+
+static uint64_t marrow_hash(uint64_t h, const void *data, size_t len) {
+    const uint8_t *bytes = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h = (h ^ bytes[i]) * 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t marrow_tls_identity(
+    const uint8_t *ca_ptr, size_t ca_len,
+    const uint8_t *cert_ptr, size_t cert_len,
+    const uint8_t *key_ptr, size_t key_len,
+    uint32_t flags
+) {
+    size_t lens[3] = { ca_len, cert_len, key_len };
+    uint64_t h = marrow_hash(14695981039346656037ULL, lens, sizeof(lens));
+    h = marrow_hash(h, ca_ptr, ca_len);
+    h = marrow_hash(h, cert_ptr, cert_len);
+    h = marrow_hash(h, key_ptr, key_len);
+    return marrow_hash(h, &flags, sizeof(flags));
+}
+
+static CURL *marrow_easy_acquire(uint64_t identity) {
+    CURL *easy = NULL;
+    pthread_mutex_lock(&g_marrow_idle_lock);
+    for (size_t i = g_marrow_idle_len; i > 0; i--) {
+        if (g_marrow_idle[i - 1].identity == identity) {
+            easy = g_marrow_idle[i - 1].easy;
+            g_marrow_idle[i - 1] = g_marrow_idle[--g_marrow_idle_len];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_marrow_idle_lock);
+    return easy != NULL ? easy : curl_easy_init();
+}
+
+/* Parks a healthy handle. Evicts another when full so rotated credentials do not pin the pool. */
+static void marrow_easy_release(CURL *easy, uint64_t identity, bool healthy) {
+    CURL *evicted = easy;
+    if (healthy) {
+        /* Drops every option, including pointers into the finished request and copied key material. */
+        curl_easy_reset(easy);
+        pthread_mutex_lock(&g_marrow_idle_lock);
+        if (g_marrow_idle_len < MARROW_TLS_MAX_IDLE) {
+            evicted = NULL;
+        } else {
+            evicted = g_marrow_idle[0].easy;
+            g_marrow_idle[0] = g_marrow_idle[--g_marrow_idle_len];
+        }
+        g_marrow_idle[g_marrow_idle_len].easy = easy;
+        g_marrow_idle[g_marrow_idle_len].identity = identity;
+        g_marrow_idle_len++;
+        pthread_mutex_unlock(&g_marrow_idle_lock);
+    }
+    if (evicted != NULL) {
+        curl_easy_cleanup(evicted);
+    }
+}
+
 /* ========================== One-Shot Request API ========================== */
 
 typedef struct {
@@ -465,7 +540,9 @@ uint64_t marrow_tls_request(
     marrow_header_state_init(&resp->hdr);
     marrow_buf_init(&resp->body);
 
-    CURL *easy = curl_easy_init();
+    uint64_t identity = marrow_tls_identity(
+        ca_ptr, ca_len, cert_ptr, cert_len, key_ptr, key_len, flags);
+    CURL *easy = marrow_easy_acquire(identity);
     if (easy == NULL) {
         resp->curl_code = (int32_t)CURLE_FAILED_INIT;
         snprintf(resp->errbuf, sizeof(resp->errbuf), "curl_easy_init failed");
@@ -511,7 +588,7 @@ uint64_t marrow_tls_request(
         snprintf(resp->errbuf, sizeof(resp->errbuf), "%s", curl_easy_strerror(rc));
     }
 
-    curl_easy_cleanup(easy);
+    marrow_easy_release(easy, identity, rc == CURLE_OK);
     if (req_headers != NULL) {
         curl_slist_free_all(req_headers);
     }
