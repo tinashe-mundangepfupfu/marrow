@@ -1,0 +1,19 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: marrow-cronjob
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: ghcr.io/tinashe-mundangepfupfu/charts
+    chart: marrow-cronjob
+    targetRevision: "0.3.0"
+    helm:
+      skipCrds: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: marrow-system
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true

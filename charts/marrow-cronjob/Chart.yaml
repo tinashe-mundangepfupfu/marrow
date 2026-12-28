@@ -1,0 +1,7 @@
+apiVersion: v2
+name: marrow-cronjob
+description: Marrow reference CronJob controller for batch.example.io
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+home: https://github.com/tinashe-mundangepfupfu/marrow

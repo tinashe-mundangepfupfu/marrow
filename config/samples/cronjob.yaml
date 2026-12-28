@@ -1,0 +1,9 @@
+apiVersion: batch.example.io/v1
+kind: CronJob
+metadata:
+  name: hello
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  jobImage: busybox:1.37.0
+  jobCommand: ["echo", "Hello from Marrow"]
