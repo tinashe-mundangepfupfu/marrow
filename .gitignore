@@ -9,3 +9,7 @@
 .idea/
 *.swp
 *~
+
+# Local operator builds and distribution bundles
+/bin/
+/dist/
