@@ -99,6 +99,59 @@ YAML
     k patch "$crd/tick" --type=merge -p '{"spec":{"suspend":true}}'
     k wait --for=jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'=Suspended "$crd/tick" --timeout=45s
 }
+# Poll a command until it succeeds, for conditions that kubectl wait cannot express.
+eventually() {
+    local limit=$1 deadline=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        (( SECONDS < deadline )) || { echo "Timed out after ${limit}s: $*" >&2; return 1; }
+        sleep 1
+    done
+}
+blocked_job_count() { k get jobs.batch -l cronjob=blocked -o name | wc -l | tr -d ' '; }
+more_blocked_jobs_than() { (( $(blocked_job_count) > $1 )); }
+failure_logged() { [[ "$(k logs "deployment/$name")" == *'reconcile failed'*"$ns/blocked"*'exceeded quota'* ]]; }
+lease_holder() { k get lease "$name-leader" -o jsonpath='{.spec.holderIdentity}' 2>/dev/null; }
+lease_held_by_other_than() {
+    local holder
+    holder=$(lease_holder) && [[ -n "$holder" && "$holder" != "$1" ]]
+}
+check_recovery() {
+    local before leader
+    echo 'Testing recovery from a rejected write without another event'
+    k create quota block-jobs --hard=count/jobs.batch=0
+    k wait --for=jsonpath='{.status.hard}' quota/block-jobs --timeout=30s
+    k create -f - <<YAML
+apiVersion: batch.example.io/v1
+kind: CronJob
+metadata: {name: blocked}
+spec:
+  schedule: "* * * * *"
+  jobImage: "$IMG"
+  jobCommand: ["/bin/true"]
+YAML
+    eventually 90 failure_logged
+    [[ "$(blocked_job_count)" == 0 ]]
+    k delete quota block-jobs
+    eventually 60 more_blocked_jobs_than 0
+
+    echo 'Testing leader election and takeover after a crash'
+    k create role "$name-leases" --verb=get,create,update --resource=leases.coordination.k8s.io
+    k create rolebinding "$name-leases" --role="$name-leases" --serviceaccount="$ns:$name"
+    k patch deployment "$name" --type=json \
+        -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--leader-elect"}]'
+    k rollout status "deployment/$name" --timeout=120s
+    eventually 30 lease_held_by_other_than ''
+    leader=$(lease_holder)
+    k get "pod/$leader" -o name
+    before=$(blocked_job_count)
+    k delete "pod/$leader" --grace-period=0 --force
+    eventually 60 lease_held_by_other_than "$leader"
+    k rollout status "deployment/$name" --timeout=60s
+    eventually 90 more_blocked_jobs_than "$before"
+    # The manager must be running to process the finalizer.
+    k delete "$crd/blocked" --timeout=60s
+}
 check_retained() {
     local resource
     k get "crd/$crd" "$crd/tick" "namespace/$ns" -o name
@@ -115,6 +168,7 @@ if [[ $1 == installer ]]; then
     kubectl apply -f dist/install.yaml
     kubectl apply -f dist/install.yaml
     check_operator
+    check_recovery
     scripts/bundle.sh --uninstall | kubectl delete --timeout=90s -f -
     check_retained
 
