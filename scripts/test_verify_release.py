@@ -81,6 +81,10 @@ class ReleaseGate(unittest.TestCase):
             with self.subTest(field=field), patch.dict(self.checks[0], {field: value}):
                 self.assertRaisesRegex(SystemExit, "do not match", self.verify)
 
+    def test_ubuntu_alone_is_sufficient(self):
+        self.assertEqual(gate["JOBS"], {"Build, Test, Lint & Audit (ubuntu-24.04)"})
+        self.verify()
+
     def test_signed_matching_merge(self):
         self.verify()
 
