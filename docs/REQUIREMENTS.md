@@ -302,3 +302,7 @@ The release candidate at `444ada1` supersedes the first v0.2 measurements at `03
 The workspace passed `blood check`, `blood lint`, all 183 default tests and 128 VM tests across eight pure packages. Both binaries built, all six doctor checks passed, and the two public signature scans found no external type leaks. Linux CPU parsing has fixture coverage. Live collection ran on macOS.
 
 AC-605 exercises the real reconciler with a five-minute virtual horizon for periodic apply timers after injected faults stop. Timers due at the boundary still execute. Retries and finalizer cleanup remain subject to the normal convergence step limit. The default verification configuration continues to drain every timer.
+
+### 6.5 v0.3 deployment and distribution
+
+See the [acceptance criteria and evidence](DEPLOYMENT_REQUIREMENTS.md) and [operator installation guide](DEPLOYMENT.md). Release validation includes separate local kind, hosted CI and registry checks.
