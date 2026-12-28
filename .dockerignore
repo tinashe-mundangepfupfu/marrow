@@ -1,0 +1,8 @@
+**
+!workspace.blood
+!package.lock
+!pkg/**/*.blood
+!cmd/**/*.blood
+!examples/**/*.blood
+!pkg/kube_ffitls/c/*.c
+!pkg/kube_ffitls/c/*.h
