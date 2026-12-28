@@ -35,6 +35,12 @@ make undeploy
 
 Remove custom resources while their manager can still process finalizers. Undeploy preserves the CRD, custom resources and namespace. Only when the entire local cluster is disposable, remove it with `kind delete cluster --name marrow-dev`. Deleting the CRD directly would destroy these resources across all namespaces.
 
+## Failures and leader election
+
+Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `marrow_reconcile_total{result="error"}` counts them. A cleared quota, permission or conflict needs no restart.
+
+The manifests run one replica without leader election. To enable it, add `--leader-elect` and grant `get`, `create` and `update` on `leases` in `coordination.k8s.io`. A candidate waits for one full lease duration, 15 seconds by default, after it last saw the lease change. Standby replicas report not ready, so do not wait for a rollout of more than one replica.
+
 ## Iterate and distribute
 
 - Run `make install CONTEXT=kind-marrow-dev` for just the CRD. Run `make run CONTEXT=kind-marrow-dev NAMESPACE=default` for a host process using your credentials. Use a supported kubeconfig and stop any other manager watching that namespace.

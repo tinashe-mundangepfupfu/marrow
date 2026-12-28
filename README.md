@@ -132,6 +132,8 @@ test "CronJobReconciler checks all five invariants" {
 }
 ```
 
+A failed reconcile is requeued with backoff and logged, whatever the error. Return `Error.permanent` when a retry cannot help. The harness never sends an extra event after an injected fault, so a controller that drops a key fails verification.
+
 The [verification harness](pkg/verify) checks idempotency, convergence, finalizer termination, orphaned children and conflict safety within the configured bounds. When a check fails, it shrinks the sequence of events and returns a replay token (`mv1_…`).
 
 ## Run the CronJob manager
@@ -162,7 +164,7 @@ This builds the Linux image, loads it directly into kind and checks both the Kus
 
 ## Benchmarks
 
-The [v0.2 benchmark](docs/benchmark-report-v0.2.html) ran 50 CronJobs on a local `kind` cluster. Marrow and Go passed all nine functional checks over direct mTLS. Marrow used less memory in steady state, while Go brought the 50 CronJobs to Ready sooner.
+The [v0.2 benchmark](docs/benchmark-report-v0.2.html) ran 50 CronJobs on a local `kind` cluster. Marrow and Go passed all nine functional checks over direct mTLS. Marrow used less memory in steady state. Go brought the 50 CronJobs to Ready sooner and had a lower mean reconcile time. Bold marks the better result between Marrow v0.2 and Go.
 
 ![Animated benchmark comparing Marrow and Go memory and readiness, then Marrow v0.1 and v0.2 API requests and idle reconciles](docs/assets/marrow-benchmarks.gif)
 
@@ -171,8 +173,8 @@ Individual charts · [Marrow vs Go](docs/assets/marrow-vs-go.gif) · [API reques
 | Measurement | Marrow v0.2 | Go | Marrow v0.1 |
 |:--|--:|--:|--:|
 | Steady memory | **14.95 MiB** | 48.58 MiB | 8.25 MiB |
-| Time to 50 ready | **512.90 ms** | 307.90 ms | 2,738.60 ms |
-| Mean reconcile time | **5.07 ms** | 1.11 ms | 12.30 ms |
+| Time to 50 ready | 512.90 ms | **307.90 ms** | 2,738.60 ms |
+| Mean reconcile time | 5.07 ms | **1.11 ms** | 12.30 ms |
 
 The v0.1 column is a historical baseline. The v0.2 run recorded **202 API requests** across the workload, including two initial lists and four watch opens. Neither Marrow v0.2 nor Go wrote to the API during the 20-second quiet window.
 
