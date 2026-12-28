@@ -303,7 +303,9 @@ pub struct QuiescentReport {
     pub reports: Vec<ReconcileReport>,
 }
 
-priv fn build_finalizers_merge_patch(finalizers: Vec<str>) -> str {
+/// Merge patches replace the whole finalizer list, so `resource_version` makes the API server
+/// reject the write when another controller changed the object after it was read.
+priv fn build_finalizers_merge_patch(finalizers: Vec<str>, resource_version: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("metadata")
@@ -314,6 +316,9 @@ priv fn build_finalizers_merge_patch(finalizers: Vec<str>) -> str {
         w.str(finalizers[i])
     }
     w.end_array()
+    if !resource_version.is_empty() {
+        w.field_str("resourceVersion", resource_version)
+    }
     w.end_object()
     w.end_object()
     w.finish()
@@ -374,7 +379,7 @@ priv fn reconcile_one_in_arena<T: marrow.kube.Resource + std.Json>(
                                         next_fins.push(meta.finalizers[i].clone())
                                     }
                                 }
-                                let patch_body = build_finalizers_merge_patch(next_fins)
+                                let patch_body = build_finalizers_merge_patch(next_fins, meta.resource_version)
                                 let _ = marrow.kube.Api.patch(
                                     gvr,
                                     eff_ns,
@@ -411,7 +416,7 @@ priv fn reconcile_one_in_arena<T: marrow.kube.Resource + std.Json>(
                     next_fins.push(meta.finalizers[i].clone())
                 }
                 next_fins.push(fin.clone())
-                let patch_body = build_finalizers_merge_patch(next_fins)
+                let patch_body = build_finalizers_merge_patch(next_fins, meta.resource_version)
                 let _ = marrow.kube.Api.patch(
                     gvr,
                     eff_ns,
@@ -598,6 +603,23 @@ priv fn resolve_ticket_from_report(
     metrics.set_workqueue_depth(controller_name, queue.len())
 }
 
+/// Resolves the ticket of a failed reconcile. Shared by `step_once` and `worker_loop` so the
+/// verification harness exercises the same policy as a live operator.
+priv fn resolve_ticket_from_error(
+    move ticket: WorkTicket<marrow.core.NamespacedName>,
+    err: Error,
+    metrics: MetricsRegistry,
+    controller_name: str,
+    queue: WorkQueue<marrow.core.NamespacedName>,
+) needs { std.sys.Clock } {
+    if err.should_requeue() {
+        WorkTicket.requeue(move ticket)
+    } else {
+        WorkTicket.ack(move ticket)
+    }
+    metrics.set_workqueue_depth(controller_name, queue.len())
+}
+
 /// Pops one immediately ready `WorkTicket` via `try_pop()`, runs the typestate lifecycle,
 /// resolves the ticket accurately (requeuing on retryable errors), and returns the report.
 pub fn Controller.step_once<T: marrow.kube.Resource + std.Json>(
@@ -616,12 +638,7 @@ pub fn Controller.step_once<T: marrow.kube.Resource + std.Json>(
             .Some(move report)
         }
         .Err(err) => {
-            if err.is_retryable() {
-                WorkTicket.requeue(move ticket)
-            } else {
-                WorkTicket.ack(move ticket)
-            }
-            ctrl.metrics.set_workqueue_depth(ctrl.cfg.name, ctrl.workqueue.len())
+            resolve_ticket_from_error(move ticket, err, ctrl.metrics, ctrl.cfg.name, ctrl.workqueue)
             fail err
         }
     }
@@ -683,7 +700,7 @@ priv fn worker_loop<T: marrow.kube.Resource + std.Json>(
     queue: WorkQueue<marrow.core.NamespacedName>,
     metrics: MetricsRegistry,
     cancel: std.tasks.CancelToken,
-) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks } {
+) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks, std.Log } {
     while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
         let ticket_opt = queue.pop()
         let .Some(ticket) = move ticket_opt else {
@@ -712,12 +729,13 @@ priv fn worker_loop<T: marrow.kube.Resource + std.Json>(
                     _ => "error"
                 }
                 metrics.inc_reconcile(cfg.name, err_label)
-                if err.is_retryable() {
-                    WorkTicket.requeue(move ticket)
-                } else {
-                    WorkTicket.ack(move ticket)
-                }
-                metrics.set_workqueue_depth(cfg.name, queue.len())
+                std.Log.warn("reconcile failed", [
+                    std.log.Field.Str("controller", cfg.name),
+                    std.log.Field.Str("key", key.to_key()),
+                    std.log.Field.Bool("requeue", err.should_requeue()),
+                    std.log.Field.Str("error", std.text.show(err)),
+                ])
+                resolve_ticket_from_error(move ticket, err, metrics, cfg.name, queue)
             }
         }
     }
@@ -728,7 +746,7 @@ priv fn worker_loop<T: marrow.kube.Resource + std.Json>(
 pub fn Controller.run_workers<T: marrow.kube.Resource + std.Json>(
     ctrl: Controller<T>,
     cancel: std.tasks.CancelToken,
-) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks } {
+) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let workers = if ctrl.cfg.concurrency == 0 { 1u64 } else { ctrl.cfg.concurrency }
     scope {
         let cancel_watcher = fork {

@@ -17,7 +17,7 @@ test "Lease JSON camelCase round-trip and LeaseConfig.validate" {
     lease.spec.holder_identity = .Some("pod-a")
     lease.spec.lease_duration_seconds = .Some(15u64)
     lease.spec.acquire_time = .Some("2026-05-01T10:00:00Z")
-    lease.spec.renew_time = .Some("2026-05-01T10:00:02Z")
+    lease.spec.renew_time = .Some("2026-05-01T10:00:02.000000Z")
     lease.spec.lease_transitions = .Some(2u64)
 
     let encoded = std.json.encode(lease)
@@ -26,7 +26,7 @@ test "Lease JSON camelCase round-trip and LeaseConfig.validate" {
     assert encoded.contains("\"holderIdentity\":\"pod-a\"")
     assert encoded.contains("\"leaseDurationSeconds\":15")
     assert encoded.contains("\"acquireTime\":\"2026-05-01T10:00:00Z\"")
-    assert encoded.contains("\"renewTime\":\"2026-05-01T10:00:02Z\"")
+    assert encoded.contains("\"renewTime\":\"2026-05-01T10:00:02.000000Z\"")
     assert encoded.contains("\"leaseTransitions\":2")
 
     let decoded = std.json.decode<Lease>(encoded)?
@@ -57,9 +57,11 @@ test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflic
         let cfg_b = LeaseConfig.new("default", "ctrl-lock", "pod-b").with_timings(10, 6, 2)
 
         provide { marrow.kube.Api.Memory(cluster) } {
+            let seen_a = LeaseObservation.new()
+            let seen_b = LeaseObservation.new()
             // 1-7. Full acquire, contention, renew, expiry takeover, invalidation, and release
             {
-                let opt_a = LeaseGuard.try_acquire(cfg_a, 100u64)?
+                let opt_a = LeaseGuard.try_acquire(cfg_a, mut seen_a, 100u64, 100u64)?
                 let .Some(guard_a) = move opt_a else { assert false; return }
 
                 // 1. Pod A acquires on empty cluster at t = 100s
@@ -74,7 +76,7 @@ test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflic
                     assert !rv1.is_empty()
 
                     // 2. Pod B is blocked while unexpired (t = 105s < 100 + 10)
-                    let opt_b_blocked = LeaseGuard.try_acquire(cfg_b, 105u64)?
+                    let opt_b_blocked = LeaseGuard.try_acquire(cfg_b, mut seen_b, 105u64, 105u64)?
                     let b_blocked_none = opt_b_blocked is .None
                     if move opt_b_blocked is .Some(gb) {
                         LeaseGuard.release(move gb)
@@ -88,15 +90,15 @@ test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflic
                     assert guard_a.is_valid()
 
                     // 4. Still blocked at t = 113s (< 104 + 10)
-                    let opt_b_still = LeaseGuard.try_acquire(cfg_b, 113u64)?
+                    let opt_b_still = LeaseGuard.try_acquire(cfg_b, mut seen_b, 113u64, 113u64)?
                     let b_still_none = opt_b_still is .None
                     if move opt_b_still is .Some(gb) {
                         LeaseGuard.release(move gb)
                     }
                     assert b_still_none
 
-                    // 5. After expiry (t = 114s >= 104 + 10), Pod B takes over and transitions increments!
-                    let opt_b = LeaseGuard.try_acquire(cfg_b, 114u64)?
+                    // 5. Pod B first saw the renewed lease at t = 113s, so it takes over 10s later.
+                    let opt_b = LeaseGuard.try_acquire(cfg_b, mut seen_b, 123u64, 123u64)?
                     let .Some(guard_b) = move opt_b else { assert false; return }
                     defer LeaseGuard.release(move guard_b)
                     assert guard_b.holder() == "pod-b"
@@ -104,7 +106,7 @@ test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflic
                     assert guard_b.is_valid()
 
                     // 6. Pod A's next renew detects external takeover -> returns false & marks invalid!
-                    let a_renewed = guard_a.renew(115u64)?
+                    let a_renewed = guard_a.renew(124u64)?
                     assert !a_renewed
                     assert !guard_a.is_valid()
                 }
@@ -114,7 +116,7 @@ test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflic
                 assert stored_released.spec.holder_identity is .None
             }
 
-            let opt_a2 = LeaseGuard.try_acquire(cfg_a, 116u64)?
+            let opt_a2 = LeaseGuard.try_acquire(cfg_a, mut seen_a, 125u64, 125u64)?
             let .Some(guard_a2) = move opt_a2 else { assert false; return }
             defer LeaseGuard.release(move guard_a2)
             assert guard_a2.holder() == "pod-a"
@@ -127,7 +129,8 @@ test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflic
             marrow.kube.Api.Memory(cluster),
             marrow.kube.Api.Faults(conflict_on_update),
         } {
-            let opt_c = LeaseGuard.try_acquire(cfg_c, 200u64)?
+            let seen_c = LeaseObservation.new()
+            let opt_c = LeaseGuard.try_acquire(cfg_c, mut seen_c, 200u64, 200u64)?
             let .Some(guard_c) = move opt_c else { assert false; return }
             defer LeaseGuard.release(move guard_c)
             assert guard_c.is_valid()
@@ -348,6 +351,7 @@ test "run_controller coordinates Informer, Controller workers, and LeaseGuard" {
             marrow.kube.Api.Memory(cluster),
             EventRecorder.Memory(events),
             WidgetReconcileHandler(hstate),
+            std.Log.Null,
         } {
             defer Informer.close(move inf)
             scope {

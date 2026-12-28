@@ -349,7 +349,7 @@ priv fn run_controller_single<
     probes: marrow.ctrl.ProbeRegistry,
     metrics: marrow.ctrl.MetricsRegistry,
     cancel: std.tasks.CancelToken,
-) needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { marrow.ctrl.Error } {
+) needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Log } fails { marrow.ctrl.Error } {
     let cfg = runtime.cfg
     let server_url = runtime.cluster_cfg.server_url
     let run_err: Option<marrow.ctrl.Error> = .None
@@ -478,7 +478,7 @@ priv fn run_controller_with_child<
     probes: marrow.ctrl.ProbeRegistry,
     metrics: marrow.ctrl.MetricsRegistry,
     cancel: std.tasks.CancelToken,
-) needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { marrow.ctrl.Error } {
+) needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Log } fails { marrow.ctrl.Error } {
     let cfg = runtime.cfg
     let server_url = runtime.cluster_cfg.server_url
     let run_err: Option<marrow.ctrl.Error> = .None
@@ -799,9 +799,11 @@ pub fn run_runtime<
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { marrow.ctrl.Error } {
-    run_probes_and_signals(runtime) { mgr_cfg, p, m, cancel =>
-        try run_controller_single<T>(mgr_cfg, runtime, should_resync, p, m, cancel)
-    }?
+    provide { StderrLog } {
+        run_probes_and_signals(runtime) { mgr_cfg, p, m, cancel =>
+            try run_controller_single<T>(mgr_cfg, runtime, should_resync, p, m, cancel)
+        }?
+    }
 }
 
 /// Runs a production parent-and-owned-child operator using an initialized `OperatorRuntime` and
@@ -830,9 +832,11 @@ pub fn run_runtime_with_child<
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { marrow.ctrl.Error } {
-    run_probes_and_signals(runtime) { mgr_cfg, p, m, cancel =>
-        try run_controller_with_child<T, C>(mgr_cfg, runtime, should_resync, p, m, cancel)
-    }?
+    provide { StderrLog } {
+        run_probes_and_signals(runtime) { mgr_cfg, p, m, cancel =>
+            try run_controller_with_child<T, C>(mgr_cfg, runtime, should_resync, p, m, cancel)
+        }?
+    }
 }
 
 /// Runs a complete production single-resource operator for `T`, wiring `BloodHttp`, `Api.Live`,

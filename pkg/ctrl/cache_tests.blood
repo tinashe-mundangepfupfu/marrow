@@ -427,6 +427,7 @@ test "IMP-01 Controller.run_workers honors per-CR RequeueAfter delays without dr
         provide {
             marrow.kube.Api.Memory(cluster),
             PerCrRequeueHandler(tracker),
+            std.Log.Null,
         } {
             let cancel_src = std.tasks.CancelSource.new()
             defer cancel_src.close()

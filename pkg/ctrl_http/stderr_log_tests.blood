@@ -1,0 +1,11 @@
+namespace marrow.ctrl.http
+
+test "Log lines quote text so an error message cannot forge another record" {
+    let line = format_log_line("2026-12-28T23:27:00Z", .Warn, "reconcile failed", [
+        std.log.Field.Str("error", "first\nsecond \"quoted\""),
+        std.log.Field.Bool("requeue", true),
+        std.log.Field.Uint("attempt", 2u64),
+        std.log.Field.Int("delta", -3),
+    ])
+    assert line == "2026-12-28T23:27:00Z warn reconcile failed error=\"first\\nsecond \\\"quoted\\\"\" requeue=true attempt=2 delta=-3"
+}

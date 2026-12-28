@@ -6,9 +6,68 @@ priv struct RawCacheScope {
     ns: str,
 }
 
+/// Number of deletions remembered per resource type to reject late writes of deleted objects.
+priv const MAX_TOMBSTONES: u64 = 1024
+
+priv struct RawCacheTombstone {
+    key: marrow.core.NamespacedName,
+    rv: u64,
+}
+
 priv struct RawCacheBucket {
     items: Map<marrow.core.NamespacedName, str>,
     last_rv: str,
+    tombstones: Vec<RawCacheTombstone>,
+}
+
+priv fn raw_cache_bucket_new() -> RawCacheBucket {
+    RawCacheBucket {
+        items: Map.new<marrow.core.NamespacedName, str>(),
+        last_rv: "",
+        tombstones: [],
+    }
+}
+
+/// Parses a `resourceVersion` for ordering. Unparseable versions are never treated as stale.
+priv fn parse_rv(rv: str) -> Option<u64> {
+    try std.num.parse_u64(rv)
+}
+
+priv fn cached_rv(raw: str) -> Option<u64> {
+    let .Ok(m) = try marrow.core.peek_meta(raw) else { return .None }
+    parse_rv(m.resource_version_view(raw).to_owned())
+}
+
+/// Returns `true` when `rv` predates the cached object or a remembered deletion of `key`.
+/// Write responses and watch events race, so arrival order does not imply version order.
+priv fn is_stale_write(bucket: RawCacheBucket, key: marrow.core.NamespacedName, rv: str) -> bool {
+    let .Some(incoming) = parse_rv(rv) else { return false }
+    if bucket.items.lookup(key) is .Some(existing) {
+        if cached_rv(existing) is .Some(current) { return incoming < current }
+        return false
+    }
+    for i in 0..bucket.tombstones.len() {
+        if bucket.tombstones[i].key == key && incoming <= bucket.tombstones[i].rv { return true }
+    }
+    false
+}
+
+priv fn record_tombstone(mut bucket: RawCacheBucket, key: marrow.core.NamespacedName, rv: u64) {
+    let start = if bucket.tombstones.len() >= MAX_TOMBSTONES { MAX_TOMBSTONES / 2 } else { 0u64 }
+    let next: Vec<RawCacheTombstone> = []
+    let deleted_at = rv
+    for i in 0..bucket.tombstones.len() {
+        if bucket.tombstones[i].key == key {
+            deleted_at = std.num.max<u64>(deleted_at, bucket.tombstones[i].rv)
+        } else if i >= start {
+            next.push(RawCacheTombstone {
+                key: bucket.tombstones[i].key.clone(),
+                rv: bucket.tombstones[i].rv,
+            })
+        }
+    }
+    next.push(RawCacheTombstone { key: key.clone(), rv: deleted_at })
+    bucket.tombstones = move next
 }
 
 priv struct RawCacheState {
@@ -137,10 +196,7 @@ priv fn raw_cache_set_rv(c: RawCache, gvr: marrow.core.Gvr, rv: str) {
         return
     }
     c.state.with_mutex { mut st =>
-        let bucket = st.by_gvr.remove(gvr) ?? RawCacheBucket {
-            items: Map.new<marrow.core.NamespacedName, str>(),
-            last_rv: "",
-        }
+        let bucket = st.by_gvr.remove(gvr) ?? raw_cache_bucket_new()
         bucket.last_rv = rv.clone()
         st.by_gvr.insert(gvr.clone(), move bucket)
     }
@@ -304,6 +360,7 @@ pub fn RawCache.replace_all(
         st.by_gvr.insert(gvr.clone(), RawCacheBucket {
             items: move next_items,
             last_rv: move eff_rv,
+            tombstones: [],
         })
         let _ = st.synced_scopes.insert(RawCacheScope {
             gvr: gvr.clone(),
@@ -313,6 +370,7 @@ pub fn RawCache.replace_all(
 }
 
 /// Inserts or updates the cached raw JSON object at `(gvr, key)` and updates `rv` if non-empty.
+/// Ignores versions older than the cached object or its most recent deletion.
 pub fn RawCache.upsert(
     c: RawCache,
     gvr: marrow.core.Gvr,
@@ -321,13 +379,12 @@ pub fn RawCache.upsert(
     rv: str,
 ) {
     c.state.with_mutex { mut st =>
-        let bucket = st.by_gvr.remove(gvr) ?? RawCacheBucket {
-            items: Map.new<marrow.core.NamespacedName, str>(),
-            last_rv: "",
-        }
-        bucket.items.insert(key.clone(), raw_json.clone())
-        if !rv.is_empty() {
-            bucket.last_rv = rv.clone()
+        let bucket = st.by_gvr.remove(gvr) ?? raw_cache_bucket_new()
+        if !is_stale_write(bucket, key, rv) {
+            bucket.items.insert(key.clone(), raw_json.clone())
+            if !rv.is_empty() {
+                bucket.last_rv = rv.clone()
+            }
         }
         st.by_gvr.insert(gvr.clone(), move bucket)
     }
@@ -342,6 +399,11 @@ pub fn RawCache.delete(
 ) {
     c.state.with_mutex { mut st =>
         if st.by_gvr.remove(gvr) is .Some(bucket) {
+            let deleted_at = parse_rv(rv)
+            if bucket.items.lookup(key) is .Some(existing) {
+                if deleted_at is .None { deleted_at = cached_rv(existing) }
+            }
+            if deleted_at is .Some(at) { record_tombstone(mut bucket, key, at) }
             let _ = bucket.items.remove(key)
             if !rv.is_empty() {
                 bucket.last_rv = rv.clone()

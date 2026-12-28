@@ -493,6 +493,43 @@ priv fn record_and_broadcast(
     }
 }
 
+/// Returns `true` when `raw` parses as `metav1.MicroTime`, which requires exactly six fractional
+/// digits. The API server rejects plain RFC 3339 seconds.
+priv fn is_micro_time(raw: str) -> bool {
+    if raw.len() < 27 || raw.byte(19) != '.' { return false }
+    for i in 20..26 {
+        if raw.byte(i) < '0' || raw.byte(i) > '9' { return false }
+    }
+    let zone = raw.byte(26)
+    (zone == 'Z' || zone == '+' || zone == '-') && (try std.time.parse_rfc3339(raw)).is_ok()
+}
+
+/// Applies the API server's `coordination.k8s.io` `Lease` checks so invalid leases fail in tests.
+priv fn validate_builtin_object(gvr: marrow.core.Gvr, doc: JsonVal, res_label: str) fails { Error } {
+    if gvr.group != "coordination.k8s.io" || gvr.resource != "leases" { return }
+    let .Some(spec) = json_obj_get_cloned(doc, "spec") else { return }
+    let time_fields = ["acquireTime", "renewTime"]
+    for i in 0..time_fields.len {
+        if json_obj_get_cloned(spec, time_fields[i]) is .Some(value) {
+            let valid = match value {
+                .Null => true
+                .Str(raw) => is_micro_time(raw)
+                _ => false
+            }
+            if !valid {
+                fail Error.Status(marrow.core.StatusError.from_http_status(400, "Lease spec.${time_fields[i]} must be a MicroTime with six fractional digits"))
+            }
+        }
+    }
+    if json_obj_get_cloned(spec, "leaseDurationSeconds") is .Some(.Num(raw)) {
+        let seconds: Option<i64> = try std.num.parse_i64(raw)
+        if seconds is .Some(n) {
+            if n > 0 { return }
+        }
+        fail Error.Status(marrow.core.StatusError.invalid(res_label, "spec.leaseDurationSeconds must be greater than 0"))
+    }
+}
+
 priv fn validate_no_new_finalizers_when_deleting(
     old_meta: marrow.core.ObjectMeta,
     new_meta: marrow.core.ObjectMeta,
@@ -775,6 +812,7 @@ priv fn mem_create_locked(
         ))
     }
 
+    validate_builtin_object(gvr, doc, res_label)?
     let rv = bump_rv(mut st)
     let uid = allocate_uid(mut st)
     meta.ns = eff_ns.clone()
@@ -977,6 +1015,7 @@ priv fn finalize_non_status_mutation(
     let res_label = format_resource_label(gvr, ns, name)
     let new_meta = parse_doc_meta(new_doc)?
     validate_no_new_finalizers_when_deleting(old_meta, new_meta, res_label)?
+    validate_builtin_object(gvr, new_doc, res_label)?
 
     // Preserve immutable identity & lifecycle fields.
     new_meta.name = name.clone()

@@ -112,6 +112,10 @@ priv fn harness_fault_to_error(kind: marrow.kube.FaultKind, op: marrow.kube.ApiO
                 .Some(retry_after_seconds),
             ),
         )
+        .Forbidden403 => marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(
+            403,
+            "injected 403 Forbidden fault on ${std.text.show(op)}",
+        ))
         .ServiceUnavailable503 { retry_after_seconds } => marrow.kube.Error.Status(
             marrow.core.StatusError.service_unavailable(
                 "injected 503 ServiceUnavailable fault on ${std.text.show(op)}",
@@ -755,7 +759,7 @@ priv fn fair_quiesce<T: marrow.kube.Resource + std.Json>(
             }
             .Err(err) => {
                 steps += 1
-                if !err.is_retryable() && !err.is_conflict() {
+                if !err.should_requeue() {
                     return .Some(std.text.show(err))
                 }
             }
@@ -807,6 +811,10 @@ priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + s
     let ctrl = marrow.ctrl.Controller.new<T>(ctrl_cfg)
     defer marrow.ctrl.Controller.close(move ctrl)
 
+    // The informer's initial LIST delivers one event. After that, only cluster changes enqueue the
+    // key: a failed reconcile must be retried by the controller itself.
+    ctrl.enqueue(spec.key)
+
     // 1. Execute every action in the trace deterministically.
     for i in 0..actions.len {
         let act = actions[i]
@@ -815,7 +823,7 @@ priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + s
                 ctrl.enqueue(spec.key)
                 let step_res = try ctrl.step_once()
                 if step_res is .Err(err) {
-                    if !err.is_retryable() && !err.is_conflict() && !err.is_gone() && !err.is_not_found() {
+                    if !err.should_requeue() {
                         fatal_err = .Some(std.text.show(err))
                     }
                 }
@@ -823,13 +831,13 @@ priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + s
             .DuplicateDelivery => {
                 let r1 = try ctrl.reconcile_key(spec.key)
                 if r1 is .Err(err) {
-                    if !err.is_retryable() && !err.is_conflict() && !err.is_gone() && !err.is_not_found() {
+                    if !err.should_requeue() {
                         fatal_err = .Some(std.text.show(err))
                     }
                 }
                 let r2 = try ctrl.reconcile_key(spec.key)
                 if r2 is .Err(err) {
-                    if !err.is_retryable() && !err.is_conflict() && !err.is_gone() && !err.is_not_found() {
+                    if !err.should_requeue() {
                         fatal_err = .Some(std.text.show(err))
                     }
                 }
@@ -901,42 +909,42 @@ priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + s
                     .on_op(.PatchStatus, 1, .Conflict409)
                     .on_op(.UpdateStatus, 1, .Conflict409)
                     .on_op(.Apply, 1, .Conflict409)
+                ctrl.enqueue(spec.key)
                 HarnessControl.arm_faults(plan)
-                let res = try ctrl.reconcile_key(spec.key)
+                let res = try ctrl.step_once()
                 HarnessControl.disarm_faults()
                 if res is .Err(err) {
-                    if !err.is_retryable() && !err.is_conflict() && !err.is_not_found() {
+                    if !err.should_requeue() {
                         fatal_err = .Some(std.text.show(err))
                     }
                 }
-                ctrl.enqueue(spec.key)
             }
             .InjectGone410 => {
                 let plan = marrow.kube.FaultPlan.new()
                     .on_op(.Get, 1, .Gone410)
                     .on_op(.List, 1, .Gone410)
+                ctrl.enqueue(spec.key)
                 HarnessControl.arm_faults(plan)
-                let res = try ctrl.reconcile_key(spec.key)
+                let res = try ctrl.step_once()
                 HarnessControl.disarm_faults()
                 if res is .Err(err) {
-                    if !err.is_retryable() && !err.is_gone() && !err.is_not_found() {
+                    if !err.should_requeue() {
                         fatal_err = .Some(std.text.show(err))
                     }
                 }
-                ctrl.enqueue(spec.key)
             }
             .InjectTransient503 => {
                 let plan = marrow.kube.FaultPlan.new()
                     .on_op(.Any, 1, .ServiceUnavailable503 { retry_after_seconds: .Some(1) })
+                ctrl.enqueue(spec.key)
                 HarnessControl.arm_faults(plan)
-                let res = try ctrl.reconcile_key(spec.key)
+                let res = try ctrl.step_once()
                 HarnessControl.disarm_faults()
                 if res is .Err(err) {
-                    if !err.is_retryable() && !err.is_not_found() {
+                    if !err.should_requeue() {
                         fatal_err = .Some(std.text.show(err))
                     }
                 }
-                ctrl.enqueue(spec.key)
             }
             .AdvanceClockMs(delta_ms) => {
                 std.sys.Clock.TestControl.advance(std.time.millis(delta_ms.to_i64()))
@@ -946,7 +954,6 @@ priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + s
     }
 
     // 2. Fair quiescing phase after all actions and injected faults cease.
-    ctrl.enqueue(spec.key)
     let quiesce_err = fair_quiesce<T>(ctrl, config.max_quiesce_steps, config.periodic_horizon, spec.key)
     if quiesce_err is .Some(qerr) {
         // Check spec corruption before reporting generic convergence failure.
@@ -1464,6 +1471,12 @@ priv fn build_canonical_scenarios(spec: ModelSpec, config: Config) -> Vec<Vec<Ac
         ])
     }
     scenarios.push([Action.InjectConflict409, Action.Reconcile])
+    // A fault as the last action proves that recovery needs no further event. The second reconcile
+    // of an object with a finalizer reaches its child and status writes.
+    scenarios.push([Action.InjectConflict409])
+    scenarios.push([Action.Reconcile, Action.InjectConflict409])
+    scenarios.push([Action.InjectTransient503])
+    scenarios.push([Action.Reconcile, Action.InjectTransient503])
     if effective_child_gvr(spec, config).is_some() {
         scenarios.push([
             Action.Reconcile,
