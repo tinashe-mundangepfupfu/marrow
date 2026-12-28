@@ -139,7 +139,7 @@ jobs:
 
           "$RUNNER_TEMP/marrow-ci" verify --engine vm --target pkg/cron
           smoke_dir="$(mktemp -d)"
-          trap 'rm -rf "$smoke_dir" "$RUNNER_TEMP/marrow-ci"' EXIT
+          trap 'rm -rf "$smoke_dir"' EXIT
           "$RUNNER_TEMP/marrow-ci" init --domain example.io --name smoke-op --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind CronJob --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create webhook --group batch --version v1 --kind CronJob --defaulting --validating --dir "$smoke_dir"
@@ -169,3 +169,27 @@ jobs:
             exit 1
           fi
           grep -F 'requires an HTTPS server' <<< "$output"
+
+      - name: Install checked kind and Helm binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d "$RUNNER_TEMP/deploy.XXXXXXXX")
+          cd "$tools"
+          curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o kind
+          curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz -o helm.tar.gz
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c -
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz" | sha256sum -c -
+          chmod +x kind
+          tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
+          echo "$tools" >> "$GITHUB_PATH"
+
+      - name: Check generated manifests and exercise Kustomize and Helm on kind
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test_scaffold_deployment.py "$RUNNER_TEMP/marrow-ci"
+          MANAGER="$RUNNER_TEMP/marrow-cronjob-manager" scripts/manifests.sh --check
+          kubectl kustomize config/local >/dev/null
+          make test-e2e IMG="marrow-cronjob:ci-$GITHUB_SHA"
+          git diff --exit-code HEAD -- config charts
