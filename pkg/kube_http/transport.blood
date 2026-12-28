@@ -157,6 +157,9 @@ priv fn map_client_error(err: http.ClientError) -> marrow.kube.TransportError {
             .Insecure => marrow.kube.TransportError.TlsError {
                 detail: "plain HTTP request rejected by transport policy for '$url'",
             }
+            .PrivateAddress { host, addr } => marrow.kube.TransportError.ConnectionFailed {
+                detail: "address $addr of '$host' is private and not allowed by transport policy",
+            }
             .Downgrade { target } => marrow.kube.TransportError.TlsError {
                 detail: "HTTPS downgrade blocked to '$target'",
             }
@@ -471,6 +474,18 @@ priv fn reactor_poll_timeout_ns(
     }
 }
 
+/// Closes a response body. The caller is done with it, so a handle the reactor already released is
+/// not an error.
+priv fn reactor_close_body(
+    mut core: http.ClientReactorCore,
+    move body: http.BodyHandle,
+    mode: http.ClientReactorCore.CloseMode,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let _ = core.submit_close(move body, mode, std.sys.Clock.now()) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => http.ClientReactorCore.Close.Closed
+    }
+}
+
 priv fn reactor_discard_event(
     mut core: http.ClientReactorCore,
     move ev: http.ReactorEvent,
@@ -478,7 +493,7 @@ priv fn reactor_discard_event(
     match move ev {
         .Opened { response, .. } => {
             let (_, _, body) = http.OpenedResponse.into_parts(move response)
-            let _ = core.submit_close(move body, true, std.sys.Clock.now())
+            reactor_close_body(mut core, move body, .Abort)
         }
         .OpenFailed { .. } => {}
         .ReadDone { .. } => {}
@@ -506,7 +521,9 @@ priv fn reactor_drive_open(
     mut core: http.ClientReactorCore,
     move prep: http.PreparedOpen,
 ) -> http.OpenedResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { marrow.kube.TransportError } {
-    let _ticket = core.submit_open(move prep, std.sys.Clock.now())
+    let _ticket = core.submit_open(move prep, std.sys.Clock.now()) catch {
+        err => fail map_client_error(err)
+    }
     while true {
         let events = core.take_events()
         while !events.is_empty_linear() {
@@ -546,10 +563,8 @@ priv fn reactor_drive_read(
     resume: bool,
 ) -> http.ClientBodyChunk needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { marrow.kube.TransportError } {
     if !resume {
-        let sub = core.submit_read(handle, STREAM_READ_CHUNK_BYTES, std.sys.Clock.now())
-        match sub {
-            .Ok(_) => {}
-            .Err(err) => fail map_client_error(err)
+        core.submit_read(handle, STREAM_READ_CHUNK_BYTES, std.sys.Clock.now()) catch {
+            err => fail map_client_error(err)
         }
     }
     let started = std.sys.Clock.now()
@@ -573,7 +588,7 @@ priv fn reactor_drive_read(
                 }
                 .Opened { response, .. } => {
                     let (_, _, body) = http.OpenedResponse.into_parts(move response)
-                    let _ = core.submit_close(move body, true, std.sys.Clock.now())
+                    reactor_close_body(mut core, move body, .Abort)
                 }
                 .OpenFailed { .. } => {}
             }
@@ -605,7 +620,7 @@ priv fn close_live_reactor_stream(
     let LiveReactorStream { core, handle, pending: _ } = move st
     match move handle {
         .Some(h) => {
-            let _ = core.submit_close(move h, true, std.sys.Clock.now())
+            reactor_close_body(mut core, move h, .Abort)
         }
         .None => {}
     }
@@ -751,14 +766,14 @@ priv fn live_execute_request(
         let chunk_res = try reactor_drive_read(mut core, body_handle, false, false)
         match chunk_res {
             .Err(err) => {
-                let _ = core.submit_close(move body_handle, true, std.sys.Clock.now())
+                reactor_close_body(mut core, move body_handle, .Abort)
                 core.shutdown()
                 fail err
             }
             .Ok(chunk) => {
                 if !chunk.data.is_empty() {
                     if buf.len() + chunk.data.len() > MAX_BUFFERED_RESPONSE_BYTES {
-                        let _ = core.submit_close(move body_handle, true, std.sys.Clock.now())
+                        reactor_close_body(mut core, move body_handle, .Abort)
                         core.shutdown()
                         fail marrow.kube.TransportError.ProtocolError {
                             detail: "API server response exceeded maximum buffered size ($MAX_BUFFERED_RESPONSE_BYTES bytes)",
@@ -772,7 +787,7 @@ priv fn live_execute_request(
             }
         }
     }
-    let _ = core.submit_close(move body_handle, false, std.sys.Clock.now())
+    reactor_close_body(mut core, move body_handle, .Graceful)
     core.shutdown()
     let body_str = buf.to_str() catch {
         std.Malformed { .. } => fail marrow.kube.TransportError.ProtocolError {
@@ -845,7 +860,7 @@ priv fn live_read_stream(
     while true {
         let chunk_res = try reactor_drive_read(mut core, body_handle, true, pending)
         pending = false
-        match chunk_res {
+        match move chunk_res {
             .Err(.ReadPending) => {
                 let leftover = live_table_return(shared, id, LiveReactorStream {
                     pending: true,
@@ -856,36 +871,36 @@ priv fn live_read_stream(
                 fail marrow.kube.TransportError.ReadPending
             }
             .Err(err) => {
-                let _ = core.submit_close(move body_handle, true, std.sys.Clock.now())
+                reactor_close_body(mut core, move body_handle, .Abort)
                 core.shutdown()
                 let stray = live_table_mark_closed(shared, id)
                 close_opt_live_stream(move stray)
                 fail err
             }
-            .Ok(chunk) => {
-                if chunk.done {
-                    let _ = core.submit_close(move body_handle, false, std.sys.Clock.now())
+            .Ok(http.ClientBodyChunk { data, done }) => {
+                if done {
+                    reactor_close_body(mut core, move body_handle, .Graceful)
                     core.shutdown()
                     let stray = live_table_mark_closed(shared, id)
                     close_opt_live_stream(move stray)
-                    if !chunk.data.is_empty() {
-                        return marrow.kube.StreamChunk.Data(move chunk.data)
+                    if !data.is_empty() {
+                        return marrow.kube.StreamChunk.Data(move data)
                     }
                     return marrow.kube.StreamChunk.Eof
                 }
-                if !chunk.data.is_empty() {
+                if !data.is_empty() {
                     let leftover = live_table_return(shared, id, LiveReactorStream {
                         pending: false,
                         core: move core,
                         handle: Option.Some(move body_handle),
                     })
                     close_opt_live_stream(move leftover)
-                    return marrow.kube.StreamChunk.Data(move chunk.data)
+                    return marrow.kube.StreamChunk.Data(move data)
                 }
             }
         }
     }
-    let _ = core.submit_close(move body_handle, true, std.sys.Clock.now())
+    reactor_close_body(mut core, move body_handle, .Abort)
     core.shutdown()
     marrow.kube.StreamChunk.Eof
 }
@@ -908,7 +923,7 @@ priv fn live_close_stream(
 ///
 /// Exposes zero `http.*` or `tls.*` types in its public signature (`AC-UPG-01`).
 ///
-/// Note (`DEBT-004`): Blood `v0.0.23` `pkg/tls` is pre-alpha and unaudited; use `kubectl proxy`
+/// Note (`DEBT-004`): Blood `v0.0.26` `pkg/tls` is pre-alpha and unaudited; use `kubectl proxy`
 /// or Phase 6 `Transport.FfiTls` when audited production TLS is required.
 pub layer BloodHttp(
     config: marrow.kube.ClusterConfig,

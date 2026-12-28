@@ -11,7 +11,7 @@
 Marrow lets you run the same reconciler against an in-memory Kubernetes API and a live cluster. In a test, you can advance the clock, inject a write conflict, and check that a retry creates exactly one Job.
 
 > [!WARNING]
-> Marrow is pre-alpha and targets Blood `0.0.23`. Blood’s built-in TLS is unaudited. Keep `BloodHttp` for development. The optional libcurl driver supports outbound mTLS. It does not handle inbound webhook TLS. [Read the transport limitations](docs/REQUIREMENTS.md#63-blood-pre-10-debt-register).
+> Marrow is pre-alpha and targets Blood `0.0.26`. Blood’s built-in TLS is unaudited. Keep `BloodHttp` for development. The optional libcurl driver supports outbound mTLS. It does not handle inbound webhook TLS. [Read the transport limitations](docs/REQUIREMENTS.md#63-blood-pre-10-debt-register).
 
 ## Install the CronJob operator
 
@@ -46,7 +46,7 @@ kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
 ## Quickstart
 
 ### Prerequisites
-- [Blood `0.0.23`](https://github.com/anomalyco/blood/releases) (`blood --version`)
+- [Blood `0.0.26`](https://github.com/anomalyco/blood/releases) (`blood --version`)
 - Clang 16+ and libcurl development headers (on Ubuntu, install `clang libcurl4-openssl-dev`)
 - Python 3 and the OpenSSL command-line tools for the loopback mTLS tests (on Ubuntu, install `python3 openssl`)
 

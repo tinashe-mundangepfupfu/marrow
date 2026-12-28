@@ -491,23 +491,24 @@ pub fn Store.upsert<T: marrow.kube.Resource + std.Clone + std.Storable + std.Por
     let key = meta.key()
     let rv = meta.resource_version.clone()
     let prev_opt: Option<T> = .None
+    let indexers = s.indexers.view_of()
     s.state.with_mutex { mut st =>
         if !rv.is_empty() {
             st.last_rv = rv.clone()
         }
         let removed = st.items.remove(key)
         if removed is .Some(old_obj) {
-            for i in 0..s.indexers.len() {
-                let f = s.indexers[i].key_fn
+            for i in 0..indexers.len {
+                let f = indexers[i].key_fn
                 let old_vals = f(old_obj)
-                bucket_remove_values(mut st.buckets, s.indexers[i].name, key, old_vals)
+                bucket_remove_values(mut st.buckets, indexers[i].name, key, old_vals)
             }
             prev_opt = .Some(move old_obj)
         }
-        for i in 0..s.indexers.len() {
-            let f = s.indexers[i].key_fn
+        for i in 0..indexers.len {
+            let f = indexers[i].key_fn
             let new_vals = f(obj)
-            bucket_add_values(mut st.buckets, s.indexers[i].name, key, new_vals)
+            bucket_add_values(mut st.buckets, indexers[i].name, key, new_vals)
         }
         st.items.insert(key.clone(), obj.clone())
     }
@@ -523,12 +524,13 @@ pub fn Store.delete<T: marrow.kube.Resource + std.Clone + std.Storable + std.Por
     key: marrow.core.NamespacedName,
 ) -> Option<T> {
     let out: Option<T> = .None
+    let indexers = s.indexers.view_of()
     s.state.with_mutex { mut st =>
         if st.items.remove(key) is .Some(old_obj) {
-            for i in 0..s.indexers.len() {
-                let f = s.indexers[i].key_fn
+            for i in 0..indexers.len {
+                let f = indexers[i].key_fn
                 let old_vals = f(old_obj)
-                bucket_remove_values(mut st.buckets, s.indexers[i].name, key, old_vals)
+                bucket_remove_values(mut st.buckets, indexers[i].name, key, old_vals)
             }
             out = .Some(move old_obj)
         }

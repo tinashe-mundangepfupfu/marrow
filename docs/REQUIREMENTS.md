@@ -1,7 +1,7 @@
 # Marrow — Product Requirements Document (PRD)
 
 > **Version:** 1.4 (Phases 1–6 Implemented — Final QA Exit Gate Audit)  
-> **Target Toolchain:** Blood `0.0.23` (pinned in root `workspace.blood`)  
+> **Target Toolchain:** Blood `0.0.26` (pinned in root `workspace.blood`)  
 > **Architecture Source:** [`PLAN.md`](../PLAN.md)  
 > **Phase 2 Detailed Spec:** [`PHASE2_REQUIREMENTS.md`](./PHASE2_REQUIREMENTS.md) (Signed Off)  
 > **Phase 3 Detailed Spec:** [`PHASE3_REQUIREMENTS.md`](./PHASE3_REQUIREMENTS.md) (Signed Off)  
@@ -230,7 +230,7 @@ All 5 Blood `v0.0.23` product/DX decisions were verified and resolved during Pha
 
 ---
 
-## 6. Toolchain Evolution & Upgradeability Policy (`0.0.23` → `1.0`)
+## 6. Toolchain Evolution & Upgradeability Policy (`0.0.26` → `1.0`)
 
 Because Blood is pre-1.0 (`0.x`) with no backward-compatibility guarantee across minor compiler or `pkg/*` releases, Marrow treats **toolchain upgradeability as a first-class product requirement**. Upgrading Blood MUST be a localized, mechanical drill inside Marrow's internal adapters—never a breaking rewrite for downstream operator authors.
 

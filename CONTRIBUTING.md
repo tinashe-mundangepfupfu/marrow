@@ -6,7 +6,7 @@ Thank you for contributing to Marrow! Marrow is built on strict compile-time gua
 
 ## Local Development Workflow
 
-1. Install the pinned Blood toolchain listed in [`workspace.blood`](workspace.blood) (`0.0.23`).
+1. Install the pinned Blood toolchain listed in [`workspace.blood`](workspace.blood) (`0.0.26`).
 2. Run fast inner-loop tests on the package you are editing:
    ```sh
    blood test pkg/core
@@ -56,7 +56,7 @@ Every pull request must uphold these invariants:
 
 ## Security & Pre-Alpha TLS Note
 
-Blood `0.0.23`'s native `pkg/tls` and `pkg/http/tls` are unaudited pre-alpha. Do not expose `pkg/tls` internals in public Marrow APIs; production TLS work should target the `marrow.kube.http.FfiTlsDriver` boundary (`pkg/kube_http/ffitls.blood`).
+Blood `0.0.26`'s native `pkg/tls` and `pkg/http/tls` are unaudited pre-alpha. Do not expose `pkg/tls` internals in public Marrow APIs; production TLS work should target the `marrow.kube.http.FfiTlsDriver` boundary (`pkg/kube_http/ffitls.blood`).
 
 ## CI and release integrity
 

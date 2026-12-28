@@ -87,8 +87,8 @@ jobs:
             curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL "$1" -o "$2"
             printf '%s  %s\n' "$3" "$2" | sha256sum --check
           }
-          fetch https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
-            blood.tar.gz 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          fetch https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz \
+            blood.tar.gz 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           tar -xzf blood.tar.gz
           fetch https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz \
             helm.tar.gz 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656

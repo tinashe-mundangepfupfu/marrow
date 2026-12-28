@@ -33,7 +33,7 @@ jobs:
           git diff --exit-code HEAD --
           # Keep the version and the Linux release digest in one reviewed change.
           test "$(grep -Ec '^[[:space:]]*toolchain:' workspace.blood)" = 1
-          grep -Eq '^[[:space:]]*toolchain:[[:space:]]*"0[.]0[.]23"[[:space:]]*$' workspace.blood
+          grep -Eq '^[[:space:]]*toolchain:[[:space:]]*"0[.]0[.]26"[[:space:]]*$' workspace.blood
 
       - name: Install Clang and libcurl headers (Linux)
         shell: bash
@@ -46,8 +46,8 @@ jobs:
       - name: Install Blood (SHA-256 verified)
         shell: bash
         env:
-          BLOOD_VER: "0.0.23"
-          EXPECTED_SHA: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          BLOOD_VER: "0.0.26"
+          EXPECTED_SHA: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           HOST_ARCH: linux-x86_64
         run: |
           set -euo pipefail
