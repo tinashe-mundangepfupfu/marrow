@@ -1,0 +1,4 @@
+namespace marrow.cron
+
+/// Returns the version string of the `marrow_cron` package.
+pub fn version() -> str { "0.2.0" }

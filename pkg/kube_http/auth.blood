@@ -1,0 +1,301 @@
+namespace marrow.kube.http
+
+priv const IN_CLUSTER_SA_DIR: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+priv fn format_io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid input"
+        .Other { code } => "os error $code"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+    }
+}
+
+priv fn read_config_file(path: str, label: str) -> str needs { std.sys.Fs } fails { marrow.kube.ConfigError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            let shown_path = if err_path.is_empty() { path } else { err_path }
+            fail marrow.kube.ConfigError.IoMessage {
+                detail: "failed to read $label file '$shown_path': ${format_io_kind(kind)}",
+            }
+        }
+        std.Malformed { .. } => {
+            fail marrow.kube.ConfigError.IoMessage {
+                detail: "$label file '$path' is not valid UTF-8",
+            }
+        }
+    }
+}
+
+priv fn resolve_relative_path(base_dir: str, file_path: str) -> str {
+    if std.path.is_abs(file_path) {
+        return file_path.clone()
+    }
+    std.path.join(base_dir, file_path)
+}
+
+priv fn first_kubeconfig_env_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("KUBECONFIG") else { return .None }
+    if raw.is_empty() {
+        return .None
+    }
+    let parts = raw.split(":")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            return .Some(parts[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn default_home_kubeconfig_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.is_empty() {
+        return .None
+    }
+    .Some(std.path.join(home, ".kube/config"))
+}
+
+priv fn resolve_kubeconfig_path(explicit: Option<str>) -> str needs { std.sys.Env } fails { marrow.kube.ConfigError } {
+    if explicit is .Some(p) {
+        if !p.is_empty() {
+            return p.clone()
+        }
+    }
+    if first_kubeconfig_env_path() is .Some(env_p) {
+        return env_p
+    }
+    if default_home_kubeconfig_path() is .Some(home_p) {
+        return home_p
+    }
+    fail marrow.kube.ConfigError.MissingField {
+        field: "kubeconfig",
+        hint: "pass an explicit path, set $$KUBECONFIG, or set $$HOME so ~/.kube/config can be located",
+    }
+}
+
+/// Loads and parses a kubeconfig YAML file from disk and resolves relative/absolute external
+/// credential file references (`certificate-authority`, `tokenFile`, `client-certificate`,
+/// `client-key`).
+///
+/// Path precedence:
+/// 1. Explicit non-empty `path` argument
+/// 2. First non-empty `:`-separated path in `$KUBECONFIG`
+/// 3. `"$HOME/.kube/config"`
+pub fn load_kubeconfig(
+    path: Option<str>,
+    context: Option<str>,
+) -> marrow.kube.ClusterConfig needs { std.sys.Env, std.sys.Fs } fails { marrow.kube.ConfigError } {
+    let cfg_path = resolve_kubeconfig_path(path)?
+    let yaml_text = read_config_file(cfg_path, "kubeconfig")?
+    let cfg = marrow.kube.parse_kubeconfig(yaml_text, context)?
+
+    let base_dir: str = try { std.path.parent(cfg_path)? } catch {
+        std.NotFound { .. } => "."
+    }
+
+    if cfg.ca_pem is .None {
+        if cfg.ca_file is .Some(ca_f) {
+            if !ca_f.is_empty() {
+                let full_ca = resolve_relative_path(base_dir, ca_f)
+                let pem = read_config_file(full_ca, "certificate-authority")?
+                cfg.ca_pem = .Some(move pem)
+            }
+        }
+    }
+
+    if cfg.auth is .None {
+        if cfg.token_file is .Some(tok_f) {
+            if !tok_f.is_empty() {
+                let full_tok = resolve_relative_path(base_dir, tok_f)
+                let raw_tok = read_config_file(full_tok, "tokenFile")?
+                let trimmed = raw_tok.trim()
+                if !trimmed.is_empty() {
+                    cfg.auth = marrow.kube.AuthConfig.BearerToken(move trimmed)
+                }
+            }
+        }
+    }
+
+    if cfg.auth is .None {
+        let cert_path: Option<str> = match cfg.client_cert_file {
+            .Some(f) if !f.is_empty() => .Some(f.clone())
+            _ => .None
+        }
+        let key_path: Option<str> = match cfg.client_key_file {
+            .Some(f) if !f.is_empty() => .Some(f.clone())
+            _ => .None
+        }
+        match (cert_path, key_path) {
+            (.Some(cf), .Some(kf)) => {
+                let full_cert = resolve_relative_path(base_dir, cf)
+                let full_key = resolve_relative_path(base_dir, kf)
+                let cert_pem = read_config_file(full_cert, "client-certificate")?
+                let key_pem = read_config_file(full_key, "client-key")?
+                cfg.auth = marrow.kube.AuthConfig.ClientCert {
+                    cert_pem: move cert_pem,
+                    key_pem: move key_pem,
+                }
+            }
+            (.Some(_), .None) => {
+                fail marrow.kube.ConfigError.MissingField {
+                    field: "user.client-key",
+                    hint: "client-certificate was specified without a matching client-key file",
+                }
+            }
+            (.None, .Some(_)) => {
+                fail marrow.kube.ConfigError.MissingField {
+                    field: "user.client-certificate",
+                    hint: "client-key was specified without a matching client-certificate file",
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
+
+    cfg
+}
+
+/// Loads in-cluster Kubernetes service account configuration from `sa_dir` using
+/// `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`.
+///
+/// IPv6 addresses containing `:` are automatically wrapped in `[...]` when forming `server_url`.
+/// Reads `<sa_dir>/token` (trimmed), `<sa_dir>/ca.crt`, and optional `<sa_dir>/namespace`
+/// (defaulting to `"default"` when absent or empty).
+pub fn load_in_cluster_from(
+    sa_dir: str,
+) -> marrow.kube.ClusterConfig needs { std.sys.Env, std.sys.Fs } fails { marrow.kube.ConfigError } {
+    let .Some(host) = std.sys.Env.var("KUBERNETES_SERVICE_HOST") else {
+        fail marrow.kube.ConfigError.MissingField {
+            field: "KUBERNETES_SERVICE_HOST",
+            hint: "not running inside a Kubernetes pod; set KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT or use load_kubeconfig",
+        }
+    }
+    if host.is_empty() {
+        fail marrow.kube.ConfigError.MissingField {
+            field: "KUBERNETES_SERVICE_HOST",
+            hint: "KUBERNETES_SERVICE_HOST is empty",
+        }
+    }
+    let .Some(port) = std.sys.Env.var("KUBERNETES_SERVICE_PORT") else {
+        fail marrow.kube.ConfigError.MissingField {
+            field: "KUBERNETES_SERVICE_PORT",
+            hint: "not running inside a Kubernetes pod; set KUBERNETES_SERVICE_PORT or use load_kubeconfig",
+        }
+    }
+    if port.is_empty() {
+        fail marrow.kube.ConfigError.MissingField {
+            field: "KUBERNETES_SERVICE_PORT",
+            hint: "KUBERNETES_SERVICE_PORT is empty",
+        }
+    }
+
+    let server_url: str = if host.contains(":") && !host.starts_with("[") {
+        "https://[$host]:$port"
+    } else {
+        "https://$host:$port"
+    }
+
+    let token_path = std.path.join(sa_dir, "token")
+    let raw_token = read_config_file(token_path, "serviceaccount token")?
+    let token = raw_token.trim()
+    if token.is_empty() {
+        fail marrow.kube.ConfigError.MissingField {
+            field: "serviceaccount/token",
+            hint: "service account token file '$token_path' is empty",
+        }
+    }
+
+    let ca_path = std.path.join(sa_dir, "ca.crt")
+    let ca_pem = read_config_file(ca_path, "serviceaccount ca.crt")?
+    if ca_pem.trim().is_empty() {
+        fail marrow.kube.ConfigError.MissingField {
+            field: "serviceaccount/ca.crt",
+            hint: "service account CA file '$ca_path' is empty",
+        }
+    }
+
+    let ns_path = std.path.join(sa_dir, "namespace")
+    let ns_exists = std.sys.Fs.exists(ns_path) ?? false
+    let default_ns: str = if ns_exists {
+        let raw_ns = read_config_file(ns_path, "serviceaccount namespace")?
+        let trimmed_ns = raw_ns.trim()
+        if trimmed_ns.is_empty() { "default" } else { trimmed_ns }
+    } else {
+        "default"
+    }
+
+    marrow.kube.ClusterConfig {
+        server_url: move server_url,
+        default_ns: move default_ns,
+        ca_pem: .Some(move ca_pem),
+        insecure_skip_tls_verify: false,
+        auth: marrow.kube.AuthConfig.BearerToken(move token),
+        ca_file: .Some(move ca_path),
+        client_cert_file: .None,
+        client_key_file: .None,
+        token_file: .Some(move token_path),
+    }
+}
+
+/// Loads in-cluster Kubernetes service account configuration from the standard Pod mount path
+/// `"/var/run/secrets/kubernetes.io/serviceaccount"`.
+pub fn load_in_cluster() -> marrow.kube.ClusterConfig needs { std.sys.Env, std.sys.Fs } fails { marrow.kube.ConfigError } {
+    load_in_cluster_from(IN_CLUSTER_SA_DIR)?
+}
+
+/// Loads Kubernetes cluster configuration automatically: uses `load_kubeconfig(.None, context)`
+/// when a kubeconfig file exists at `$KUBECONFIG` or `"$HOME/.kube/config"`, and otherwise falls
+/// back to `load_in_cluster()`.
+pub fn load_auto(
+    context: Option<str>,
+) -> marrow.kube.ClusterConfig needs { std.sys.Env, std.sys.Fs } fails { marrow.kube.ConfigError } {
+    if first_kubeconfig_env_path() is .Some(env_p) {
+        if std.sys.Fs.exists(env_p) ?? false {
+            return load_kubeconfig(.None, context)?
+        }
+    }
+    if default_home_kubeconfig_path() is .Some(home_p) {
+        if std.sys.Fs.exists(home_p) ?? false {
+            return load_kubeconfig(.None, context)?
+        }
+    }
+    load_in_cluster()?
+}
+
+/// Draws a cryptographically random 16-byte SipHash-1-3 seed from `std.sys.Random` for
+/// HashDoS-resistant map initialization on live network ingress (`NFR-203`).
+pub fn random_sip_seed() -> [u8; 16] needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { code } => fail std.sys.IoError {
+            kind: std.sys.IoKind.Other { code: code },
+            path: "std.sys.Random",
+        }
+    }
+    if raw.len() < 16 {
+        fail std.sys.IoError {
+            kind: std.sys.IoKind.UnexpectedEof,
+            path: "std.sys.Random",
+        }
+    }
+    [
+        raw[0], raw[1], raw[2], raw[3],
+        raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11],
+        raw[12], raw[13], raw[14], raw[15],
+    ]
+}
+
+/// Constructs a HashDoS-safe `marrow.core.StringMap` seeded with 16 random bytes from
+/// `std.sys.Random` (`NFR-203`).
+pub fn new_random_string_map() -> marrow.core.StringMap needs { std.sys.Random } fails { std.sys.IoError } {
+    marrow.core.StringMap.with_seed_bytes(random_sip_seed()?)
+}

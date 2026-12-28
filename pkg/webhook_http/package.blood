@@ -1,0 +1,10 @@
+Package {
+    name: "marrow_webhook_http"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_schema", caps: [] }
+        Dep { name: "marrow_webhook", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

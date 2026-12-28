@@ -1,0 +1,4 @@
+namespace marrow.core
+
+/// Returns the version string of the `marrow_core` package.
+pub fn version() -> str { "0.2.0" }

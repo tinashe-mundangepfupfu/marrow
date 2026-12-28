@@ -1,0 +1,182 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Test, Lint & Audit (${{ matrix.os }})
+    timeout-minutes: 25
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            host_arch: linux-x86_64
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - os: macos-15
+            host_arch: macos-arm64
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the event revision and pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          git fsck --strict --no-dangling
+          git diff --exit-code HEAD --
+          # Keep the version and both release digests in one reviewed change.
+          test "$(grep -Ec '^[[:space:]]*toolchain:' workspace.blood)" = 1
+          grep -Eq '^[[:space:]]*toolchain:[[:space:]]*"0[.]0[.]23"[[:space:]]*$' workspace.blood
+
+      - name: Install Clang and libcurl headers (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev
+          clang --version
+          curl-config --version
+
+      - name: Install Blood (SHA-256 verified)
+        shell: bash
+        env:
+          BLOOD_VER: "0.0.23"
+          EXPECTED_SHA: ${{ matrix.sha256 }}
+          HOST_ARCH: ${{ matrix.host_arch }}
+        run: |
+          set -euo pipefail
+          install_dir="$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          archive="blood-${BLOOD_VER}-${HOST_ARCH}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}"
+          curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL "$base/$archive" -o "$tmp/$archive"
+          printf '%s  %s\n' "$EXPECTED_SHA" "$tmp/$archive" | shasum -a 256 -c -
+          tar -xzf "$tmp/$archive" -C "$install_dir"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/blood" --version
+
+      - name: Fetch locked dependencies and verify provenance
+        shell: bash
+        env:
+          GIT_ALLOW_PROTOCOL: https
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          git diff --exit-code HEAD -- package.lock workspace.blood
+
+      - name: Type-check workspace (blood check)
+        run: blood check
+
+      - name: Lint workspace (blood lint)
+        run: blood lint
+
+      - name: Exercise release integrity checks with offline fixtures
+        run: python3 scripts/test_verify_release.py
+
+      - name: Check native HTTPS proxy handling
+        run: python3 pkg/kube_ffitls/c/test_connect.py
+
+      - name: Run full workspace test suite (blood test)
+        run: blood test
+
+      - name: Run deterministic VM test suites (--engine vm)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood test --engine vm pkg/core
+          blood test --engine vm pkg/schema
+          blood test --engine vm pkg/kube
+          blood test --engine vm pkg/cron
+          blood test --engine vm pkg/ctrl
+          blood test --engine vm pkg/verify
+          blood test --engine vm pkg/webhook
+          blood test --engine vm examples/cronjob
+
+      - name: Audit AC-UPG-01 public API leak boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          marrow_sigs="$(blood map --sig 'marrow.*')"
+          example_sigs="$(blood map --sig 'examples.cronjob.*')"
+          test -n "$marrow_sigs"
+          test -n "$example_sigs"
+          if printf '%s\n' "$marrow_sigs" "$example_sigs" | grep -E '(^|[^a-zA-Z0-9_.])(yaml|http|tls|verify|metrics|otel|schedule|ratelimit|diff|watch)\.[A-Z]|std\.crypto\.|SipKey|std\.ffi\.|CurlTls'; then
+            echo "error: AC-UPG-01 violation — external pkg/*, std.crypto, or FFI/TLS type leaked into pub API" >&2
+            exit 1
+          fi
+          echo "AC-UPG-01 PASS: 0 leaked external types across public signatures"
+
+      - name: Audit Pure-tier hygiene (no str.clear or personal paths)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rn '\.str_clear\b\|std\.text\.clear\b' pkg/ cmd/ examples/; then
+            echo "error: found str.clear() call that taints Pure tests" >&2
+            exit 1
+          fi
+          if grep -rn '/Users/' PLAN.md README.md CONTRIBUTING.md docs/ pkg/ cmd/ examples/; then
+            echo "error: found hardcoded local /Users/ path in tracked files" >&2
+            exit 1
+          fi
+          echo "Hygiene audit PASS"
+
+      - name: Build native marrow CLI and run doctor + scaffold smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build marrow.cli.main -o "$RUNNER_TEMP/marrow-ci"
+          "$RUNNER_TEMP/marrow-ci" --version
+          "$RUNNER_TEMP/marrow-ci" doctor
+
+          "$RUNNER_TEMP/marrow-ci" verify --engine vm --target pkg/cron
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir" "$RUNNER_TEMP/marrow-ci"' EXIT
+          "$RUNNER_TEMP/marrow-ci" init --domain example.io --name smoke-op --dir "$smoke_dir"
+          "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind CronJob --dir "$smoke_dir"
+          "$RUNNER_TEMP/marrow-ci" create webhook --group batch --version v1 --kind CronJob --defaulting --validating --dir "$smoke_dir"
+          "$RUNNER_TEMP/marrow-ci" gen manifests --dir "$smoke_dir"
+          "$RUNNER_TEMP/marrow-ci" gen manifests --dir "$smoke_dir" --check
+          mkdir -p "$smoke_dir/vendor"
+          cp -R pkg/{core,schema,kube,ctrl,verify,webhook} "$smoke_dir/vendor/"
+          cp LICENSE "$smoke_dir/vendor/"
+          (
+            cd "$smoke_dir"
+            blood pkg lock
+            blood check
+            blood test pkg/reconciler
+            blood build smoke_op.manager.main -o manager
+          )
+          "$RUNNER_TEMP/marrow-ci" doctor --dir "$smoke_dir"
+          "$RUNNER_TEMP/marrow-ci" verify --dir "$smoke_dir" --dry-run
+          "$RUNNER_TEMP/marrow-ci" verify --dir "$smoke_dir" --engine native --release --dry-run
+
+      - name: Build CronJob manager and check native TLS scheme guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          manager="$RUNNER_TEMP/marrow-cronjob-manager"
+          blood build examples.cronjob.manager.main -o "$manager"
+          if output=$("$manager" --ffi-tls --server http://127.0.0.1:8001 2>&1); then
+            exit 1
+          fi
+          grep -F 'requires an HTTPS server' <<< "$output"

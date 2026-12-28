@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1240 288" width="1240" height="288" role="img" aria-labelledby="name description">
+  <title id="name">Marrow</title>
+  <desc id="description">A scarlet drop inside a faceted hexagon, beside the Marrow wordmark. Fine branching lines connect nodes on either side.</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2="0.35">
+      <stop stop-color="#371025"/>
+      <stop offset=".44" stop-color="#1b1020"/>
+      <stop offset="1" stop-color="#110e1c"/>
+    </linearGradient>
+    <radialGradient id="bloom">
+      <stop stop-color="#d72a49" stop-opacity=".46"/>
+      <stop offset="1" stop-color="#c21349" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ruby" x2=".45" y2="1">
+      <stop stop-color="#ffad6e"/>
+      <stop offset=".43" stop-color="#ff5553"/>
+      <stop offset="1" stop-color="#d9104a"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#fd9287" opacity=".17"/>
+    </pattern>
+    <g id="joint">
+      <circle r="8" fill="#321322" stroke="#e95962" stroke-width="1.5"/>
+      <circle r="3" fill="#ffb38b"/>
+    </g>
+    <g id="network">
+      <g fill="none" stroke="#cd4a63" stroke-width="1.5">
+        <path d="M-20 142H52L112 82H190L275 -3M112 82V32L73 -7M52 142V212L136 296M52 212H126L170 256H212L256 300"/>
+        <path d="M-10 14L52 76V142M112 82L140 110H172M52 142H138L174 178M126 212V176M170 256L136 290" opacity=".55"/>
+        <path d="M-8 252L22 222V176L52 146M147 -8V44L186 83M32 292L78 246M-8 94L52 142" opacity=".4"/>
+      </g>
+      <g fill="#e46070">
+        <circle cx="52" cy="76" r="3"/><circle cx="172" cy="110" r="3"/>
+        <circle cx="174" cy="178" r="3"/><circle cx="126" cy="176" r="3"/>
+        <circle cx="112" cy="32" r="3"/><circle cx="170" cy="256" r="3"/>
+      </g>
+      <use xlink:href="#joint" x="112" y="82"/>
+      <use xlink:href="#joint" x="52" y="142"/>
+      <use xlink:href="#joint" x="126" y="212"/>
+      <use xlink:href="#joint" x="190" y="82"/>
+    </g>
+    <path id="r" d="M0 0H25V16Q34 -4 60 -2V25Q26 20 26 52V94H0Z"/>
+    <rect id="bounds" width="1240" height="288" rx="22"/>
+    <clipPath id="frame"><use xlink:href="#bounds"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <use xlink:href="#bounds" fill="url(#night)"/>
+    <ellipse cx="288" cy="144" rx="295" ry="260" fill="url(#bloom)"/>
+    <ellipse cx="1220" cy="255" rx="340" ry="270" fill="url(#bloom)" opacity=".6"/>
+    <use xlink:href="#bounds" fill="url(#grid)"/>
+    <use xlink:href="#network" x="-20" opacity=".66"/>
+    <use xlink:href="#network" transform="translate(1260 288) rotate(180)" opacity=".52"/>
+    <!-- The three bands form the walls of a hollow hexagonal cell. -->
+    <g transform="translate(271 144)">
+      <path d="M-76 -43L0 -87L76 -43L56 -31L0 -63L-56 -31Z" fill="#ffc297"/>
+      <path d="M-76 -43L-56 -31V32L-6 61V85L-76 44Z" fill="#ff665b"/>
+      <path d="M76 -43L56 -31V32L6 61V85L76 44Z" fill="#f73253"/>
+      <path d="M0 -46C-7 -28 -34 -8 -34 11A34 34 0 1 0 34 11C34 -8 7 -28 0 -46Z" fill="url(#ruby)"/>
+      <path d="M-21 7Q-24 23 -9 29" fill="none" stroke="#ffd0af" stroke-width="6" stroke-linecap="round"/>
+    </g>
+    <!-- Letter outlines keep the title independent of installed fonts. -->
+    <g fill="#fff5e8" fill-rule="evenodd" transform="translate(383 97)">
+      <path d="M0 0H25V11Q34 -2 51 -2Q70 -2 79 13Q90 -2 110 -2Q145 -2 145 38V94H119V42Q119 21 102 21Q84 21 84 43V94H59V42Q59 21 42 21Q26 21 26 43V94H0Z"/>
+      <path transform="translate(158)" d="M100 0V94H75V83Q64 96 45 96C18 96 0 75 0 47S18 -2 45 -2Q64 -2 75 11V0ZM26 47A24 26 0 1 0 74 47A24 26 0 1 0 26 47Z"/>
+      <use xlink:href="#r" x="276"/>
+      <use xlink:href="#r" x="348"/>
+      <path transform="translate(413)" d="M101 47A50.5 49 0 1 1 0 47A50.5 49 0 1 1 101 47ZM75 47A24.5 26 0 1 0 26 47A24.5 26 0 1 0 75 47Z"/>
+      <path transform="translate(518)" d="M0 0H27L43 59L61 0H83L101 59L117 0H144L114 94H89L72 39L55 94H30Z"/>
+    </g>
+  </g>
+</svg>

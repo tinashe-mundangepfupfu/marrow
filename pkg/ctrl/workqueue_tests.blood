@@ -1,0 +1,211 @@
+namespace marrow.ctrl
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_duplicate_add(q: WorkQueue<u64>, key: u64) {
+    q.add(key)
+}
+
+priv fn assert_none_ticket<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    move opt: Option<WorkTicket<K>>,
+) {
+    match move opt {
+        .None => {}
+        .Some(t) => {
+            WorkTicket.ack(move t)
+            assert false
+        }
+    }
+}
+
+test "WorkQueue deduplicates ready items and dirty-while-processing" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            let q = WorkQueue.new<str>(RateLimiterConfig.fast_for_tests())
+            defer WorkQueue.close(move q)
+
+            q.add("default/a")
+            q.add("default/a")
+            q.add("default/b")
+            assert q.len() == 2
+            assert q.processing_len() == 0
+
+            let .Some(t1) = q.try_pop() else { assert false; return }
+            assert t1.key() == "default/a"
+            assert t1.attempts() == 0
+            assert q.len() == 1
+            assert q.processing_len() == 1
+
+            // Adding while in-flight marks dirty without allowing concurrent processing
+            q.add("default/a")
+            q.add("default/a")
+            assert q.len() == 1
+            assert q.processing_len() == 1
+
+            let .Some(t2) = q.try_pop() else { assert false; return }
+            assert t2.key() == "default/b"
+            assert_none_ticket(move q.try_pop())
+
+            // Resolving t1 immediately re-enqueues dirty default/a
+            WorkTicket.ack(move t1)
+            assert q.len() == 1
+            assert q.processing_len() == 1
+
+            let .Some(t3) = q.try_pop() else { assert false; return }
+            assert t3.key() == "default/a"
+            WorkTicket.ack(move t2)
+            WorkTicket.ack(move t3)
+            assert q.len() == 0
+            assert q.processing_len() == 0
+        }
+    }
+}
+
+test "WorkQueue zero-allocation duplicate add on already-dirty key" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let q = WorkQueue.new<u64>(RateLimiterConfig.fast_for_tests())
+        defer WorkQueue.close(move q)
+
+        q.add(7u64)
+        zero_alloc_duplicate_add(q, 7u64)
+        assert q.len() == 1
+    }
+}
+
+test "WorkQueue exponential backoff progression, forget reset, and requeue_after" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            let cfg = RateLimiterConfig.new(
+                BackoffConfig.new(std.time.millis(10), std.time.millis(40)).with_jitter(0, 1),
+                0,
+                0,
+            )
+            let q = WorkQueue.new<str>(cfg)
+            defer WorkQueue.close(move q)
+
+            q.add("ns/x")
+            let .Some(t1) = q.try_pop() else { assert false; return }
+            assert t1.attempts() == 0
+            WorkTicket.requeue(move t1)
+            assert q.num_requeues("ns/x") == 1
+            // Attempt 1 delay = 10ms
+            assert_none_ticket(move q.try_pop())
+            std.sys.Clock.TestControl.advance(std.time.millis(9))
+            assert_none_ticket(move q.try_pop())
+            std.sys.Clock.TestControl.advance(std.time.millis(1))
+
+            let .Some(t2) = q.try_pop() else { assert false; return }
+            assert t2.attempts() == 1
+            WorkTicket.requeue(move t2)
+            assert q.num_requeues("ns/x") == 2
+            // Attempt 2 delay = 20ms
+            std.sys.Clock.TestControl.advance(std.time.millis(19))
+            assert_none_ticket(move q.try_pop())
+            std.sys.Clock.TestControl.advance(std.time.millis(1))
+
+            let .Some(t3) = q.try_pop() else { assert false; return }
+            assert t3.attempts() == 2
+            // forget resets failure counter
+            WorkTicket.forget(move t3)
+            assert q.num_requeues("ns/x") == 0
+
+            // requeue_after delays without incrementing failure counter
+            q.add("ns/y")
+            let .Some(ty) = q.try_pop() else { assert false; return }
+            WorkTicket.requeue_after(move ty, std.time.millis(25))
+            assert q.num_requeues("ns/y") == 0
+            std.sys.Clock.TestControl.advance(std.time.millis(24))
+            assert_none_ticket(move q.try_pop())
+            std.sys.Clock.TestControl.advance(std.time.millis(1))
+            let .Some(ty2) = q.try_pop() else { assert false; return }
+            assert ty2.key() == "ns/y"
+            WorkTicket.ack(move ty2)
+        }
+    }
+}
+
+test "WorkQueue token bucket rate limits bursty add_rate_limited" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            let cfg = RateLimiterConfig.new(
+                BackoffConfig.new(std.time.millis(1), std.time.millis(10)).with_jitter(0, 1),
+                10,
+                1,
+            )
+            let q = WorkQueue.new<str>(cfg)
+            defer WorkQueue.close(move q)
+
+            // First call consumes burst token -> backoff (1ms) dominates
+            q.add_rate_limited("k1")
+            // Second call hits token bucket -> 100ms delay dominates 1ms backoff
+            q.add_rate_limited("k2")
+
+            std.sys.Clock.TestControl.advance(std.time.millis(5))
+            let .Some(t1) = q.try_pop() else { assert false; return }
+            assert t1.key() == "k1"
+            WorkTicket.ack(move t1)
+            assert_none_ticket(move q.try_pop())
+
+            std.sys.Clock.TestControl.advance(std.time.millis(95))
+            let .Some(t2) = q.try_pop() else { assert false; return }
+            assert t2.key() == "k2"
+            WorkTicket.ack(move t2)
+        }
+    }
+}
+
+test "WorkQueue deterministic VM SimClock add_after and shutdown waking blocked pop" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+        if !vm_virtual_clock {
+            let q0 = WorkQueue.new<str>(RateLimiterConfig.fast_for_tests())
+            defer WorkQueue.close(move q0)
+            q0.add("immediate")
+            q0.shut_down()
+            assert q0.is_shut_down()
+            let .Some(ti) = q0.pop() else { assert false; return }
+            assert ti.key() == "immediate"
+            WorkTicket.ack(move ti)
+            assert_none_ticket(move q0.pop())
+            return
+        }
+
+        // 1. add_after wakes in virtual time (5s virtual delay with zero real sleep!)
+        let q = WorkQueue.new<str>(RateLimiterConfig.fast_for_tests())
+        defer WorkQueue.close(move q)
+        let t0 = std.sys.Clock.now()
+        q.add_after("delayed-key", std.time.seconds(5))
+        let .Some(td) = q.pop() else { assert false; return }
+        let t1 = std.sys.Clock.now()
+        assert td.key() == "delayed-key"
+        assert t1 - t0 >= 5_000_000_000u64
+        WorkTicket.ack(move td)
+
+        // 2. shut_down wakes a fiber blocked inside pop() cleanly
+        let q2 = WorkQueue.new<str>(RateLimiterConfig.fast_for_tests())
+        defer WorkQueue.close(move q2)
+        scope {
+            let worker = fork {
+                let q_worker = q2.share()
+                defer WorkQueue.close(move q_worker)
+                match move q_worker.pop() {
+                    .None => true
+                    .Some(t) => {
+                        WorkTicket.ack(move t)
+                        false
+                    }
+                }
+            }
+            let slept = (try std.tasks.sleep(std.time.millis(50))).is_ok()
+            q2.shut_down()
+            let drained = worker.join_ok()
+            assert slept
+            assert drained
+        }
+    }
+}

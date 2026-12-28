@@ -1,0 +1,31 @@
+namespace marrow.core
+
+test "PatchType content types and ApplyOptions" {
+    assert PatchType.Merge.content_type() == "application/merge-patch+json"
+    assert PatchType.StrategicMerge.content_type() == "application/strategic-merge-patch+json"
+    assert PatchType.JsonPatch.content_type() == "application/json-patch+json"
+    assert PatchType.ServerSideApply.content_type() == "application/apply-patch+yaml"
+
+    let opts = ApplyOptions.new("marrow-controller")
+    assert opts.field_manager == "marrow-controller"
+    assert !opts.force
+
+    let forced = ApplyOptions.forced("marrow-controller")
+    assert forced.force
+}
+
+test "ReconcileOutcome and CleanupOutcome equality and Show" {
+    let d = std.time.seconds(30)
+    let r1 = ReconcileOutcome.Done
+    let r2 = ReconcileOutcome.Requeue
+    let r3 = ReconcileOutcome.RequeueAfter(d)
+    assert r1 != r2
+    assert r3 == ReconcileOutcome.RequeueAfter(std.time.seconds(30))
+    assert !std.text.show(r3).is_empty()
+
+    let c1 = CleanupOutcome.Cleaned
+    let c2 = CleanupOutcome.RetryAfter(std.time.millis(500))
+    assert c1 != c2
+    assert c2 == CleanupOutcome.RetryAfter(std.time.millis(500))
+    assert !std.text.show(c1).is_empty()
+}

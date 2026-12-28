@@ -1,0 +1,364 @@
+namespace marrow.core
+
+/// Status value of a Kubernetes `metav1.Condition` (`"True"`, `"False"`, or `"Unknown"`).
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy, std.Json)
+pub enum ConditionStatus {
+    /// The condition is currently true.
+    True,
+    /// The condition is currently false.
+    False,
+    /// The condition state cannot currently be determined.
+    Unknown,
+}
+
+/// Converts a boolean into `.True` or `.False`.
+pub fn ConditionStatus.from_bool(v: bool) -> ConditionStatus {
+    if v { .True } else { .False }
+}
+
+/// Returns the Kubernetes wire string (`"True"`, `"False"`, or `"Unknown"`).
+pub fn ConditionStatus.as_str(s: ConditionStatus) -> str {
+    match s {
+        .True => "True"
+        .False => "False"
+        .Unknown => "Unknown"
+    }
+}
+
+/// Parses `"True"`, `"False"`, or `"Unknown"` into a `ConditionStatus`.
+pub fn ConditionStatus.parse(s: str) -> ConditionStatus fails { ParseError } {
+    if s == "True" { return .True }
+    if s == "False" { return .False }
+    if s == "Unknown" { return .Unknown }
+    fail .InvalidConditionStatus { input: s.clone() }
+}
+
+/// Returns `true` iff `s` is `.True`.
+pub fn ConditionStatus.is_true(s: ConditionStatus) -> bool {
+    s is .True
+}
+
+/// Kubernetes `metav1.Condition` entry stored in a resource's `.status.conditions` list.
+@derive(std.Eq, std.Show)
+pub struct Condition {
+    /// Condition type in CamelCase (serialized as JSON `"type"`, for example `"Ready"`).
+    pub condition_type: str,
+    /// Current status of the condition (`"True"`, `"False"`, or `"Unknown"`).
+    pub status: ConditionStatus,
+    /// The `.metadata.generation` that this condition was set based upon (`0` omitted in JSON).
+    pub observed_generation: u64 = 0,
+    /// RFC 3339 timestamp of the last time `status` transitioned.
+    pub last_transition_time: str = "",
+    /// Machine-readable CamelCase reason for the last transition.
+    pub reason: str = "",
+    /// Human-readable details about the last transition.
+    pub message: str = "",
+}
+
+/// Constructs a `Condition` with `observed_generation` set to `0`.
+pub fn Condition.new(
+    condition_type: str,
+    status: ConditionStatus,
+    reason: str,
+    message: str,
+    last_transition_time: str,
+) -> Condition {
+    Condition {
+        condition_type: condition_type.clone(),
+        status: status,
+        observed_generation: 0,
+        last_transition_time: last_transition_time.clone(),
+        reason: reason.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Constructs a `"Ready"` condition with status `.True`.
+pub fn Condition.ready(
+    observed_generation: u64,
+    reason: str,
+    message: str,
+    last_transition_time: str,
+) -> Condition {
+    Condition {
+        condition_type: "Ready",
+        status: .True,
+        observed_generation: observed_generation,
+        last_transition_time: last_transition_time.clone(),
+        reason: reason.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Constructs a `"Ready"` condition with status `.False`.
+pub fn Condition.not_ready(
+    observed_generation: u64,
+    reason: str,
+    message: str,
+    last_transition_time: str,
+) -> Condition {
+    Condition {
+        condition_type: "Ready",
+        status: .False,
+        observed_generation: observed_generation,
+        last_transition_time: last_transition_time.clone(),
+        reason: reason.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Constructs a `"Degraded"` condition with status `.True`.
+pub fn Condition.degraded(
+    observed_generation: u64,
+    reason: str,
+    message: str,
+    last_transition_time: str,
+) -> Condition {
+    Condition {
+        condition_type: "Degraded",
+        status: .True,
+        observed_generation: observed_generation,
+        last_transition_time: last_transition_time.clone(),
+        reason: reason.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn json_is_null_at(bytes: [u8], mut at: u64) -> bool {
+    let p = std.json.skip_ws(bytes, at)
+    if p + 4 <= bytes.len && bytes[p] == 'n' && bytes[p + 1] == 'u' && bytes[p + 2] == 'l' && bytes[p + 3] == 'l' {
+        let after = p + 4
+        if after == bytes.len || bytes[after] == ',' || bytes[after] == '}' || bytes[after] == ']' || bytes[after] == ' ' || bytes[after] == '\t' || bytes[after] == '\n' || bytes[after] == '\r' {
+            at = after
+            return true
+        }
+    }
+    false
+}
+
+impl std.Json for Condition {
+    fn to_json(x: Condition, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"type\":")
+        std.json.put_str(mut out, mut at, x.condition_type)
+        std.json.put(mut out, mut at, ",\"status\":")
+        std.Json.to_json(x.status, mut out, mut at)
+        if x.observed_generation != 0 {
+            std.json.put(mut out, mut at, ",\"observedGeneration\":")
+            std.Json.to_json(x.observed_generation, mut out, mut at)
+        }
+        if !x.last_transition_time.is_empty() {
+            std.json.put(mut out, mut at, ",\"lastTransitionTime\":")
+            std.json.put_str(mut out, mut at, x.last_transition_time)
+        }
+        if !x.reason.is_empty() {
+            std.json.put(mut out, mut at, ",\"reason\":")
+            std.json.put_str(mut out, mut at, x.reason)
+        }
+        if !x.message.is_empty() {
+            std.json.put(mut out, mut at, ",\"message\":")
+            std.json.put_str(mut out, mut at, x.message)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Condition fails { std.json.Bad } {
+        Condition.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Condition fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at: start, field: .None, expected: "nesting within MAX_DEPTH", found: .Other }
+        }
+        let tok = std.json.lex(bytes, mut at)
+        if !(tok is .Open) {
+            fail std.json.Bad { at: start, field: .None, expected: "{", found: tok }
+        }
+        let cond_type: Option<str> = .None
+        let status: Option<ConditionStatus> = .None
+        let observed_generation: u64 = 0
+        let last_transition_time: str = ""
+        let reason: str = ""
+        let message: str = ""
+        let seen_obs: bool = false
+        let seen_ltt: bool = false
+        let seen_reason: bool = false
+        let seen_msg: bool = false
+
+        let p0 = std.json.skip_ws(bytes, at)
+        if p0 < bytes.len && bytes[p0] == '}' {
+            at = p0 + 1
+            fail std.json.Bad { at: start, field: .Some("type"), expected: "str", found: .Missing }
+        }
+
+        while true {
+            let k_pos = std.json.skip_ws(bytes, at)
+            if k_pos >= bytes.len || bytes[k_pos] != '"' {
+                let bad_tok = std.json.lex(bytes, mut at)
+                fail std.json.Bad { at: k_pos, field: .None, expected: "str", found: bad_tok }
+            }
+            let key = std.json.get_str(bytes, mut at)?
+            let c_pos = std.json.skip_ws(bytes, at)
+            let c_tok = std.json.lex(bytes, mut at)
+            if !(c_tok is .Colon) {
+                fail std.json.Bad { at: c_pos, field: .Some(key), expected: ":", found: c_tok }
+            }
+            if key == "type" {
+                if cond_type is .Some(_) {
+                    fail std.json.Bad { at: k_pos, field: .Some("type"), expected: "unique field", found: .Other }
+                }
+                let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                cond_type = .Some(move v)
+            } else if key == "status" {
+                if status is .Some(_) {
+                    fail std.json.Bad { at: k_pos, field: .Some("status"), expected: "unique field", found: .Other }
+                }
+                let v: ConditionStatus = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                status = .Some(v)
+            } else if key == "observedGeneration" {
+                if seen_obs {
+                    fail std.json.Bad { at: k_pos, field: .Some("observedGeneration"), expected: "unique field", found: .Other }
+                }
+                seen_obs = true
+                if !json_is_null_at(bytes, mut at) {
+                    let v: u64 = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    observed_generation = v
+                }
+            } else if key == "lastTransitionTime" {
+                if seen_ltt {
+                    fail std.json.Bad { at: k_pos, field: .Some("lastTransitionTime"), expected: "unique field", found: .Other }
+                }
+                seen_ltt = true
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    last_transition_time = move v
+                }
+            } else if key == "reason" {
+                if seen_reason {
+                    fail std.json.Bad { at: k_pos, field: .Some("reason"), expected: "unique field", found: .Other }
+                }
+                seen_reason = true
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    reason = move v
+                }
+            } else if key == "message" {
+                if seen_msg {
+                    fail std.json.Bad { at: k_pos, field: .Some("message"), expected: "unique field", found: .Other }
+                }
+                seen_msg = true
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    message = move v
+                }
+            } else {
+                std.json.skip_value_at(bytes, mut at, depth + 1)?
+            }
+
+            let sep_pos = std.json.skip_ws(bytes, at)
+            let sep_tok = std.json.lex(bytes, mut at)
+            match sep_tok {
+                .Comma => {}
+                .Close => break
+                _ => fail std.json.Bad { at: sep_pos, field: .None, expected: ", or }", found: sep_tok }
+            }
+        }
+
+        let .Some(ct) = move cond_type else {
+            fail std.json.Bad { at: start, field: .Some("type"), expected: "str", found: .Missing }
+        }
+        let .Some(st) = status else {
+            fail std.json.Bad { at: start, field: .Some("status"), expected: "ConditionStatus", found: .Missing }
+        }
+        Condition {
+            condition_type: move ct,
+            status: st,
+            observed_generation: observed_generation,
+            last_transition_time: move last_transition_time,
+            reason: move reason,
+            message: move message,
+        }
+    }
+
+    fn absent() -> Condition fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Condition", found: .Missing }
+    }
+}
+
+/// Borrows the condition with `condition_type == cond_type` from `conds` without cloning.
+pub fn find_condition(conds: [Condition], cond_type: str) -> Option<view Condition> from { conds } {
+    for i in 0..conds.len {
+        if conds[i].condition_type == cond_type {
+            return .Some(conds[i])
+        }
+    }
+    .None
+}
+
+/// Returns `true` iff `conds` contains a condition of type `cond_type` whose status is `.True`.
+pub fn is_condition_true(conds: [Condition], cond_type: str) -> bool {
+    if find_condition(conds, cond_type) is .Some(c) {
+        c.status.is_true()
+    } else {
+        false
+    }
+}
+
+/// Inserts `next` if absent, or updates the matching condition in place.
+///
+/// Preserves the existing `last_transition_time` when `status` is unchanged, updates
+/// `last_transition_time` when `status` transitions, and returns `true` iff any field changed.
+pub fn upsert_condition(mut conds: Vec<Condition>, next: Condition) -> bool {
+    for i in 0..conds.len() {
+        if conds[i].condition_type == next.condition_type {
+            let status_changed = conds[i].status != next.status
+            let effective_ltt = if status_changed {
+                next.last_transition_time.clone()
+            } else {
+                conds[i].last_transition_time.clone()
+            }
+            if !status_changed
+                && conds[i].observed_generation == next.observed_generation
+                && conds[i].reason == next.reason
+                && conds[i].message == next.message
+                && conds[i].last_transition_time == effective_ltt
+            {
+                return false
+            }
+            let updated = Condition {
+                condition_type: next.condition_type.clone(),
+                status: next.status,
+                observed_generation: next.observed_generation,
+                last_transition_time: move effective_ltt,
+                reason: next.reason.clone(),
+                message: next.message.clone(),
+            }
+            conds[i] = move updated
+            return true
+        }
+    }
+    let copy = next.clone()
+    conds.push(move copy)
+    true
+}
+
+/// Removes the condition with `condition_type == cond_type` from `conds`, preserving the order of
+/// remaining conditions. Returns `true` iff a condition was removed.
+pub fn remove_condition(mut conds: Vec<Condition>, cond_type: str) -> bool {
+    let idx: Option<u64> = .None
+    for i in 0..conds.len() {
+        if conds[i].condition_type == cond_type {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(remove_at) = idx else { return false }
+    let prev = std.mem.take(mut conds)
+    for i in 0..prev.len() {
+        if i != remove_at {
+            let item = prev[i].clone()
+            conds.push(move item)
+        }
+    }
+    true
+}

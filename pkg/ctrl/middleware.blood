@@ -1,0 +1,980 @@
+namespace marrow.ctrl
+
+/// Configuration for `ApiRetry` and `retry_with_backoff` retry middleware (`caps: []`).
+@derive(std.Eq, std.Show, Copy)
+pub struct RetryConfig {
+    /// Maximum total attempts (including the initial attempt; `0` is treated as `1`).
+    pub max_attempts: u64 = 3,
+    /// Exponential backoff parameters used by `retry_with_backoff`.
+    pub backoff: BackoffConfig = BackoffConfig {},
+    /// When `true`, also retries `409 Conflict` responses in addition to `Error.is_retryable()`.
+    pub retry_conflicts: bool = false,
+}
+
+impl std.Default for RetryConfig {
+    fn default() -> RetryConfig {
+        RetryConfig {
+            max_attempts: 3,
+            backoff: std.Default.default(),
+            retry_conflicts: false,
+        }
+    }
+}
+
+/// Constructs a `RetryConfig` allowing up to `max_attempts` total attempts.
+pub fn RetryConfig.new(max_attempts: u64) -> RetryConfig {
+    RetryConfig {
+        max_attempts: max_attempts,
+        backoff: std.Default.default(),
+        retry_conflicts: false,
+    }
+}
+
+/// Configures the exponential `backoff` settings on `config`.
+pub fn RetryConfig.with_backoff(move config: RetryConfig, backoff: BackoffConfig) -> RetryConfig {
+    config.backoff = backoff
+    config
+}
+
+/// Configures whether `409 Conflict` responses are retried on `config`.
+pub fn RetryConfig.with_retry_conflicts(
+    move config: RetryConfig,
+    retry_conflicts: bool,
+) -> RetryConfig {
+    config.retry_conflicts = retry_conflicts
+    config
+}
+
+priv fn effective_max_attempts(cfg: RetryConfig) -> u64 {
+    if cfg.max_attempts == 0 { 1u64 } else { cfg.max_attempts }
+}
+
+priv fn should_retry_kube_error(cfg: RetryConfig, err: marrow.kube.Error) -> bool {
+    if err.is_retryable() {
+        return true
+    }
+    cfg.retry_conflicts && err.is_conflict()
+}
+
+priv fn retry_delay_for_error(
+    cfg: RetryConfig,
+    err: marrow.kube.Error,
+    attempt: u64,
+) -> std.time.Duration {
+    let computed = compute_backoff(cfg.backoff, attempt, attempt)
+    if err.status_error() is .Some(st) {
+        if st.retry_after_seconds is .Some(secs) {
+            if secs > 0 {
+                let server_wait = std.time.seconds(secs.to_i64())
+                if server_wait.ns > computed.ns {
+                    return server_wait
+                }
+            }
+        }
+    }
+    computed
+}
+
+/// Retries `op` up to `config.max_attempts` on retryable `marrow.kube.Error`s (and optionally `409`
+/// when `config.retry_conflicts` is set), sleeping via `std.tasks.sleep` between attempts using
+/// `compute_backoff` and honoring `retry_after_seconds` from `429`/`503` responses.
+pub fn retry_with_backoff<T>(
+    config: RetryConfig,
+    op: () -> std.Result<T, marrow.kube.Error>,
+) -> T needs { std.tasks.Tasks } fails { marrow.kube.Error } {
+    let max_tries = effective_max_attempts(config)
+    let attempt = 1u64
+    while true {
+        let res = op()
+        match res {
+            .Ok(val) => return val
+            .Err(err) => {
+                if attempt < max_tries && should_retry_kube_error(config, err) {
+                    let wait = retry_delay_for_error(config, err, attempt)
+                    let slept = try std.tasks.sleep(wait)
+                    if slept is .Err(_) {
+                        fail err
+                    }
+                    attempt += 1
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+    op()?
+}
+
+priv fn kube_error_code(err: marrow.kube.Error) -> str {
+    match err {
+        .Status(st) => std.text.show(st.code.to_u64())
+        .Transport(_) => "transport_error"
+        .Decode { .. } => "decode_error"
+        .InvalidRequest { .. } => "invalid_request"
+    }
+}
+
+priv fn middleware_now_ns() -> u64 {
+    if std.perf.steps() > 0u64 {
+        std.tasks.fiber_now()
+    } else {
+        std.perf.now_ns()
+    }
+}
+
+priv fn perf_elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0u64 } else { (end_ns - start_ns) / 1_000_000u64 }
+}
+
+priv fn record_metrics_ok(reg: MetricsRegistry, verb: str, resource: str, ok_code: str, start_ns: u64) {
+    let elapsed_ms = perf_elapsed_ms(start_ns, middleware_now_ns())
+    reg.inc_api_request(verb, resource, ok_code)
+    reg.observe_api_duration_ms(verb, resource, elapsed_ms)
+}
+
+priv fn record_metrics_err(
+    reg: MetricsRegistry,
+    verb: str,
+    resource: str,
+    err: marrow.kube.Error,
+    start_ns: u64,
+) {
+    let elapsed_ms = perf_elapsed_ms(start_ns, middleware_now_ns())
+    let code = kube_error_code(err)
+    reg.inc_api_request(verb, resource, code)
+    reg.observe_api_duration_ms(verb, resource, elapsed_ms)
+}
+
+priv struct ApiCallMeta {
+    verb: str,
+    resource: str,
+    ns: str,
+    name: str,
+}
+
+priv fn log_ok(meta: ApiCallMeta, ok_code: str, start_ns: u64) needs { std.Log } {
+    let elapsed_ms = perf_elapsed_ms(start_ns, middleware_now_ns())
+    std.Log.debug("kube api request", [
+        std.log.Field.Str("verb", meta.verb),
+        std.log.Field.Str("resource", meta.resource),
+        std.log.Field.Str("namespace", meta.ns),
+        std.log.Field.Str("name", meta.name),
+        std.log.Field.Str("status", ok_code),
+        std.log.Field.Uint("duration_ms", elapsed_ms),
+    ])
+}
+
+priv fn log_err(meta: ApiCallMeta, err: marrow.kube.Error, start_ns: u64) needs { std.Log } {
+    let elapsed_ms = perf_elapsed_ms(start_ns, middleware_now_ns())
+    let code = kube_error_code(err)
+    std.Log.warn("kube api request failed", [
+        std.log.Field.Str("verb", meta.verb),
+        std.log.Field.Str("resource", meta.resource),
+        std.log.Field.Str("namespace", meta.ns),
+        std.log.Field.Str("name", meta.name),
+        std.log.Field.Str("status", code),
+        std.log.Field.Uint("duration_ms", elapsed_ms),
+    ])
+}
+
+priv fn open_api_span(span_name: str, meta: ApiCallMeta) -> std.log.Span needs { std.Log } {
+    std.Log.span(span_name, [
+        std.log.Field.Str("verb", meta.verb),
+        std.log.Field.Str("resource", meta.resource),
+        std.log.Field.Str("namespace", meta.ns),
+        std.log.Field.Str("name", meta.name),
+    ])
+}
+
+/// Composable `marrow.kube.Api` retry middleware (`caps: []`) retrying transient errors
+/// (`Error.is_retryable()`, plus `409 Conflict` when `config.retry_conflicts` is enabled) up to
+/// `config.max_attempts`. Passes watch streaming operations straight through.
+pub layer ApiRetry(config: RetryConfig): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.get(gvr, ns, name)
+            match res {
+                .Ok(val) => return val
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+        marrow.kube.Api.get(gvr, ns, name)?
+    }
+
+    fn list(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.ListOptions,
+    ) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.list(gvr, ns, options)
+            match res {
+                .Ok(val) => return val
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+        marrow.kube.Api.list(gvr, ns, options)?
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.create(gvr, ns, body)
+            match res {
+                .Ok(val) => return val
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+        marrow.kube.Api.create(gvr, ns, body)?
+    }
+
+    fn update(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.update(gvr, ns, name, body)
+            match res {
+                .Ok(val) => return val
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+        marrow.kube.Api.update(gvr, ns, name, body)?
+    }
+
+    fn patch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.patch(gvr, ns, name, patch_type, body)
+            match res {
+                .Ok(val) => return val
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+        marrow.kube.Api.patch(gvr, ns, name, patch_type, body)?
+    }
+
+    fn patch_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)
+            match res {
+                .Ok(val) => return val
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+        marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)?
+    }
+
+    fn update_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.update_status(gvr, ns, name, body)
+            match res {
+                .Ok(val) => return val
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+        marrow.kube.Api.update_status(gvr, ns, name, body)?
+    }
+
+    fn apply(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.core.ApplyOptions,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.apply(gvr, ns, name, options, body)
+            match res {
+                .Ok(val) => return val
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+        marrow.kube.Api.apply(gvr, ns, name, options, body)?
+    }
+
+    fn delete(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.kube.DeleteOptions,
+    ) -> () fails { marrow.kube.Error } {
+        let max_tries = effective_max_attempts(config)
+        let attempt = 1u64
+        while true {
+            let res = try marrow.kube.Api.delete(gvr, ns, name, options)
+            match res {
+                .Ok(()) => return ()
+                .Err(err) => {
+                    if attempt < max_tries && should_retry_kube_error(config, err) {
+                        attempt += 1
+                        continue
+                    }
+                    fail err
+                }
+            }
+        }
+    }
+
+    fn watch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.WatchOptions,
+    ) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        marrow.kube.Api.watch(gvr, ns, options)?
+    }
+
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_next(id)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_try_next(id)?
+    }
+
+    fn watch_close(id: u64) {
+        marrow.kube.Api.watch_close(id)
+    }
+}
+
+/// Composable `marrow.kube.Api` metrics middleware (`caps: []`) recording
+/// `marrow_api_requests_total` and `marrow_api_request_duration_seconds` into `reg` for every API
+/// operation (both successes and errors), using `std.perf.now_ns()` without requiring `.Clock`.
+pub layer ApiMetrics(reg: MetricsRegistry): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.get(gvr, ns, name)
+        match res {
+            .Ok(val) => {
+                record_metrics_ok(reg, "get", gvr.resource, "200", start)
+                val
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "get", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn list(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.ListOptions,
+    ) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.list(gvr, ns, options)
+        match res {
+            .Ok(val) => {
+                record_metrics_ok(reg, "list", gvr.resource, "200", start)
+                val
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "list", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.create(gvr, ns, body)
+        match res {
+            .Ok(val) => {
+                record_metrics_ok(reg, "create", gvr.resource, "201", start)
+                val
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "create", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn update(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.update(gvr, ns, name, body)
+        match res {
+            .Ok(val) => {
+                record_metrics_ok(reg, "update", gvr.resource, "200", start)
+                val
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "update", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn patch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.patch(gvr, ns, name, patch_type, body)
+        match res {
+            .Ok(val) => {
+                record_metrics_ok(reg, "patch", gvr.resource, "200", start)
+                val
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "patch", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn patch_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)
+        match res {
+            .Ok(val) => {
+                record_metrics_ok(reg, "patch_status", gvr.resource, "200", start)
+                val
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "patch_status", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn update_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.update_status(gvr, ns, name, body)
+        match res {
+            .Ok(val) => {
+                record_metrics_ok(reg, "update_status", gvr.resource, "200", start)
+                val
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "update_status", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn apply(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.core.ApplyOptions,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.apply(gvr, ns, name, options, body)
+        match res {
+            .Ok(val) => {
+                record_metrics_ok(reg, "apply", gvr.resource, "200", start)
+                val
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "apply", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn delete(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.kube.DeleteOptions,
+    ) -> () fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.delete(gvr, ns, name, options)
+        match res {
+            .Ok(()) => {
+                record_metrics_ok(reg, "delete", gvr.resource, "200", start)
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "delete", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn watch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.WatchOptions,
+    ) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let res = try marrow.kube.Api.watch(gvr, ns, options)
+        match move res {
+            .Ok(handle) => {
+                record_metrics_ok(reg, "watch", gvr.resource, "200", start)
+                move handle
+            }
+            .Err(err) => {
+                record_metrics_err(reg, "watch", gvr.resource, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_next(id)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_try_next(id)?
+    }
+
+    fn watch_close(id: u64) {
+        marrow.kube.Api.watch_close(id)
+    }
+}
+
+/// Composable `marrow.kube.Api` structured logging middleware (`caps: []`) emitting `std.Log.debug`
+/// on success and `std.Log.warn` on errors with `verb`, `resource`, `namespace`, `name`, `status`,
+/// and `duration_ms` fields.
+pub layer ApiLog: marrow.kube.Api needs { marrow.kube.Api, std.Log } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "get", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let res = try marrow.kube.Api.get(gvr, ns, name)
+        match res {
+            .Ok(val) => {
+                log_ok(meta, "200", start)
+                val
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn list(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.ListOptions,
+    ) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "list", resource: gvr.resource.clone(), ns: ns.clone(), name: "" }
+        let res = try marrow.kube.Api.list(gvr, ns, options)
+        match res {
+            .Ok(val) => {
+                log_ok(meta, "200", start)
+                val
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "create", resource: gvr.resource.clone(), ns: ns.clone(), name: "" }
+        let res = try marrow.kube.Api.create(gvr, ns, body)
+        match res {
+            .Ok(val) => {
+                log_ok(meta, "201", start)
+                val
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn update(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "update", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let res = try marrow.kube.Api.update(gvr, ns, name, body)
+        match res {
+            .Ok(val) => {
+                log_ok(meta, "200", start)
+                val
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn patch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "patch", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let res = try marrow.kube.Api.patch(gvr, ns, name, patch_type, body)
+        match res {
+            .Ok(val) => {
+                log_ok(meta, "200", start)
+                val
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn patch_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "patch_status", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let res = try marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)
+        match res {
+            .Ok(val) => {
+                log_ok(meta, "200", start)
+                val
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn update_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "update_status", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let res = try marrow.kube.Api.update_status(gvr, ns, name, body)
+        match res {
+            .Ok(val) => {
+                log_ok(meta, "200", start)
+                val
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn apply(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.core.ApplyOptions,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "apply", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let res = try marrow.kube.Api.apply(gvr, ns, name, options, body)
+        match res {
+            .Ok(val) => {
+                log_ok(meta, "200", start)
+                val
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn delete(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.kube.DeleteOptions,
+    ) -> () fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "delete", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let res = try marrow.kube.Api.delete(gvr, ns, name, options)
+        match res {
+            .Ok(()) => {
+                log_ok(meta, "200", start)
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn watch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.WatchOptions,
+    ) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        let start = middleware_now_ns()
+        let meta = ApiCallMeta { verb: "watch", resource: gvr.resource.clone(), ns: ns.clone(), name: "" }
+        let res = try marrow.kube.Api.watch(gvr, ns, options)
+        match move res {
+            .Ok(handle) => {
+                log_ok(meta, "200", start)
+                move handle
+            }
+            .Err(err) => {
+                log_err(meta, err, start)
+                fail err
+            }
+        }
+    }
+
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_next(id)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_try_next(id)?
+    }
+
+    fn watch_close(id: u64) {
+        marrow.kube.Api.watch_close(id)
+    }
+}
+
+/// Composable `marrow.kube.Api` tracing middleware (`caps: []`) wrapping every Kubernetes API call
+/// in a `std.Log` span (`"kube.<verb>"`) that automatically marks span errors.
+pub layer ApiTrace: marrow.kube.Api needs { marrow.kube.Api, std.Log } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "get", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let span = open_api_span("kube.get", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.get(gvr, ns, name)?
+    }
+
+    fn list(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.ListOptions,
+    ) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "list", resource: gvr.resource.clone(), ns: ns.clone(), name: "" }
+        let span = open_api_span("kube.list", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.list(gvr, ns, options)?
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "create", resource: gvr.resource.clone(), ns: ns.clone(), name: "" }
+        let span = open_api_span("kube.create", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.create(gvr, ns, body)?
+    }
+
+    fn update(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "update", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let span = open_api_span("kube.update", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.update(gvr, ns, name, body)?
+    }
+
+    fn patch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "patch", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let span = open_api_span("kube.patch", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.patch(gvr, ns, name, patch_type, body)?
+    }
+
+    fn patch_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "patch_status", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let span = open_api_span("kube.patch_status", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)?
+    }
+
+    fn update_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "update_status", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let span = open_api_span("kube.update_status", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.update_status(gvr, ns, name, body)?
+    }
+
+    fn apply(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.core.ApplyOptions,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "apply", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let span = open_api_span("kube.apply", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.apply(gvr, ns, name, options, body)?
+    }
+
+    fn delete(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.kube.DeleteOptions,
+    ) -> () fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "delete", resource: gvr.resource.clone(), ns: ns.clone(), name: name.clone() }
+        let span = open_api_span("kube.delete", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.delete(gvr, ns, name, options)?
+    }
+
+    fn watch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.WatchOptions,
+    ) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        let meta = ApiCallMeta { verb: "watch", resource: gvr.resource.clone(), ns: ns.clone(), name: "" }
+        let span = open_api_span("kube.watch", meta)
+        defer span.end()
+        errdefer span.mark_error()
+        marrow.kube.Api.watch(gvr, ns, options)?
+    }
+
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_next(id)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_try_next(id)?
+    }
+
+    fn watch_close(id: u64) {
+        marrow.kube.Api.watch_close(id)
+    }
+}

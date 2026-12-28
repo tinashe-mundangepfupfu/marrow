@@ -1,0 +1,231 @@
+namespace marrow.kube
+
+priv fn str_to_bytes_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+test "AC-210 Api.Live REST paths, query encoding, headers, and error mapping over Transport.Scripted" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+
+    let cm_gvr = marrow.core.Gvr.core("v1", "configmaps")
+    let widget_gvr = marrow.core.Gvr.new("apps.marrow.io", "v1", "widgets")
+    let node_gvr = marrow.core.Gvr.core("v1", "nodes")
+
+    // Queue responses for: get (core ns), get (cluster-scoped), list (encoded query), create,
+    // update, patch (Merge), patch_status (JsonPatch), update_status, apply (SSA), delete (preconds)
+    script.push_response(HttpResponse.new(200, "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"cfg\"}}"))
+    script.push_response(HttpResponse.new(200, "{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"n1\"}}"))
+    script.push_response(HttpResponse.new(200, "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"List\",\"metadata\":{\"resourceVersion\":\"11\"},\"items\":[]}"))
+    script.push_response(HttpResponse.new(201, "{\"metadata\":{\"name\":\"w1\"}}"))
+    script.push_response(HttpResponse.new(200, "{\"metadata\":{\"name\":\"w1\"}}"))
+    script.push_response(HttpResponse.new(200, "{\"metadata\":{\"name\":\"w1\"}}"))
+    script.push_response(HttpResponse.new(200, "{\"metadata\":{\"name\":\"w1\"}}"))
+    script.push_response(HttpResponse.new(200, "{\"metadata\":{\"name\":\"w1\"}}"))
+    script.push_response(HttpResponse.new(200, "{\"metadata\":{\"name\":\"w1\"}}"))
+    script.push_response(HttpResponse.new(200, "{\"status\":\"Success\"}"))
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let _ = Api.get(cm_gvr, "default", "cfg")?
+        let _ = Api.get(node_gvr, "", "n1")?
+        let raw_list = Api.list(
+            widget_gvr,
+            "prod",
+            ListOptions.new()
+                .with_label_selector("app=web,env!=dev")
+                .with_field_selector("metadata.name=w1")
+                .with_resource_version("9")
+                .with_limit(50)
+                .with_continue_token("tok+1/2"),
+        )?
+        assert raw_list.metadata.resource_version == "11"
+
+        let _ = Api.create(widget_gvr, "prod", "{\"metadata\":{\"name\":\"w1\"}}")?
+        let _ = Api.update(widget_gvr, "prod", "w1", "{\"metadata\":{\"name\":\"w1\"}}")?
+        let _ = Api.patch(widget_gvr, "prod", "w1", .Merge, "{\"spec\":{\"replicas\":2}}")?
+        let _ = Api.patch_status(widget_gvr, "prod", "w1", .JsonPatch, "[{\"op\":\"replace\",\"path\":\"/status/phase\",\"value\":\"Ok\"}]")?
+        let _ = Api.update_status(widget_gvr, "prod", "w1", "{\"status\":{\"phase\":\"Ok\"}}")?
+        let _ = Api.apply(widget_gvr, "prod", "w1", marrow.core.ApplyOptions.forced("marrow-ctrl"), "{\"spec\":{\"replicas\":3}}")?
+        Api.delete(
+            widget_gvr,
+            "prod",
+            "w1",
+            DeleteOptions.new()
+                .with_propagation(.Foreground)
+                .with_precondition_rv("12")
+                .with_precondition_uid("uid-9"),
+        )?
+    }
+
+    let reqs = script.recorded_requests()
+    assert reqs.len() == 10
+
+    // 0: core namespaced GET
+    assert reqs[0].method == .Get
+    assert reqs[0].path_and_query == "/api/v1/namespaces/default/configmaps/cfg"
+    assert reqs[0].header_view("accept") == .Some("application/json")
+
+    // 1: core cluster-scoped GET
+    assert reqs[1].path_and_query == "/api/v1/nodes/n1"
+
+    // 2: grouped namespaced LIST with percent-encoded query params
+    assert reqs[2].path_and_query == "/apis/apps.marrow.io/v1/namespaces/prod/widgets?labelSelector=app%3Dweb%2Cenv%21%3Ddev&fieldSelector=metadata.name%3Dw1&resourceVersion=9&limit=50&continue=tok%2B1%2F2"
+
+    // 3: POST create
+    assert reqs[3].method == .Post
+    assert reqs[3].path_and_query == "/apis/apps.marrow.io/v1/namespaces/prod/widgets"
+    assert reqs[3].header_view("Content-Type") == .Some("application/json")
+
+    // 4: PUT update
+    assert reqs[4].method == .Put
+    assert reqs[4].path_and_query == "/apis/apps.marrow.io/v1/namespaces/prod/widgets/w1"
+
+    // 5: PATCH merge
+    assert reqs[5].method == .Patch
+    assert reqs[5].header_view("Content-Type") == .Some("application/merge-patch+json")
+
+    // 6: PATCH /status with JsonPatch
+    assert reqs[6].method == .Patch
+    assert reqs[6].path_and_query == "/apis/apps.marrow.io/v1/namespaces/prod/widgets/w1/status"
+    assert reqs[6].header_view("Content-Type") == .Some("application/json-patch+json")
+
+    // 7: PUT /status
+    assert reqs[7].method == .Put
+    assert reqs[7].path_and_query == "/apis/apps.marrow.io/v1/namespaces/prod/widgets/w1/status"
+    assert reqs[7].header_view("Content-Type") == .Some("application/json")
+
+    // 8: PATCH SSA with fieldManager & force=true
+    assert reqs[8].method == .Patch
+    assert reqs[8].path_and_query == "/apis/apps.marrow.io/v1/namespaces/prod/widgets/w1?fieldManager=marrow-ctrl&force=true"
+    assert reqs[8].header_view("Content-Type") == .Some("application/apply-patch+yaml")
+
+    // 9: DELETE with propagationPolicy & preconditions JSON body
+    assert reqs[9].method == .Delete
+    assert reqs[9].path_and_query == "/apis/apps.marrow.io/v1/namespaces/prod/widgets/w1?propagationPolicy=Foreground"
+    assert reqs[9].body.contains("\"resourceVersion\":\"12\"")
+    assert reqs[9].body.contains("\"uid\":\"uid-9\"")
+}
+
+test "AC-210 Api.Live HTTP error mapping (404, 409, 429 Retry-After, 503 non-JSON, client validation)" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+
+    let gvr = marrow.core.Gvr.core("v1", "configmaps")
+    script.push_response(HttpResponse.new(404, "{\"kind\":\"Status\",\"code\":404,\"reason\":\"NotFound\",\"message\":\"cm missing\",\"details\":{\"kind\":\"configmaps\",\"name\":\"c1\"}}"))
+    script.push_response(HttpResponse.new(409, "{\"kind\":\"Status\",\"code\":409,\"reason\":\"Conflict\",\"message\":\"stale rv\"}"))
+    script.push_response(HttpResponse.new(429, "{\"kind\":\"Status\",\"code\":429,\"reason\":\"TooManyRequests\",\"message\":\"throttled\"}").with_header("Retry-After", "12"))
+    script.push_response(HttpResponse.new(503, "gateway overloaded"))
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let r1 = try Api.get(gvr, "default", "c1")
+        let .Err(e1) = r1 else { assert false }
+        assert e1.is_not_found()
+
+        let r2 = try Api.update(gvr, "default", "c1", "{}")
+        let .Err(e2) = r2 else { assert false }
+        assert e2.is_conflict()
+
+        let r3 = try Api.list(gvr, "default", ListOptions.new())
+        let .Err(e3) = r3 else { assert false }
+        assert e3.is_rate_limited()
+        let .Some(st3) = e3.status_error() else { assert false }
+        assert st3.retry_after_seconds == .Some(12)
+
+        let r4 = try Api.get(gvr, "default", "c1")
+        let .Err(e4) = r4 else { assert false }
+        assert e4.is_retryable()
+        let .Some(st4) = e4.status_error() else { assert false }
+        assert st4.code == 503
+        assert st4.message == "gateway overloaded"
+
+        // Empty name and empty field_manager rejected client-side before calling transport.
+        let r5 = try Api.get(gvr, "default", "")
+        let .Err(e5) = r5 else { assert false }
+        assert e5 is .InvalidRequest { .. }
+
+        let r6 = try Api.apply(gvr, "default", "c1", marrow.core.ApplyOptions.new(""), "{}")
+        let .Err(e6) = r6 else { assert false }
+        assert e6 is .InvalidRequest { .. }
+    }
+}
+
+test "AC-210 Api.Live chunked NDJSON watch framing across arbitrary splits, bookmarks, ERROR 410, and close" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+
+    let gvr = marrow.core.Gvr.new("apps.marrow.io", "v1", "widgets")
+    let line1 = "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\",\"resourceVersion\":\"10\"},\"spec\":{\"replicas\":1,\"image\":\"v1\"}}}\n"
+    let line2 = "\r\n{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"11\"}}}\r\n"
+    let line3 = "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"code\":410,\"reason\":\"Gone\",\"message\":\"watch rv expired\"}}\n"
+
+    // Split arbitrarily mid-JSON across multiple chunks!
+    let combined = "${line1}${line2}${line3}"
+    let c1 = str_to_bytes_vec(combined[0..37].clone())
+    let c2 = str_to_bytes_vec(combined[37..120].clone())
+    let c3 = str_to_bytes_vec(combined[120..210].clone())
+    let c4 = str_to_bytes_vec(combined[210..combined.len()].clone())
+
+    script.push_stream(200, [HttpHeader.new("Content-Type", "application/json")], [move c1, move c2, move c3, move c4])
+
+    // Second stream returns HTTP 410 directly on open_stream.
+    let err_chunk = str_to_bytes_vec("{\"kind\":\"Status\",\"code\":410,\"reason\":\"Gone\",\"message\":\"initial rv too old\"}")
+    script.push_stream(410, [], [move err_chunk])
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let w = Api.watch(
+            gvr,
+            "default",
+            WatchOptions.from_resource_version("9")
+                .with_label_selector("app=web")
+                .with_timeout_seconds(60),
+        )?
+        defer WatchHandle.close(move w)
+        assert script.active_stream_count() == 1
+
+        // 1st frame: ADDED
+        let .Some(ev1) = w.next_typed<TestWidget>()? else { assert false }
+        match ev1 {
+            .Added(obj) => {
+                assert obj.metadata.name == "w1"
+                assert obj.metadata.resource_version == "10"
+                assert obj.spec.image == "v1"
+            }
+            _ => assert false
+        }
+
+        // 2nd frame: BOOKMARK (after blank keepalive CRLF line skipped)
+        let .Some(ev2) = w.next_typed<TestWidget>()? else { assert false }
+        assert ev2 == WatchEvent.Bookmark { resource_version: "11" }
+
+        // 3rd frame: ERROR -> fails Error.Status(410 Gone)
+        let r3 = try w.next()
+        let .Err(e3) = r3 else { assert false }
+        assert e3.is_gone()
+
+        // 4th call: clean EOF -> .None
+        let ev4 = w.next()?
+        assert ev4.is_none()
+
+        // Watch open receiving HTTP 410 fails immediately and closes stream.
+        let r_bad = try Api.watch(gvr, "default", WatchOptions.from_resource_version("1"))
+        match move r_bad {
+            .Ok(bh) => {
+                WatchHandle.close(move bh)
+                assert false
+            }
+            .Err(e_bad) => assert e_bad.is_gone()
+        }
+    }
+
+    // Defer closed the watch stream cleanly!
+    assert script.active_stream_count() == 0
+    let reqs = script.recorded_requests()
+    assert reqs[0].path_and_query == "/apis/apps.marrow.io/v1/namespaces/default/widgets?watch=true&allowWatchBookmarks=true&labelSelector=app%3Dweb&resourceVersion=9&timeoutSeconds=60"
+}

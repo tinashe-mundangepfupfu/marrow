@@ -1,0 +1,503 @@
+namespace marrow.webhook.http
+
+priv const JSON_CONTENT_TYPE: str = "application/json"
+priv const TEXT_CONTENT_TYPE: str = "text/plain; charset=utf-8"
+priv const SERVER_CANCEL_POLL_NS: u64 = 20_000_000u64
+
+/// Loaded PEM-encoded TLS certificate and private key pair tracked by `CertReloader`.
+@derive(std.Eq, std.Show)
+pub struct CertBundle {
+    /// PEM-encoded certificate chain (`tls.crt`).
+    pub cert_pem: str,
+    /// PEM-encoded private key (`tls.key`).
+    pub key_pem: str,
+    /// Monotonically increasing reload generation (starts at `1` on initial load).
+    pub generation: u64,
+}
+
+/// Hot-reloading TLS certificate bundle loader backed by `std.sys.Fs`.
+///
+/// Detects changes to on-disk PEM files and rejects empty or malformed PEM updates while keeping
+/// the last known-good `CertBundle` active (`FR-506`, `AC-505`).
+@derive(std.Eq, std.Show)
+pub struct CertReloader {
+    priv cert_path: str,
+    priv key_path: str,
+    priv bundle: CertBundle,
+}
+
+priv fn validate_pem_text(path: str, label: str, text: str) fails { marrow.webhook.Error } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail marrow.webhook.Error.invalid_config(
+            label,
+            "TLS ${label} file '${path}' is empty",
+            "write a valid PEM-encoded ${label} to '${path}'",
+        )
+    }
+    if !trimmed.contains("-----BEGIN ") || !trimmed.contains("-----END ") {
+        fail marrow.webhook.Error.invalid_config(
+            label,
+            "TLS ${label} file '${path}' does not contain PEM markers",
+            "provide PEM-encoded content starting with '-----BEGIN ' and ending with '-----END '",
+        )
+    }
+}
+
+priv fn read_pem_pair(cert_path: str, key_path: str) -> (str, str) needs { std.sys.Fs } fails { marrow.webhook.Error } {
+    let cert_pem = std.sys.Fs.read_text(cert_path) catch {
+        std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io(cert_path, kind.message())
+        std.Malformed { .. } => fail marrow.webhook.Error.io(cert_path, "certificate file is not valid UTF-8")
+    }
+    let key_pem = std.sys.Fs.read_text(key_path) catch {
+        std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io(key_path, kind.message())
+        std.Malformed { .. } => fail marrow.webhook.Error.io(key_path, "private key file is not valid UTF-8")
+    }
+    validate_pem_text(cert_path, "cert_pem", cert_pem)?
+    validate_pem_text(key_path, "key_pem", key_pem)?
+    (move cert_pem, move key_pem)
+}
+
+/// Loads the initial TLS certificate and private key from `cert_path` and `key_path`.
+pub fn CertReloader.load(
+    cert_path: str,
+    key_path: str,
+) -> CertReloader needs { std.sys.Fs } fails { marrow.webhook.Error } {
+    let (cert_pem, key_pem) = read_pem_pair(cert_path, key_path)?
+    CertReloader {
+        cert_path: cert_path.clone(),
+        key_path: key_path.clone(),
+        bundle: CertBundle {
+            cert_pem: move cert_pem,
+            key_pem: move key_pem,
+            generation: 1u64,
+        },
+    }
+}
+
+/// Re-reads the certificate and key files, updating `r` and incrementing `generation` when either
+/// file's contents changed. Returns `true` if a reload occurred, `false` if unchanged.
+///
+/// If reading or PEM validation fails, `r` preserves its previously loaded `CertBundle` unchanged.
+pub fn CertReloader.reload_if_changed(
+    mut r: CertReloader,
+) -> bool needs { std.sys.Fs } fails { marrow.webhook.Error } {
+    let (cert_pem, key_pem) = read_pem_pair(r.cert_path, r.key_path)?
+    if cert_pem == r.bundle.cert_pem && key_pem == r.bundle.key_pem {
+        return false
+    }
+    r.bundle = CertBundle {
+        cert_pem: move cert_pem,
+        key_pem: move key_pem,
+        generation: r.bundle.generation + 1u64,
+    }
+    true
+}
+
+/// Returns a snapshot of the currently active `CertBundle`.
+pub fn CertReloader.current(r: CertReloader) -> CertBundle {
+    r.bundle.clone()
+}
+
+/// Returns the current reload generation counter (starting at `1`).
+pub fn CertReloader.generation(r: CertReloader) -> u64 {
+    r.bundle.generation
+}
+
+/// Configuration for the Kubernetes admission and conversion webhook HTTP server.
+@derive(std.Eq, std.Show)
+pub struct ServerConfig {
+    /// TCP bind address in `"host:port"` format (defaults to `"0.0.0.0:9443"`).
+    pub bind_addr: str = "0.0.0.0:9443",
+    /// Optional path to PEM-encoded TLS server certificate file (`tls.crt`).
+    pub cert_path: Option<str> = .None,
+    /// Optional path to PEM-encoded TLS server private key file (`tls.key`).
+    pub key_path: Option<str> = .None,
+    /// HTTP path serving liveness health checks (`GET`, defaults to `"/healthz"`).
+    pub healthz_path: str = "/healthz",
+}
+
+impl std.Default for ServerConfig {
+    fn default() -> ServerConfig {
+        ServerConfig {
+            bind_addr: "0.0.0.0:9443",
+            cert_path: .None,
+            key_path: .None,
+            healthz_path: "/healthz",
+        }
+    }
+}
+
+/// Returns the default `ServerConfig` (`0.0.0.0:9443`, `/healthz`, no TLS files).
+pub fn ServerConfig.default() -> ServerConfig {
+    std.Default.default()
+}
+
+/// Constructs a `ServerConfig` bound to `bind_addr`.
+pub fn ServerConfig.new(bind_addr: str) -> ServerConfig {
+    ServerConfig {
+        bind_addr: bind_addr.clone(),
+        cert_path: .None,
+        key_path: .None,
+        healthz_path: "/healthz",
+    }
+}
+
+/// Configures `cert_path` and `key_path` on `config`.
+pub fn ServerConfig.with_tls_files(move config: ServerConfig, cert_path: str, key_path: str) -> ServerConfig {
+    config.cert_path = .Some(cert_path.clone())
+    config.key_path = .Some(key_path.clone())
+    config
+}
+
+/// Pure HTTP response returned by `Router.dispatch` without exposing any `pkg/http` types in
+/// `marrow.webhook.http`'s public API (`AC-UPG-01`).
+@derive(std.Eq, std.Show)
+pub struct RouteResponse {
+    /// HTTP status code (`200`, `400`, `404`, `405`, or `500`).
+    pub status: u16,
+    /// `Content-Type` header value.
+    pub content_type: str,
+    /// UTF-8 response body.
+    pub body: str,
+}
+
+/// Registered webhook route pairing an HTTP path with a non-capturing review handler function.
+pub struct RouteEntry {
+    /// HTTP request path (for example `"/validate"`, `"/mutate"`, or `"/convert"`).
+    pub path: str,
+    /// Non-capturing handler mapping incoming review JSON to response JSON or `marrow.webhook.Error`.
+    pub handler: fn(str) -> Result<str, marrow.webhook.Error>,
+}
+
+/// Pure admission & conversion webhook router mapping `POST` paths to webhook handlers and `GET`
+/// health probes to `healthz_path`.
+pub struct Router {
+    priv routes: Vec<RouteEntry>,
+    priv healthz_path: str = "/healthz",
+}
+
+/// Constructs an empty `Router` with healthz enabled at `"/healthz"`.
+pub fn Router.new() -> Router {
+    Router {
+        routes: [],
+        healthz_path: "/healthz",
+    }
+}
+
+/// Overrides the `GET` health check path on `r`.
+pub fn Router.with_healthz(move r: Router, path: str) -> Router {
+    r.healthz_path = path.clone()
+    r
+}
+
+/// Registers a `POST` webhook `handler` at `path`. If `path` was already registered, replaces its
+/// handler.
+pub fn Router.add_route(
+    mut r: Router,
+    path: str,
+    handler: fn(str) -> Result<str, marrow.webhook.Error>,
+) {
+    for i in 0..r.routes.len() {
+        if r.routes[i].path == path {
+            r.routes[i].handler = handler
+            return
+        }
+    }
+    r.routes.push(RouteEntry { path: path.clone(), handler: handler })
+}
+
+/// Returns the number of registered webhook `POST` routes on `r`.
+pub fn Router.route_count(r: Router) -> u64 {
+    r.routes.len()
+}
+
+priv fn strip_query(path: str) -> str {
+    let q_idx = try path.find("?")
+    match q_idx {
+        .Ok(i) => "${path[0..i]}"
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn encode_error_json(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", msg)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Dispatches an HTTP webhook request (`method`, `path`, `body`) through `r`:
+/// - `GET <healthz_path>` -> `200 OK` (`"ok\n"`), non-`GET` -> `405 Method Not Allowed`.
+/// - `POST <registered_path>` -> `200 OK` (`application/json`) on success, `400 Bad Request` on
+///   malformed review/decode errors, or `500 Internal Server Error` on other failures.
+/// - Non-`POST` on a registered webhook path -> `405 Method Not Allowed`.
+/// - Unknown path -> `404 Not Found`.
+pub fn Router.dispatch(r: Router, method: str, path: str, body: str) -> RouteResponse {
+    let clean_path = strip_query(path)
+
+    if clean_path == r.healthz_path {
+        if method == "GET" {
+            return RouteResponse {
+                status: 200u16,
+                content_type: TEXT_CONTENT_TYPE,
+                body: "ok\n",
+            }
+        }
+        return RouteResponse {
+            status: 405u16,
+            content_type: TEXT_CONTENT_TYPE,
+            body: "method not allowed\n",
+        }
+    }
+
+    for i in 0..r.routes.len() {
+        if r.routes[i].path == clean_path {
+            if method != "POST" {
+                return RouteResponse {
+                    status: 405u16,
+                    content_type: TEXT_CONTENT_TYPE,
+                    body: "method not allowed\n",
+                }
+            }
+            let run = r.routes[i].handler
+            match run(body) {
+                .Ok(resp_json) => {
+                    return RouteResponse {
+                        status: 200u16,
+                        content_type: JSON_CONTENT_TYPE,
+                        body: resp_json.clone(),
+                    }
+                }
+                .Err(err) => {
+                    let status = match err {
+                        .InvalidReview { .. } | .Decode { .. } => 400u16
+                        _ => 500u16
+                    }
+                    return RouteResponse {
+                        status: status,
+                        content_type: JSON_CONTENT_TYPE,
+                        body: encode_error_json(std.text.show(err)),
+                    }
+                }
+            }
+        }
+    }
+
+    RouteResponse {
+        status: 404u16,
+        content_type: TEXT_CONTENT_TYPE,
+        body: "not found\n",
+    }
+}
+
+priv fn method_to_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn parse_ipv4_host(host: str) -> u32 fails { marrow.webhook.Error } {
+    if host.is_empty() || host == "0.0.0.0" {
+        return http.ANY_ADDR
+    }
+    if host == "localhost" || host == "127.0.0.1" {
+        return http.LOOPBACK
+    }
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        fail marrow.webhook.Error.invalid_config(
+            "bind_addr",
+            "unsupported IPv4 host '${host}'",
+            "use an IPv4 address such as '0.0.0.0:9443' or '127.0.0.1:9443'",
+        )
+    }
+    let acc = 0u64
+    for i in 0..4 {
+        let octet = std.num.parse_u64(parts[i]) catch {
+            _ => fail marrow.webhook.Error.invalid_config(
+                "bind_addr",
+                "invalid IPv4 octet '${parts[i]}' in '${host}'",
+                "each IPv4 octet must be an integer in 0..=255",
+            )
+        }
+        if octet > 255u64 {
+            fail marrow.webhook.Error.invalid_config(
+                "bind_addr",
+                "IPv4 octet out of range in '${host}'",
+                "each IPv4 octet must be in 0..=255",
+            )
+        }
+        acc = (acc << 8) | octet
+    }
+    acc.to_u32()
+}
+
+priv fn parse_bind_addr(bind_addr: str) -> (u32, u16) fails { marrow.webhook.Error } {
+    let trimmed = bind_addr.trim()
+    let colon_idx = trimmed.find(":") catch {
+        std.NotFound {} => fail marrow.webhook.Error.invalid_config(
+            "bind_addr",
+            "missing ':port' in bind_addr '${bind_addr}'",
+            "specify bind_addr as 'host:port', for example '0.0.0.0:9443'",
+        )
+    }
+    let host = "${trimmed[0..colon_idx]}"
+    let port_str = "${trimmed[(colon_idx + 1)..trimmed.len()]}"
+    let port_u64 = std.num.parse_u64(port_str) catch {
+        _ => fail marrow.webhook.Error.invalid_config(
+            "bind_addr",
+            "invalid TCP port '${port_str}' in bind_addr '${bind_addr}'",
+            "port must be an integer in 0..=65535",
+        )
+    }
+    if port_u64 > 65535u64 {
+        fail marrow.webhook.Error.invalid_config(
+            "bind_addr",
+            "TCP port ${port_u64} exceeds 65535",
+            "port must be an integer in 0..=65535",
+        )
+    }
+    let ip = parse_ipv4_host(host)?
+    (ip, port_u64.to_u16())
+}
+
+priv fn validate_server_config(cfg: ServerConfig) fails { marrow.webhook.Error } {
+    let _ = parse_bind_addr(cfg.bind_addr)?
+    if cfg.cert_path.is_some() != cfg.key_path.is_some() {
+        fail marrow.webhook.Error.invalid_config(
+            "tls",
+            "cert_path and key_path must either both be set or both be omitted",
+            "use ServerConfig.with_tls_files(cert_path, key_path)",
+        )
+    }
+    if cfg.cert_path is .Some(cp) {
+        if cp.trim().is_empty() {
+            fail marrow.webhook.Error.invalid_config("cert_path", "cert_path must not be empty", "provide a valid path to tls.crt")
+        }
+    }
+    if cfg.key_path is .Some(kp) {
+        if kp.trim().is_empty() {
+            fail marrow.webhook.Error.invalid_config("key_path", "key_path must not be empty", "provide a valid path to tls.key")
+        }
+    }
+}
+
+/// Private `http.App` layer bridging `Router` onto `pkg/http` without leaking any `http.*` types
+/// into `marrow.webhook.http`'s public API (`AC-UPG-01`).
+priv layer WebhookApp(router: Router): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, router.healthz_path, 1u32)?
+        for i in 0..router.routes.len() {
+            let route_id = (i + 2).to_u32()
+            b.add(.Post, router.routes[i].path, route_id)?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 404u16 {
+            return http.Response.text(404u16, "not found\n")
+                .with_content_type(TEXT_CONTENT_TYPE)
+        }
+        if req.match_status == 405u16 {
+            let allow = if req.allow.is_empty() { "POST" } else { req.allow.clone() }
+            return http.Response.text(405u16, "method not allowed\n")
+                .with_content_type(TEXT_CONTENT_TYPE)
+                .with_header("Allow", allow)
+        }
+        let method_str = method_to_str(req.method())
+        let path_res = try std.text.from_utf8_slice(req.path())
+        let .Ok(path_str) = path_res else {
+            return http.Response.text(400u16, encode_error_json("invalid UTF-8 request path"))
+                .with_content_type(JSON_CONTENT_TYPE)
+        }
+        let body_res = try std.text.from_utf8_slice(req.body_bytes())
+        let .Ok(body_str) = body_res else {
+            return http.Response.text(400u16, encode_error_json("invalid UTF-8 request body"))
+                .with_content_type(JSON_CONTENT_TYPE)
+        }
+        let resp = router.dispatch(method_str, path_str, body_str)
+        let out = http.Response.text(resp.status, resp.body)
+            .with_content_type(resp.content_type)
+        if resp.status == 405u16 {
+            let allow_hdr = if strip_query(path_str) == router.healthz_path { "GET" } else { "POST" }
+            out.with_header("Allow", allow_hdr)
+        } else {
+            out
+        }
+    }
+}
+
+/// Serves registered admission and conversion webhook routes on `config.bind_addr` until `cancel`
+/// fires, draining active connections gracefully before returning.
+///
+/// Satisfied by `provide { std.sys.Host, std.tasks.PoolTasks }` in webhook binaries without
+/// exposing any `http.*` or `tls.*` types in its public signature (`AC-UPG-01`).
+pub fn serve_webhooks(
+    config: ServerConfig,
+    router: Router,
+    cancel: std.tasks.CancelToken,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { marrow.webhook.Error } {
+    validate_server_config(config)?
+    let (addr, port) = parse_bind_addr(config.bind_addr)?
+    let opts = http.ServeOptions {
+        addr: addr,
+        tick_ms: .Some(50u64),
+        drain_ms: 5000u64,
+    }
+
+    let stopped = std.sync.Atomic.new<bool>(false)
+    let server_err: Option<marrow.webhook.Error> = .None
+
+    scope {
+        let cancel_watcher = fork {
+            while !stopped.load(std.sync.Ordering.SeqCst) && !std.tasks.scope_cancelled() {
+                if cancel.wait_timeout(SERVER_CANCEL_POLL_NS) {
+                    stopped.store(true, std.sync.Ordering.SeqCst)
+                    break
+                }
+            }
+        }
+
+        provide { WebhookApp(router) } {
+            http.serve_with(port, opts) { _now_ns =>
+                if stopped.load(std.sync.Ordering.SeqCst) || std.tasks.scope_cancelled() {
+                    http.TickAction.Stop
+                } else {
+                    http.TickAction.Continue
+                }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    server_err = .Some(marrow.webhook.Error.io(
+                        config.bind_addr,
+                        kind.message(),
+                    ))
+                }
+                rc => {
+                    server_err = .Some(marrow.webhook.Error.invalid_config(
+                        "routes",
+                        "webhook server route conflict: ${std.text.show(rc)}",
+                        "ensure webhook routes and healthz_path are distinct paths starting with '/'",
+                    ))
+                }
+            }
+        }
+
+        stopped.store(true, std.sync.Ordering.SeqCst)
+        cancel_watcher.join_ok()
+    }
+
+    if server_err is .Some(err) {
+        fail err
+    }
+}

@@ -1,0 +1,215 @@
+namespace marrow.schema
+
+priv fn assert_rbac_err(res: Result<(), Error>, expected_path: str) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => {
+            assert err.path == expected_path
+            assert !err.message.is_empty()
+            assert !err.hint.is_empty()
+        }
+    }
+}
+
+test "Verb wire strings and preset builders" {
+    assert Verb.Get.as_str() == "get"
+    assert Verb.List.as_str() == "list"
+    assert Verb.Watch.as_str() == "watch"
+    assert Verb.Create.as_str() == "create"
+    assert Verb.Update.as_str() == "update"
+    assert Verb.Patch.as_str() == "patch"
+    assert Verb.Delete.as_str() == "delete"
+    assert Verb.DeleteCollection.as_str() == "deletecollection"
+    assert Verb.All.as_str() == "*"
+    assert Verb.read_only().len() == 3
+    assert Verb.read_write().len() == 7
+    assert Verb.status_write().len() == 3
+    assert Verb.finalizers_write().len() == 1
+}
+
+test "AC-110 canonicalize_rules deduplicates, merges overlapping targets, and sorts deterministically" {
+    let raw: Vec<PolicyRule> = [
+        PolicyRule.new(["batch.marrow.io", "batch.marrow.io"], ["cronjobs"], [.Watch, .Get, .Get]),
+        PolicyRule.new(["batch.marrow.io"], ["cronjobs"], [.List, .Update, .Get]),
+        PolicyRule.new([""], ["events", "configmaps", "events"], [.Patch, .Create]),
+        PolicyRule.new(["apps"], ["deployments"], [.Get]).resource_names(["web", "api", "web"]),
+    ]
+
+    let canon = canonicalize_rules(move raw)
+    assert canon.len() == 3
+
+    // Core group "" sorts first
+    assert canon[0].api_groups == [""]
+    assert canon[0].resources == ["configmaps", "events"]
+    assert canon[0].verbs == [.Create, .Patch]
+
+    // "apps" sorts second
+    assert canon[1].api_groups == ["apps"]
+    assert canon[1].resources == ["deployments"]
+    assert canon[1].resource_names == ["api", "web"]
+    assert canon[1].verbs == [.Get]
+
+    // Merged "batch.marrow.io" cronjobs sorts third with unioned sorted verbs
+    assert canon[2].api_groups == ["batch.marrow.io"]
+    assert canon[2].resources == ["cronjobs"]
+    assert canon[2].verbs == [.Get, .List, .Update, .Watch]
+}
+
+test "AC-110 ClusterRoleSpec, RoleSpec, and multi-document YAML round-trip via pkg/yaml" {
+    let crd = CrdSpec.new("batch.marrow.io", "CronJob", "cronjobs")
+        .version(CrdVersion.new("v1", Schema.object().req("schedule", Schema.string())))
+    let cron_gvr = crd.gvr("v1")
+    let jobs_gvr = marrow.core.Gvr.new("batch", "v1", "jobs")
+    let events_gvr = marrow.core.Gvr.core("v1", "events")
+
+    let cluster_role = ClusterRoleSpec.new("cronjob-manager-role")
+        .label("app.kubernetes.io/name", "cronjob-operator")
+        .annotation("marrow.io/rbac", "minimal")
+        .rule(PolicyRule.for_crd(crd, Verb.read_write()))
+        .rule(PolicyRule.for_status(cron_gvr))
+        .rule(PolicyRule.for_finalizers(cron_gvr))
+        .rules([
+            PolicyRule.read_only(jobs_gvr),
+            PolicyRule.for_gvr(jobs_gvr, [.Create, .Delete]),
+            PolicyRule.for_gvr(events_gvr, [.Create, .Patch]),
+        ])
+
+    let cr_yaml = cluster_role.to_yaml()?
+    assert cr_yaml.ends_with("\n")
+    assert !cr_yaml.contains("resourceNames:")
+
+    let cr_doc = yaml.parse(cr_yaml)?
+    let .Some(cr_root) = cr_doc.root_id() else { assert false; return }
+    let .Some(cr_api) = cr_doc.get(cr_root, "apiVersion") else { assert false; return }
+    let .Some(cr_kind) = cr_doc.get(cr_root, "kind") else { assert false; return }
+    assert cr_doc.as_str(cr_api) == .Some("rbac.authorization.k8s.io/v1")
+    assert cr_doc.as_str(cr_kind) == .Some("ClusterRole")
+    let .Some(cr_rules) = cr_doc.get(cr_root, "rules") else { assert false; return }
+    // jobs read_only + jobs create/delete merge into 1 rule => 5 total canonical rules
+    assert cr_doc.child_count(cr_rules) == 5
+
+    // First canonical rule is core "" events
+    let .Some(r0) = cr_doc.at(cr_rules, 0) else { assert false; return }
+    let .Some(r0_grps) = cr_doc.get(r0, "apiGroups") else { assert false; return }
+    let .Some(r0_g0) = cr_doc.at(r0_grps, 0) else { assert false; return }
+    assert cr_doc.as_str(r0_g0) == .Some("")
+
+    let leases_gvr = marrow.core.Gvr.new("coordination.k8s.io", "v1", "leases")
+    let role = RoleSpec.new("marrow-system", "cronjob-leader-election-role")
+        .label("component", "leader-election")
+        .annotation("tier", "control-plane")
+        .rule(PolicyRule.for_gvr(leases_gvr, [.Get, .Create, .Update]).resource_names(["marrow-leader"]))
+        .rules([PolicyRule.new([""], ["configmaps"], [.All])])
+
+    let role_yaml = role.to_yaml()?
+    let role_doc = yaml.parse(role_yaml)?
+    let .Some(r_root) = role_doc.root_id() else { assert false; return }
+    let .Some(r_kind) = role_doc.get(r_root, "kind") else { assert false; return }
+    assert role_doc.as_str(r_kind) == .Some("Role")
+    let .Some(r_meta) = role_doc.get(r_root, "metadata") else { assert false; return }
+    let .Some(r_ns) = role_doc.get(r_meta, "namespace") else { assert false; return }
+    let .Some(r_name) = role_doc.get(r_meta, "name") else { assert false; return }
+    assert role_doc.as_str(r_ns) == .Some("marrow-system")
+    assert role_doc.as_str(r_name) == .Some("cronjob-leader-election-role")
+
+    let .Some(r_rules) = role_doc.get(r_root, "rules") else { assert false; return }
+    assert role_doc.child_count(r_rules) == 2
+    let .Some(cm_rule) = role_doc.at(r_rules, 0) else { assert false; return }
+    let .Some(cm_verbs) = role_doc.get(cm_rule, "verbs") else { assert false; return }
+    let .Some(cm_v0) = role_doc.at(cm_verbs, 0) else { assert false; return }
+    assert role_doc.as_str(cm_v0) == .Some("*")
+
+    let .Some(lease_rule) = role_doc.at(r_rules, 1) else { assert false; return }
+    let .Some(rnames) = role_doc.get(lease_rule, "resourceNames") else { assert false; return }
+    let .Some(rn0) = role_doc.at(rnames, 0) else { assert false; return }
+    assert role_doc.as_str(rn0) == .Some("marrow-leader")
+
+    // Multi-document bundle: CRD + ClusterRole + Role
+    let crd_yaml = crd.to_yaml()?
+    let bundle = join_yaml_documents([crd_yaml, cr_yaml, role_yaml])
+    let parsed_all = yaml.parse_all(bundle)?
+    assert parsed_all.doc_count() == 3
+
+    let .Some(d0) = parsed_all.doc_root(0) else { assert false; return }
+    let .Some(d1) = parsed_all.doc_root(1) else { assert false; return }
+    let .Some(d2) = parsed_all.doc_root(2) else { assert false; return }
+    let .Some(dk0) = parsed_all.get(d0, "kind") else { assert false; return }
+    let .Some(dk1) = parsed_all.get(d1, "kind") else { assert false; return }
+    let .Some(dk2) = parsed_all.get(d2, "kind") else { assert false; return }
+    assert parsed_all.as_str(dk0) == .Some("CustomResourceDefinition")
+    assert parsed_all.as_str(dk1) == .Some("ClusterRole")
+    assert parsed_all.as_str(dk2) == .Some("Role")
+}
+
+test "RBAC validation rejects invalid names, namespaces, and empty or malformed rules" {
+    let ok_rule = PolicyRule.new([""], ["pods"], [.Get])
+
+    assert_rbac_err(try ClusterRoleSpec.new("").rule(ok_rule.clone()).validate(), "clusterRole.name")
+    assert_rbac_err(try ClusterRoleSpec.new("bad/name").rule(ok_rule.clone()).validate(), "clusterRole.name")
+    assert_rbac_err(try ClusterRoleSpec.new("ok-role").validate(), "clusterRole.rules")
+    assert_rbac_err(
+        try ClusterRoleSpec.new("ok-role").rule(PolicyRule.new([], ["pods"], [.Get])).validate(),
+        "clusterRole.rules[0].apiGroups",
+    )
+    assert_rbac_err(
+        try ClusterRoleSpec.new("ok-role").rule(PolicyRule.new([""], [], [.Get])).validate(),
+        "clusterRole.rules[0].resources",
+    )
+    assert_rbac_err(
+        try ClusterRoleSpec.new("ok-role").rule(PolicyRule.new([""], [""], [.Get])).validate(),
+        "clusterRole.rules[0].resources[0]",
+    )
+    assert_rbac_err(
+        try ClusterRoleSpec.new("ok-role").rule(PolicyRule.new([""], ["pods"], [.Get]).resource_names([""])).validate(),
+        "clusterRole.rules[0].resourceNames[0]",
+    )
+    assert_rbac_err(
+        try ClusterRoleSpec.new("ok-role").rule(PolicyRule.new([""], ["pods"], [])).validate(),
+        "clusterRole.rules[0].verbs",
+    )
+
+    assert_rbac_err(try RoleSpec.new("BAD_NS", "ok").rule(ok_rule.clone()).validate(), "role.namespace")
+    assert_rbac_err(try RoleSpec.new("default", "").rule(ok_rule.clone()).validate(), "role.name")
+    assert_rbac_err(try RoleSpec.new("default", "ok").validate(), "role.rules")
+    assert_rbac_err(
+        try RoleSpec.new("default", "ok").label("bad label", "v").rule(ok_rule.clone()).validate(),
+        "role.metadata.labels.bad label",
+    )
+}
+
+test "AC-111 RBAC YAML output is byte-identical across shuffled rule and metadata insertion orders" {
+    let a = ClusterRoleSpec.new("deterministic-role")
+        .label("z", "1")
+        .label("a", "2")
+        .annotation("b.io/k", "v2")
+        .annotation("a.io/k", "v1")
+        .rule(PolicyRule.new(["batch.marrow.io"], ["cronjobs"], [.Watch, .Get]))
+        .rule(PolicyRule.new([""], ["events"], [.Patch, .Create]))
+        .rule(PolicyRule.new(["batch.marrow.io"], ["cronjobs"], [.List, .Get]))
+
+    let b = ClusterRoleSpec.new("deterministic-role")
+        .label("a", "2")
+        .label("z", "1")
+        .annotation("a.io/k", "v1")
+        .annotation("b.io/k", "v2")
+        .rule(PolicyRule.new(["batch.marrow.io"], ["cronjobs"], [.List]))
+        .rule(PolicyRule.new(["batch.marrow.io"], ["cronjobs"], [.Get, .Watch]))
+        .rule(PolicyRule.new([""], ["events"], [.Create, .Patch]))
+
+    assert a.to_yaml()? == b.to_yaml()?
+
+    let ra = RoleSpec.new("prod", "app-role")
+        .label("b", "2")
+        .label("a", "1")
+        .rule(PolicyRule.new(["apps"], ["deployments"], [.Update, .Get]))
+        .rule(PolicyRule.new([""], ["secrets"], [.Get]).resource_names(["s2", "s1"]))
+
+    let rb = RoleSpec.new("prod", "app-role")
+        .label("a", "1")
+        .label("b", "2")
+        .rule(PolicyRule.new([""], ["secrets"], [.Get]).resource_names(["s1", "s2"]))
+        .rule(PolicyRule.new(["apps"], ["deployments"], [.Get]))
+        .rule(PolicyRule.new(["apps"], ["deployments"], [.Update]))
+
+    assert ra.to_yaml()? == rb.to_yaml()?
+}

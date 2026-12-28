@@ -1,0 +1,1130 @@
+namespace marrow.kube
+
+@derive(std.Eq)
+priv struct JsonEntry {
+    key: str,
+    value: JsonVal,
+}
+
+@derive(std.Eq)
+priv enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<JsonEntry>),
+}
+
+priv fn parse_json_val_pull(mut p: std.json.Pull, raw: [u8], depth: u64) -> JsonVal fails { Error } {
+    if depth >= std.json.MAX_DEPTH {
+        fail Error.Decode {
+            context: "json",
+            detail: "JSON nesting depth exceeds maximum allowed depth",
+        }
+    }
+    let k = p.peek_kind() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+    match k {
+        .Null => {
+            p.read_null() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+            JsonVal.Null
+        }
+        .Bool => {
+            let b = p.read_bool() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+            JsonVal.Bool(b)
+        }
+        .Number => {
+            let start = std.json.skip_ws(raw, p.offset())
+            p.skip_value() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+            let end = trim_trailing_ws(raw, start, p.offset())
+            let num_str = std.text.from_utf8_slice(raw[start..end]) catch {
+                std.Malformed { .. } => fail Error.Decode { context: "json", detail: "invalid UTF-8 in number" }
+            }
+            JsonVal.Num(move num_str)
+        }
+        .Str => {
+            let s = p.read_str() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+            JsonVal.Str(move s)
+        }
+        .Array => {
+            p.enter_array() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+            let items: Vec<JsonVal> = []
+            while true {
+                let elem_opt = p.next_elem_kind() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+                if elem_opt.is_none() {
+                    break
+                }
+                let item = parse_json_val_pull(mut p, raw, depth + 1)?
+                items.push(move item)
+            }
+            JsonVal.Arr(move items)
+        }
+        .Object => {
+            p.enter_object() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+            let entries: Vec<JsonEntry> = []
+            while true {
+                let key_opt = p.next_field_key() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+                let .Some(key_raw) = key_opt else { break }
+                let key_str = decode_json_key(key_raw)?
+                let val = parse_json_val_pull(mut p, raw, depth + 1)?
+                obj_entries_set(mut entries, key_str, move val)
+            }
+            JsonVal.Obj(move entries)
+        }
+    }
+}
+
+priv fn decode_json_key(raw_key: [u8]) -> str fails { Error } {
+    let has_escape = for i in 0..raw_key.len {
+        if raw_key[i] == '\\' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_escape {
+        return std.text.from_utf8_slice(raw_key) catch {
+            std.Malformed { .. } => fail Error.Decode { context: "json key", detail: "invalid UTF-8 in object key" }
+        }
+    }
+    let quoted = std.bytes.Bytes.with_capacity(raw_key.len + 2)
+    quoted.push_byte('"')
+    quoted.push_bytes(raw_key)
+    quoted.push_byte('"')
+    let at: u64 = 0
+    std.json.get_str(quoted.view_of(), mut at) catch {
+        err => fail Error.Decode { context: "json key", detail: err.format() }
+    }
+}
+
+priv fn parse_json_val(raw: str) -> JsonVal fails { Error } {
+    let c = std.json.Cursor.new(raw)
+    let p = c.to_pull() catch { err => fail Error.Decode { context: "json", detail: err.format() } }
+    let v = parse_json_val_pull(mut p, raw, 0)?
+    if !p.at_end() {
+        fail Error.Decode { context: "json", detail: "unexpected trailing data after JSON value" }
+    }
+    v
+}
+
+priv fn write_json_str_bytes(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hex_upper_nibble(b >> 4))
+            out.push_byte(hex_upper_nibble(b & 0x0f))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_json_val(v: JsonVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => {
+            if b { out.push_str("true") } else { out.push_str("false") }
+        }
+        .Num(n) => out.push_str(n)
+        .Str(s) => write_json_str_bytes(mut out, s)
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                write_json_val(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj(entries) => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                write_json_str_bytes(mut out, entries[i].key)
+                out.push_byte(':')
+                write_json_val(entries[i].value, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn encode_json_val(v: JsonVal) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    write_json_val(v, mut out)
+    bytes_to_str_lossless(out)
+}
+
+priv fn obj_entries_find(entries: Vec<JsonEntry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn obj_entries_set(mut entries: Vec<JsonEntry>, key: str, move val: JsonVal) {
+    if obj_entries_find(entries, key) is .Some(idx) {
+        entries[idx].value = move val
+        return
+    }
+    entries.push(JsonEntry { key: key.clone(), value: move val })
+}
+
+priv fn obj_entries_remove(mut entries: Vec<JsonEntry>, key: str) -> bool {
+    let .Some(remove_idx) = obj_entries_find(entries, key) else { return false }
+    let prev = std.mem.take(mut entries)
+    for i in 0..prev.len() {
+        if i != remove_idx {
+            entries.push(prev[i].clone())
+        }
+    }
+    true
+}
+
+priv fn json_obj_get_cloned(v: JsonVal, key: str) -> Option<JsonVal> {
+    match v {
+        .Obj(entries) => {
+            if obj_entries_find(entries, key) is .Some(idx) {
+                .Some(entries[idx].value.clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn json_obj_set(mut v: JsonVal, key: str, move val: JsonVal) {
+    match v {
+        .Obj(entries) => {
+            let next = entries.clone()
+            obj_entries_set(mut next, key, move val)
+            v = JsonVal.Obj(move next)
+        }
+        _ => {
+            let next: Vec<JsonEntry> = []
+            obj_entries_set(mut next, key, move val)
+            v = JsonVal.Obj(move next)
+        }
+    }
+}
+
+priv fn json_obj_remove(mut v: JsonVal, key: str) -> bool {
+    match v {
+        .Obj(entries) => {
+            let next = entries.clone()
+            let removed = obj_entries_remove(mut next, key)
+            v = JsonVal.Obj(move next)
+            removed
+        }
+        _ => false
+    }
+}
+
+/// Applies RFC 7396 JSON Merge Patch to `target`.
+priv fn apply_merge_patch(target: JsonVal, patch: JsonVal) -> JsonVal {
+    match patch {
+        .Obj(p_entries) => {
+            let base: Vec<JsonEntry> = match target {
+                .Obj(t_entries) => t_entries.clone()
+                _ => []
+            }
+            for i in 0..p_entries.len() {
+                let k = p_entries[i].key
+                let pv = p_entries[i].value
+                if pv is .Null {
+                    let _ = obj_entries_remove(mut base, k)
+                } else if obj_entries_find(base, k) is .Some(idx) {
+                    let merged = apply_merge_patch(base[idx].value, pv)
+                    base[idx].value = move merged
+                } else {
+                    let cleaned = apply_merge_patch(JsonVal.Obj([]), pv)
+                    obj_entries_set(mut base, k, move cleaned)
+                }
+            }
+            JsonVal.Obj(move base)
+        }
+        _ => patch.clone()
+    }
+}
+
+priv fn decode_json_pointer_token(tok: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < tok.len() {
+        if tok.byte(i) == '~' && i + 1 < tok.len() {
+            let nxt = tok.byte(i + 1)
+            if nxt == '1' {
+                out.push("/")
+                i += 2
+                continue
+            } else if nxt == '0' {
+                out.push("~")
+                i += 2
+                continue
+            }
+        }
+        let ch = std.text.get_view(tok, i, i + 1) ?? ""
+        out.push(ch)
+        i += 1
+    }
+    out
+}
+
+priv fn parse_json_pointer(path: str) -> Vec<str> fails { Error } {
+    if path.is_empty() {
+        return []
+    }
+    if path.byte(0) != '/' {
+        fail Error.Status(marrow.core.StatusError.invalid(
+            "",
+            "JSON Patch path '$path' must start with '/'",
+        ))
+    }
+    let tokens: Vec<str> = []
+    let start: u64 = 1
+    for i in 1..path.len() {
+        if path.byte(i) == '/' {
+            let seg = path[start..i].clone()
+            tokens.push(decode_json_pointer_token(seg))
+            start = i + 1
+        }
+    }
+    let last = path[start..path.len()].clone()
+    tokens.push(decode_json_pointer_token(last))
+    tokens
+}
+
+priv fn parse_array_index(tok: str) -> u64 fails { Error } {
+    std.num.parse_u64(tok) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Error.Status(marrow.core.StatusError.invalid(
+            "",
+            "invalid JSON Patch array index '$tok'",
+        ))
+    }
+}
+
+priv fn json_patch_op_at(
+    target: JsonVal,
+    tokens: [str],
+    depth: u64,
+    op: str,
+    val: JsonVal,
+) -> JsonVal fails { Error } {
+    if depth >= tokens.len {
+        if op == "add" || op == "replace" {
+            return val.clone()
+        }
+        fail Error.Status(marrow.core.StatusError.invalid("", "cannot remove root JSON document"))
+    }
+    let tok = tokens[depth]
+    let is_leaf = (depth + 1) == tokens.len
+
+    match target {
+        .Obj(entries) => {
+            let next = entries.clone()
+            if is_leaf {
+                if op == "add" {
+                    obj_entries_set(mut next, tok, val.clone())
+                    return JsonVal.Obj(move next)
+                } else if op == "replace" {
+                    let .Some(idx) = obj_entries_find(next, tok) else {
+                        fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch replace target '$tok' does not exist"))
+                    }
+                    next[idx].value = val.clone()
+                    return JsonVal.Obj(move next)
+                } else if op == "remove" {
+                    if !obj_entries_remove(mut next, tok) {
+                        fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch remove target '$tok' does not exist"))
+                    }
+                    return JsonVal.Obj(move next)
+                }
+                fail Error.Status(marrow.core.StatusError.invalid("", "unsupported JSON Patch op '$op'"))
+            } else {
+                let .Some(idx) = obj_entries_find(next, tok) else {
+                    fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch parent path segment '$tok' not found"))
+                }
+                let updated = json_patch_op_at(next[idx].value.clone(), tokens, depth + 1, op, val)?
+                next[idx].value = move updated
+                JsonVal.Obj(move next)
+            }
+        }
+        .Arr(items) => {
+            let next = items.clone()
+            if is_leaf {
+                if op == "add" {
+                    if tok == "-" {
+                        next.push(val.clone())
+                        return JsonVal.Arr(move next)
+                    }
+                    let idx = parse_array_index(tok)?
+                    if idx > next.len() {
+                        fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch array index $idx out of bounds"))
+                    }
+                    let rebuilt: Vec<JsonVal> = []
+                    for i in 0..next.len() {
+                        if i == idx {
+                            rebuilt.push(val.clone())
+                        }
+                        rebuilt.push(next[i].clone())
+                    }
+                    if idx == next.len() {
+                        rebuilt.push(val.clone())
+                    }
+                    return JsonVal.Arr(move rebuilt)
+                } else if op == "replace" {
+                    let idx = parse_array_index(tok)?
+                    if idx >= next.len() {
+                        fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch replace array index $idx out of bounds"))
+                    }
+                    next[idx] = val.clone()
+                    return JsonVal.Arr(move next)
+                } else if op == "remove" {
+                    let idx = parse_array_index(tok)?
+                    if idx >= next.len() {
+                        fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch remove array index $idx out of bounds"))
+                    }
+                    let rebuilt: Vec<JsonVal> = []
+                    for i in 0..next.len() {
+                        if i != idx {
+                            rebuilt.push(next[i].clone())
+                        }
+                    }
+                    return JsonVal.Arr(move rebuilt)
+                }
+                fail Error.Status(marrow.core.StatusError.invalid("", "unsupported JSON Patch op '$op'"))
+            } else {
+                let idx = parse_array_index(tok)?
+                if idx >= next.len() {
+                    fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch array index $idx out of bounds"))
+                }
+                let updated = json_patch_op_at(next[idx].clone(), tokens, depth + 1, op, val)?
+                next[idx] = move updated
+                JsonVal.Arr(move next)
+            }
+        }
+        _ => fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch cannot traverse non-container at '$tok'"))
+    }
+}
+
+/// Applies an RFC 6902 JSON Patch document (array of `add`/`replace`/`remove` ops) to `target`.
+priv fn apply_json_patch(target: JsonVal, patch_json: str) -> JsonVal fails { Error } {
+    let parsed = parse_json_val(patch_json)?
+    let ops = match parsed {
+        .Arr(items) => items
+        _ => fail Error.Status(marrow.core.StatusError.invalid("", "RFC 6902 JSON Patch must be a JSON array"))
+    }
+    let cur = target.clone()
+    for i in 0..ops.len() {
+        let op_obj = ops[i]
+        let op_name = match json_obj_get_cloned(op_obj, "op") {
+            .Some(.Str(s)) => s
+            _ => fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch operation missing string 'op'"))
+        }
+        let path_str = match json_obj_get_cloned(op_obj, "path") {
+            .Some(.Str(s)) => s
+            _ => fail Error.Status(marrow.core.StatusError.invalid("", "JSON Patch operation missing string 'path'"))
+        }
+        let val = json_obj_get_cloned(op_obj, "value") ?? JsonVal.Null
+        let tokens = parse_json_pointer(path_str)?
+        cur = json_patch_op_at(cur, tokens.view_of(), 0, op_name, val)?
+    }
+    cur
+}
+
+priv fn escape_pointer_token(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '~' {
+            out.push("~0")
+        } else if b == '/' {
+            out.push("~1")
+        } else {
+            let ch = std.text.get_view(s, i, i + 1) ?? ""
+            out.push(ch)
+        }
+    }
+    out
+}
+
+priv fn is_server_managed_meta_path(path: str) -> bool {
+    path == "/metadata/uid"
+        || path == "/metadata/resourceVersion"
+        || path == "/metadata/generation"
+        || path == "/metadata/creationTimestamp"
+        || path == "/metadata/deletionTimestamp"
+        || path == "/metadata/managedFields"
+        || path == "/metadata/name"
+        || path == "/metadata/namespace"
+}
+
+priv fn is_ssa_identity_path(path: str) -> bool {
+    path == "/apiVersion" || path == "/kind" || is_server_managed_meta_path(path)
+}
+
+priv fn record_initial_ssa_owners(
+    v: JsonVal,
+    prefix: str,
+    manager: str,
+    mut owners: Map<str, str>,
+) {
+    match v {
+        .Obj(entries) => {
+            for i in 0..entries.len() {
+                let child_path = "$prefix/${escape_pointer_token(entries[i].key)}"
+                if is_ssa_identity_path(child_path) {
+                    continue
+                }
+                match entries[i].value {
+                    .Obj(sub) if !sub.is_empty() => {
+                        record_initial_ssa_owners(entries[i].value, child_path, manager, mut owners)
+                    }
+                    _ => {
+                        let k = child_path.clone()
+                        let m = manager.clone()
+                        owners.insert(move k, move m)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ssa_merge_node(
+    existing: JsonVal,
+    incoming: JsonVal,
+    prefix: str,
+    manager: str,
+    force: bool,
+    mut owners: Map<str, str>,
+    mut touched: Set<str>,
+) -> JsonVal fails { Error } {
+    match incoming {
+        .Obj(inc_entries) => {
+            let base: Vec<JsonEntry> = match existing {
+                .Obj(ex_entries) => ex_entries.clone()
+                _ => []
+            }
+            for i in 0..inc_entries.len() {
+                let k = inc_entries[i].key
+                let iv = inc_entries[i].value
+                let child_path = "$prefix/${escape_pointer_token(k)}"
+                if is_server_managed_meta_path(child_path) {
+                    continue
+                }
+                if child_path == "/apiVersion" || child_path == "/kind" {
+                    obj_entries_set(mut base, k, iv.clone())
+                    continue
+                }
+                match iv {
+                    .Obj(sub_entries) if !sub_entries.is_empty() => {
+                        let ex_child = if obj_entries_find(base, k) is .Some(idx) {
+                            base[idx].value.clone()
+                        } else {
+                            JsonVal.Obj([])
+                        }
+                        let merged_child = ssa_merge_node(
+                            ex_child,
+                            iv,
+                            child_path,
+                            manager,
+                            force,
+                            mut owners,
+                            mut touched,
+                        )?
+                        obj_entries_set(mut base, k, move merged_child)
+                    }
+                    _ => {
+                        let tkey = child_path.clone()
+                        let _ = touched.insert(move tkey)
+                        let ex_opt: Option<JsonVal> = if obj_entries_find(base, k) is .Some(idx) {
+                            .Some(base[idx].value.clone())
+                        } else {
+                            .None
+                        }
+                        if owners.get_view(child_path) is .Some(owner_mgr) {
+                            if owner_mgr != manager {
+                                let differs = match ex_opt {
+                                    .Some(ex_val) => ex_val != iv
+                                    .None => true
+                                }
+                                if differs {
+                                    if !force {
+                                        fail Error.Status(marrow.core.StatusError.conflict(
+                                            child_path,
+                                            "Apply failed with conflict: field '$child_path' is owned by '$owner_mgr' (pass force: true to take ownership)",
+                                        ))
+                                    }
+                                    let ok = child_path.clone()
+                                    let om = manager.clone()
+                                    owners.insert(move ok, move om)
+                                }
+                            }
+                        } else {
+                            let ok = child_path.clone()
+                            let om = manager.clone()
+                            owners.insert(move ok, move om)
+                        }
+                        obj_entries_set(mut base, k, iv.clone())
+                    }
+                }
+            }
+            JsonVal.Obj(move base)
+        }
+        _ => incoming.clone()
+    }
+}
+
+priv fn remove_json_path_tokens(v: JsonVal, tokens: [str], depth: u64) -> JsonVal {
+    if depth >= tokens.len {
+        return v.clone()
+    }
+    match v {
+        .Obj(entries) => {
+            let next = entries.clone()
+            let tok = tokens[depth]
+            if depth + 1 == tokens.len {
+                let _ = obj_entries_remove(mut next, tok)
+            } else if obj_entries_find(next, tok) is .Some(idx) {
+                let updated = remove_json_path_tokens(next[idx].value.clone(), tokens, depth + 1)
+                let prune_empty = match updated {
+                    .Obj(sub) => sub.is_empty() && tok != "metadata" && tok != "spec" && tok != "status"
+                    _ => false
+                }
+                if prune_empty {
+                    let _ = obj_entries_remove(mut next, tok)
+                } else {
+                    next[idx].value = move updated
+                }
+            }
+            JsonVal.Obj(move next)
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn split_ssa_pointer(path: str) -> Vec<str> {
+    if path.is_empty() || path.byte(0) != '/' {
+        return []
+    }
+    let tokens: Vec<str> = []
+    let start: u64 = 1
+    for i in 1..path.len() {
+        if path.byte(i) == '/' {
+            let seg = path[start..i].clone()
+            tokens.push(decode_json_pointer_token(seg))
+            start = i + 1
+        }
+    }
+    let last = path[start..path.len()].clone()
+    tokens.push(decode_json_pointer_token(last))
+    tokens
+}
+
+priv fn apply_ssa_merge_and_prune(
+    existing: JsonVal,
+    incoming: JsonVal,
+    manager: str,
+    force: bool,
+    mut owners: Map<str, str>,
+) -> JsonVal fails { Error } {
+    let touched: Set<str> = Set.new<str>()
+    let merged = ssa_merge_node(existing, incoming, "", manager, force, mut owners, mut touched)?
+
+    // Prune fields previously owned exclusively by `manager` that were omitted in `incoming`.
+    let to_prune: Vec<str> = []
+    let owner_keys = owners.keys_view()
+    for i in 0..owner_keys.len {
+        let p = owner_keys[i]
+        if owners.get_view(p) is .Some(mgr) {
+            if mgr == manager && !touched.contains(p) && !is_ssa_identity_path(p) {
+                to_prune.push(p.clone())
+            }
+        }
+    }
+    for i in 0..to_prune.len() {
+        let path = to_prune[i]
+        let _ = owners.remove(path)
+        let tokens = split_ssa_pointer(path)
+        if !tokens.is_empty() {
+            merged = remove_json_path_tokens(merged, tokens.view_of(), 0)
+        }
+    }
+    merged
+}
+
+priv fn spec_fields_differ(old_doc: JsonVal, new_doc: JsonVal) -> bool {
+    let old_entries: Vec<JsonEntry> = match old_doc {
+        .Obj(es) => es.clone()
+        _ => []
+    }
+    let new_entries: Vec<JsonEntry> = match new_doc {
+        .Obj(es) => es.clone()
+        _ => []
+    }
+    for i in 0..old_entries.len() {
+        let k = old_entries[i].key
+        if k == "metadata" || k == "status" || k == "apiVersion" || k == "kind" {
+            continue
+        }
+        let .Some(idx) = obj_entries_find(new_entries, k) else { return true }
+        if new_entries[idx].value != old_entries[i].value {
+            return true
+        }
+    }
+    for i in 0..new_entries.len() {
+        let k = new_entries[i].key
+        if k == "metadata" || k == "status" || k == "apiVersion" || k == "kind" {
+            continue
+        }
+        if obj_entries_find(old_entries, k).is_none() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_labels_map(doc: JsonVal) -> Map<str, str> {
+    let m: Map<str, str> = Map.new<str, str>()
+    let .Some(meta_val) = json_obj_get_cloned(doc, "metadata") else { return m }
+    let .Some(lbl_val) = json_obj_get_cloned(meta_val, "labels") else { return m }
+    match lbl_val {
+        .Obj(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].value is .Str(s) {
+                    let k = entries[i].key.clone()
+                    let v = s.clone()
+                    m.insert(move k, move v)
+                }
+            }
+        }
+        _ => {}
+    }
+    m
+}
+
+priv fn eval_label_selector(labels: Map<str, str>, selector: str) -> bool {
+    let trimmed = selector.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let parts = trimmed.split(",")
+    for i in 0..parts.len() {
+        let term = parts[i].trim()
+        if term.is_empty() {
+            continue
+        }
+        let neq_pos = try { Option.Some(term.find("!=")?) } catch { NotFound { .. } => .None }
+        if neq_pos is .Some(pos) {
+            let key = term[0..pos].trim()
+            let val = term[pos + 2 .. term.len()].trim()
+            if labels.get_view(key) is .Some(actual) {
+                if actual == val {
+                    return false
+                }
+            }
+            continue
+        }
+        let eqeq_pos = try { Option.Some(term.find("==")?) } catch { NotFound { .. } => .None }
+        if eqeq_pos is .Some(pos) {
+            let key = term[0..pos].trim()
+            let val = term[pos + 2 .. term.len()].trim()
+            let .Some(actual) = labels.get_view(key) else { return false }
+            if actual != val {
+                return false
+            }
+            continue
+        }
+        let eq_pos = try { Option.Some(term.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_pos is .Some(pos) {
+            let key = term[0..pos].trim()
+            let val = term[pos + 1 .. term.len()].trim()
+            let .Some(actual) = labels.get_view(key) else { return false }
+            if actual != val {
+                return false
+            }
+            continue
+        }
+        if term.byte(0) == '!' {
+            let key = term[1..term.len()].trim()
+            if key.is_empty() || labels.contains(key) {
+                return false
+            }
+            continue
+        }
+        if !labels.contains(term) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eval_field_selector(ns: str, name: str, selector: str) -> bool {
+    let trimmed = selector.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let parts = trimmed.split(",")
+    for i in 0..parts.len() {
+        let term = parts[i].trim()
+        if term.is_empty() {
+            continue
+        }
+        let neq_pos = try { Option.Some(term.find("!=")?) } catch { NotFound { .. } => .None }
+        if neq_pos is .Some(pos) {
+            let field = term[0..pos].trim()
+            let val = term[pos + 2 .. term.len()].trim()
+            if field == "metadata.name" {
+                if name == val { return false }
+            } else if field == "metadata.namespace" {
+                if ns == val { return false }
+            } else {
+                return false
+            }
+            continue
+        }
+        let eqeq_pos = try { Option.Some(term.find("==")?) } catch { NotFound { .. } => .None }
+        if eqeq_pos is .Some(pos) {
+            let field = term[0..pos].trim()
+            let val = term[pos + 2 .. term.len()].trim()
+            if field == "metadata.name" {
+                if name != val { return false }
+            } else if field == "metadata.namespace" {
+                if ns != val { return false }
+            } else {
+                return false
+            }
+            continue
+        }
+        let eq_pos = try { Option.Some(term.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_pos is .Some(pos) {
+            let field = term[0..pos].trim()
+            let val = term[pos + 1 .. term.len()].trim()
+            if field == "metadata.name" {
+                if name != val { return false }
+            } else if field == "metadata.namespace" {
+                if ns != val { return false }
+            } else {
+                return false
+            }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn meta_to_json_val(meta: marrow.core.ObjectMeta) -> JsonVal {
+    let entries: Vec<JsonEntry> = []
+    if !meta.name.is_empty() {
+        obj_entries_set(mut entries, "name", JsonVal.Str(meta.name.clone()))
+    }
+    if !meta.ns.is_empty() {
+        obj_entries_set(mut entries, "namespace", JsonVal.Str(meta.ns.clone()))
+    }
+    if !meta.uid.is_empty() {
+        obj_entries_set(mut entries, "uid", JsonVal.Str(meta.uid.clone()))
+    }
+    if !meta.resource_version.is_empty() {
+        obj_entries_set(mut entries, "resourceVersion", JsonVal.Str(meta.resource_version.clone()))
+    }
+    if meta.generation != 0 {
+        obj_entries_set(mut entries, "generation", JsonVal.Num("${meta.generation}"))
+    }
+    if meta.creation_timestamp is .Some(ts) {
+        if !ts.is_empty() {
+            obj_entries_set(mut entries, "creationTimestamp", JsonVal.Str(ts.clone()))
+        }
+    }
+    if meta.deletion_timestamp is .Some(ts) {
+        if !ts.is_empty() {
+            obj_entries_set(mut entries, "deletionTimestamp", JsonVal.Str(ts.clone()))
+        }
+    }
+    if !meta.labels.is_empty() {
+        let lbl_entries: Vec<JsonEntry> = []
+        let keys = meta.labels.sorted_keys()
+        for i in 0..keys.len() {
+            if meta.labels.get_view(keys[i]) is .Some(v) {
+                obj_entries_set(mut lbl_entries, keys[i], JsonVal.Str(v.to_owned()))
+            }
+        }
+        obj_entries_set(mut entries, "labels", JsonVal.Obj(move lbl_entries))
+    }
+    if !meta.annotations.is_empty() {
+        let ann_entries: Vec<JsonEntry> = []
+        let keys = meta.annotations.sorted_keys()
+        for i in 0..keys.len() {
+            if meta.annotations.get_view(keys[i]) is .Some(v) {
+                obj_entries_set(mut ann_entries, keys[i], JsonVal.Str(v.to_owned()))
+            }
+        }
+        obj_entries_set(mut entries, "annotations", JsonVal.Obj(move ann_entries))
+    }
+    if !meta.finalizers.is_empty() {
+        let fin_items: Vec<JsonVal> = []
+        for i in 0..meta.finalizers.len() {
+            fin_items.push(JsonVal.Str(meta.finalizers[i].clone()))
+        }
+        obj_entries_set(mut entries, "finalizers", JsonVal.Arr(move fin_items))
+    }
+    if !meta.owner_references.is_empty() {
+        let oref_items: Vec<JsonVal> = []
+        for i in 0..meta.owner_references.len() {
+            let r = meta.owner_references[i]
+            let re: Vec<JsonEntry> = []
+            obj_entries_set(mut re, "apiVersion", JsonVal.Str(r.api_version.clone()))
+            obj_entries_set(mut re, "kind", JsonVal.Str(r.kind.clone()))
+            obj_entries_set(mut re, "name", JsonVal.Str(r.name.clone()))
+            obj_entries_set(mut re, "uid", JsonVal.Str(r.uid.clone()))
+            if r.controller is .Some(c) {
+                obj_entries_set(mut re, "controller", JsonVal.Bool(c))
+            }
+            if r.block_owner_deletion is .Some(b) {
+                obj_entries_set(mut re, "blockOwnerDeletion", JsonVal.Bool(b))
+            }
+            oref_items.push(JsonVal.Obj(move re))
+        }
+        obj_entries_set(mut entries, "ownerReferences", JsonVal.Arr(move oref_items))
+    }
+    JsonVal.Obj(move entries)
+}
+
+priv fn doc_meta_from_json_val(doc: JsonVal) -> marrow.core.ObjectMeta {
+    let meta: marrow.core.ObjectMeta = std.Default.default()
+    let .Some(meta_val) = json_obj_get_cloned(doc, "metadata") else { return meta }
+    let JsonVal.Obj(entries) = meta_val else { return meta }
+    for i in 0..entries.len() {
+        let k = entries[i].key
+        let v = entries[i].value
+        if k == "name" {
+            if v is .Str(s) { meta.name = s.clone() }
+        } else if k == "namespace" {
+            if v is .Str(s) { meta.ns = s.clone() }
+        } else if k == "uid" {
+            if v is .Str(s) { meta.uid = s.clone() }
+        } else if k == "resourceVersion" {
+            if v is .Str(s) { meta.resource_version = s.clone() }
+        } else if k == "generation" {
+            if v is .Num(n) {
+                meta.generation = try { std.num.parse_u64(n)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            }
+        } else if k == "creationTimestamp" {
+            if v is .Str(s) { meta.creation_timestamp = .Some(s.clone()) }
+        } else if k == "deletionTimestamp" {
+            if v is .Str(s) { meta.deletion_timestamp = .Some(s.clone()) }
+        } else if k == "labels" {
+            if v is .Obj(le) {
+                for j in 0..le.len() {
+                    if le[j].value is .Str(lv) {
+                        meta.labels.set(le[j].key, lv)
+                    }
+                }
+            }
+        } else if k == "annotations" {
+            if v is .Obj(ae) {
+                for j in 0..ae.len() {
+                    if ae[j].value is .Str(av) {
+                        meta.annotations.set(ae[j].key, av)
+                    }
+                }
+            }
+        } else if k == "finalizers" {
+            if v is .Arr(fi) {
+                for j in 0..fi.len() {
+                    if fi[j] is .Str(fs) {
+                        meta.finalizers.push(fs.clone())
+                    }
+                }
+            }
+        } else if k == "ownerReferences" {
+            if v is .Arr(oi) {
+                for j in 0..oi.len() {
+                    if oi[j] is .Obj(re) {
+                        let api_version: str = ""
+                        let kind: str = ""
+                        let name: str = ""
+                        let uid: str = ""
+                        let controller: Option<bool> = .None
+                        let block_owner_deletion: Option<bool> = .None
+                        for rj in 0..re.len() {
+                            let rk = re[rj].key
+                            let rv = re[rj].value
+                            if rk == "apiVersion" {
+                                if rv is .Str(s) { api_version = s.clone() }
+                            } else if rk == "kind" {
+                                if rv is .Str(s) { kind = s.clone() }
+                            } else if rk == "name" {
+                                if rv is .Str(s) { name = s.clone() }
+                            } else if rk == "uid" {
+                                if rv is .Str(s) { uid = s.clone() }
+                            } else if rk == "controller" {
+                                if rv is .Bool(b) { controller = .Some(b) }
+                            } else if rk == "blockOwnerDeletion" {
+                                if rv is .Bool(b) { block_owner_deletion = .Some(b) }
+                            }
+                        }
+                        meta.owner_references.push(marrow.core.OwnerReference {
+                            api_version: move api_version,
+                            kind: move kind,
+                            name: move name,
+                            uid: move uid,
+                            controller: controller,
+                            block_owner_deletion: block_owner_deletion,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
+priv fn matches_label_selector(labels: Map<str, str>, selector: str) -> bool fails { Error } {
+    let trimmed = selector.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let parts = trimmed.split(",")
+    for i in 0..parts.len() {
+        let term = parts[i].trim()
+        if term.is_empty() {
+            continue
+        }
+        let neq_pos = try { Option.Some(term.find("!=")?) } catch { NotFound { .. } => .None }
+        if neq_pos is .Some(pos) {
+            let key = term[0..pos].trim()
+            let val = term[pos + 2 .. term.len()].trim()
+            if labels.get_view(key) is .Some(actual) {
+                if actual == val {
+                    return false
+                }
+            }
+            continue
+        }
+        let eqeq_pos = try { Option.Some(term.find("==")?) } catch { NotFound { .. } => .None }
+        if eqeq_pos is .Some(pos) {
+            let key = term[0..pos].trim()
+            let val = term[pos + 2 .. term.len()].trim()
+            let .Some(actual) = labels.get_view(key) else { return false }
+            if actual != val {
+                return false
+            }
+            continue
+        }
+        let eq_pos = try { Option.Some(term.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_pos is .Some(pos) {
+            let key = term[0..pos].trim()
+            let val = term[pos + 1 .. term.len()].trim()
+            let .Some(actual) = labels.get_view(key) else { return false }
+            if actual != val {
+                return false
+            }
+            continue
+        }
+        if term.byte(0) == '!' {
+            let key = term[1..term.len()].trim()
+            if key.is_empty() {
+                fail Error.InvalidRequest {
+                    message: "invalid label selector '$selector'",
+                    hint: "provide a label key after '!'",
+                }
+            }
+            if labels.contains(key) {
+                return false
+            }
+            continue
+        }
+        if !labels.contains(term) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn matches_field_selector(ns: str, name: str, selector: str) -> bool fails { Error } {
+    let trimmed = selector.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let parts = trimmed.split(",")
+    for i in 0..parts.len() {
+        let term = parts[i].trim()
+        if term.is_empty() {
+            continue
+        }
+        let neq_pos = try { Option.Some(term.find("!=")?) } catch { NotFound { .. } => .None }
+        if neq_pos is .Some(pos) {
+            let field = term[0..pos].trim()
+            let val = term[pos + 2 .. term.len()].trim()
+            if field == "metadata.name" {
+                if name == val { return false }
+            } else if field == "metadata.namespace" {
+                if ns == val { return false }
+            } else {
+                fail Error.InvalidRequest {
+                    message: "unsupported field selector field '$field'",
+                    hint: "supported fields are metadata.name and metadata.namespace",
+                }
+            }
+            continue
+        }
+        let eqeq_pos = try { Option.Some(term.find("==")?) } catch { NotFound { .. } => .None }
+        if eqeq_pos is .Some(pos) {
+            let field = term[0..pos].trim()
+            let val = term[pos + 2 .. term.len()].trim()
+            if field == "metadata.name" {
+                if name != val { return false }
+            } else if field == "metadata.namespace" {
+                if ns != val { return false }
+            } else {
+                fail Error.InvalidRequest {
+                    message: "unsupported field selector field '$field'",
+                    hint: "supported fields are metadata.name and metadata.namespace",
+                }
+            }
+            continue
+        }
+        let eq_pos = try { Option.Some(term.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_pos is .Some(pos) {
+            let field = term[0..pos].trim()
+            let val = term[pos + 1 .. term.len()].trim()
+            if field == "metadata.name" {
+                if name != val { return false }
+            } else if field == "metadata.namespace" {
+                if ns != val { return false }
+            } else {
+                fail Error.InvalidRequest {
+                    message: "unsupported field selector field '$field'",
+                    hint: "supported fields are metadata.name and metadata.namespace",
+                }
+            }
+            continue
+        }
+        fail Error.InvalidRequest {
+            message: "invalid field selector term '$term'",
+            hint: "use metadata.name=<value> or metadata.namespace=<value>",
+        }
+    }
+    true
+}

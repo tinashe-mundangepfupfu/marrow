@@ -1,0 +1,1600 @@
+namespace marrow.verify
+
+// ---------------------------------------------------------------------------
+// Harness runtime control service + multi-service VerifyRuntime layer
+// ---------------------------------------------------------------------------
+
+/// Internal control plane for `Runtime` allowing each verification trial to reset its
+/// isolated in-memory cluster, seed initial state, inspect write counts, trigger GC, and arm or
+/// disarm fault injection while keeping a single `provide { marrow.verify.Runtime, MyReconcileHandler }`.
+pub shareable service HarnessControl {
+    /// Resets the trial cluster and event store, registering `gvr` and optional `child_gvr`.
+    fn reset_trial(
+        gvr: marrow.core.Gvr,
+        namespaced: bool,
+        has_status: bool,
+        child_gvr: Option<marrow.core.Gvr>,
+        child_has_status: bool,
+    );
+    /// Closes and clears the active trial cluster and event store.
+    fn clear_trial();
+    /// Seeds a raw JSON object into the active trial cluster without incrementing `write_count`.
+    fn seed_json(gvr: marrow.core.Gvr, ns: str, json: str) -> str fails { marrow.kube.Error };
+    /// Updates the deterministic RFC 3339 timestamp used by the active trial cluster.
+    fn set_clock_rfc3339(ts: str);
+    /// Resets read and write counters on the active trial cluster to `0`.
+    fn reset_counters();
+    /// Returns the number of mutating API calls recorded since creation or `reset_counters`.
+    fn write_count() -> u64;
+    /// Runs one Kubernetes garbage-collection sweep on the active trial cluster.
+    fn gc_sweep() -> u64;
+    /// Arms a deterministic `FaultPlan` applied to subsequent `Api` calls in the current trial.
+    fn arm_faults(plan: marrow.kube.FaultPlan);
+    /// Disarms any active `FaultPlan` in the current trial.
+    fn disarm_faults();
+    /// Returns the number of Kubernetes events recorded in the current trial.
+    fn event_count() -> u64;
+}
+
+priv struct HarnessState {
+    cluster: Option<marrow.kube.MemoryCluster>,
+    events: Option<marrow.ctrl.MemoryEvents>,
+    fault_plan: Option<marrow.kube.FaultPlan>,
+    op_counts: [u64; 12],
+    total_calls: u64,
+}
+
+priv fn harness_state_new() -> std.sync.Shared<std.sync.Mutex<HarnessState>> {
+    std.sync.Shared.new_mutex<HarnessState>(HarnessState {
+        cluster: .None,
+        events: .None,
+        fault_plan: .None,
+        op_counts: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        total_calls: 0,
+    })
+}
+
+priv fn close_opt_cluster(move opt: Option<marrow.kube.MemoryCluster>) {
+    if move opt is .Some(c) {
+        marrow.kube.MemoryCluster.close(move c)
+    }
+}
+
+priv fn close_opt_events(move opt: Option<marrow.ctrl.MemoryEvents>) {
+    if move opt is .Some(e) {
+        marrow.ctrl.MemoryEvents.close(move e)
+    }
+}
+
+priv fn release_harness_state(move st: std.sync.Shared<std.sync.Mutex<HarnessState>>) {
+    std.sync.Shared.release_mutex_with(move st) { move inner =>
+        let HarnessState {
+            cluster,
+            events,
+            fault_plan: _,
+            op_counts: _,
+            total_calls: _,
+        } = move inner
+        close_opt_cluster(move cluster)
+        close_opt_events(move events)
+    }
+}
+
+priv fn harness_op_slot(op: marrow.kube.ApiOp) -> u64 {
+    match op {
+        .Any => 0
+        .Get => 1
+        .List => 2
+        .Create => 3
+        .Update => 4
+        .Patch => 5
+        .PatchStatus => 6
+        .UpdateStatus => 7
+        .Apply => 8
+        .Delete => 9
+        .Watch => 10
+        .WatchNext => 11
+    }
+}
+
+priv fn harness_fault_to_error(kind: marrow.kube.FaultKind, op: marrow.kube.ApiOp) -> marrow.kube.Error {
+    match kind {
+        .Conflict409 => marrow.kube.Error.Status(marrow.core.StatusError.conflict(
+            "",
+            "injected 409 Conflict fault on ${std.text.show(op)}",
+        ))
+        .Gone410 => marrow.kube.Error.Status(marrow.core.StatusError.gone(
+            "injected 410 Gone fault on ${std.text.show(op)}",
+        ))
+        .TooManyRequests429 { retry_after_seconds } => marrow.kube.Error.Status(
+            marrow.core.StatusError.too_many_requests(
+                "injected 429 TooManyRequests fault on ${std.text.show(op)}",
+                .Some(retry_after_seconds),
+            ),
+        )
+        .ServiceUnavailable503 { retry_after_seconds } => marrow.kube.Error.Status(
+            marrow.core.StatusError.service_unavailable(
+                "injected 503 ServiceUnavailable fault on ${std.text.show(op)}",
+                retry_after_seconds,
+            ),
+        )
+        .WatchDrop => marrow.kube.Error.Transport(marrow.kube.TransportError.StreamClosed {
+            detail: "injected watch stream drop fault",
+        })
+        .WatchDuplicate => marrow.kube.Error.Transport(marrow.kube.TransportError.ProtocolError {
+            detail: "WatchDuplicate fault is only applicable to watch streams",
+        })
+        .WatchReorderAdjacent => marrow.kube.Error.Transport(marrow.kube.TransportError.ProtocolError {
+            detail: "WatchReorderAdjacent fault is only applicable to watch streams",
+        })
+    }
+}
+
+priv fn harness_check_fault(
+    st: std.sync.Shared<std.sync.Mutex<HarnessState>>,
+    op: marrow.kube.ApiOp,
+) fails { marrow.kube.Error } {
+    let fault_opt: Option<marrow.kube.FaultKind> = st.with_mutex { mut inner =>
+        let .Some(plan) = inner.fault_plan else { return Option.None }
+        let slot = harness_op_slot(op)
+        inner.op_counts[slot] = inner.op_counts[slot] + 1
+        inner.total_calls += 1
+        let op_call = inner.op_counts[slot]
+        let all_call = inner.total_calls
+        for i in 0..plan.rules.len() {
+            let rule = plan.rules[i]
+            let matches_op = (rule.op == op) || (rule.op is .Any)
+            if !matches_op {
+                continue
+            }
+            let effective_call = if rule.op is .Any { all_call } else { op_call }
+            if rule.nth_call == 0 || rule.nth_call == effective_call {
+                return Option.Some(rule.kind)
+            }
+        }
+        Option.None
+    }
+    if fault_opt is .Some(kind) {
+        fail harness_fault_to_error(kind, op)
+    }
+}
+
+priv fn harness_borrow_cluster(
+    st: std.sync.Shared<std.sync.Mutex<HarnessState>>,
+) -> marrow.kube.MemoryCluster fails { marrow.kube.Error } {
+    let opt: Option<marrow.kube.MemoryCluster> = st.with_mutex { mut inner =>
+        match inner.cluster {
+            .Some(c) => Option.Some(c.share())
+            .None => Option.None
+        }
+    }
+    match move opt {
+        .Some(c) => move c
+        .None => fail marrow.kube.Error.InvalidRequest {
+            message: "no active verification trial cluster",
+            hint: "call marrow.verify.run_trace or marrow.verify.verify_model inside provide { marrow.verify.Runtime, MyHandler }",
+        }
+    }
+}
+
+/// Multi-service verification runtime providing `marrow.kube.Api`, `marrow.ctrl.EventRecorder`,
+/// and `HarnessControl` in a single `caps: []` layer.
+///
+/// Provide `Runtime` alongside your controller's `ReconcileHandler` layer so every trial
+/// runs against a fresh isolated `MemoryCluster` and fault injector with zero boilerplate:
+/// ```blood
+/// provide { marrow.verify.Runtime, MyReconcileHandler } {
+///     marrow.verify.verify_model<MyResource>(spec, config).assert_proved()
+/// }
+/// ```
+pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
+    let state: std.sync.Shared<std.sync.Mutex<HarnessState>> = harness_state_new()
+    defer release_harness_state(move state)
+
+    // -- HarnessControl ops --
+
+    fn reset_trial(
+        gvr: marrow.core.Gvr,
+        namespaced: bool,
+        has_status: bool,
+        child_gvr: Option<marrow.core.Gvr>,
+        child_has_status: bool,
+    ) {
+        let next_cluster = marrow.kube.MemoryCluster.new()
+            .with_history_capacity(16)
+            .with_resource(
+                gvr,
+                marrow.kube.ResourceOptions {
+                    namespaced: namespaced,
+                    has_status: has_status,
+                },
+            )
+        if child_gvr is .Some(cgvr) {
+            next_cluster.register_resource(
+                cgvr,
+                marrow.kube.ResourceOptions {
+                    namespaced: namespaced,
+                    has_status: child_has_status,
+                },
+            )
+        }
+        let next_events = marrow.ctrl.MemoryEvents.new()
+        state.with_mutex { mut inner =>
+            let old_c = std.mem.replace(mut inner.cluster, Option.Some(move next_cluster))
+            close_opt_cluster(move old_c)
+            let old_e = std.mem.replace(mut inner.events, Option.Some(move next_events))
+            close_opt_events(move old_e)
+            inner.fault_plan = .None
+            inner.op_counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            inner.total_calls = 0
+        }
+    }
+
+    fn clear_trial() {
+        state.with_mutex { mut inner =>
+            let old_c = std.mem.replace(mut inner.cluster, Option.None)
+            close_opt_cluster(move old_c)
+            let old_e = std.mem.replace(mut inner.events, Option.None)
+            close_opt_events(move old_e)
+            inner.fault_plan = .None
+            inner.op_counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            inner.total_calls = 0
+        }
+    }
+
+    fn seed_json(gvr: marrow.core.Gvr, ns: str, json: str) -> str fails { marrow.kube.Error } {
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        c.seed_json(gvr, ns, json)?
+    }
+
+    fn set_clock_rfc3339(ts: str) {
+        let opt: Option<marrow.kube.MemoryCluster> = state.with_mutex { mut inner =>
+            match inner.cluster {
+                .Some(c) => Option.Some(c.share())
+                .None => Option.None
+            }
+        }
+        if move opt is .Some(c) {
+            c.set_clock_rfc3339(ts)
+            marrow.kube.MemoryCluster.close(move c)
+        }
+    }
+
+    fn reset_counters() {
+        let opt: Option<marrow.kube.MemoryCluster> = state.with_mutex { mut inner =>
+            match inner.cluster {
+                .Some(c) => Option.Some(c.share())
+                .None => Option.None
+            }
+        }
+        if move opt is .Some(c) {
+            c.reset_counters()
+            marrow.kube.MemoryCluster.close(move c)
+        }
+    }
+
+    fn write_count() -> u64 {
+        let opt: Option<marrow.kube.MemoryCluster> = state.with_mutex { mut inner =>
+            match inner.cluster {
+                .Some(c) => Option.Some(c.share())
+                .None => Option.None
+            }
+        }
+        match move opt {
+            .Some(c) => {
+                let n = c.write_count()
+                marrow.kube.MemoryCluster.close(move c)
+                n
+            }
+            .None => 0u64
+        }
+    }
+
+    fn gc_sweep() -> u64 {
+        let opt: Option<marrow.kube.MemoryCluster> = state.with_mutex { mut inner =>
+            match inner.cluster {
+                .Some(c) => Option.Some(c.share())
+                .None => Option.None
+            }
+        }
+        match move opt {
+            .Some(c) => {
+                let n = c.gc_sweep()
+                marrow.kube.MemoryCluster.close(move c)
+                n
+            }
+            .None => 0u64
+        }
+    }
+
+    fn arm_faults(plan: marrow.kube.FaultPlan) {
+        state.with_mutex { mut inner =>
+            inner.fault_plan = .Some(plan.clone())
+            inner.op_counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            inner.total_calls = 0
+        }
+    }
+
+    fn disarm_faults() {
+        state.with_mutex { mut inner =>
+            inner.fault_plan = .None
+            inner.op_counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            inner.total_calls = 0
+        }
+    }
+
+    fn event_count() -> u64 {
+        let opt: Option<marrow.ctrl.MemoryEvents> = state.with_mutex { mut inner =>
+            match inner.events {
+                .Some(e) => Option.Some(e.share())
+                .None => Option.None
+            }
+        }
+        match move opt {
+            .Some(e) => {
+                let n = e.len()
+                marrow.ctrl.MemoryEvents.close(move e)
+                n
+            }
+            .None => 0u64
+        }
+    }
+
+    // -- EventRecorder op --
+
+    fn record(event: marrow.ctrl.RecordedEvent) {
+        let opt: Option<marrow.ctrl.MemoryEvents> = state.with_mutex { mut inner =>
+            match inner.events {
+                .Some(e) => Option.Some(e.share())
+                .None => Option.None
+            }
+        }
+        if move opt is .Some(e) {
+            e.push(event)
+            marrow.ctrl.MemoryEvents.close(move e)
+        }
+    }
+
+    // -- marrow.kube.Api ops --
+
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        harness_check_fault(state, .Get)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.get(gvr, ns, name)?
+        }
+    }
+
+    fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        harness_check_fault(state, .List)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.list(gvr, ns, options)?
+        }
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        harness_check_fault(state, .Create)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.create(gvr, ns, body)?
+        }
+    }
+
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
+        harness_check_fault(state, .Update)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.update(gvr, ns, name, body)?
+        }
+    }
+
+    fn patch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        harness_check_fault(state, .Patch)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.patch(gvr, ns, name, patch_type, body)?
+        }
+    }
+
+    fn patch_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        harness_check_fault(state, .PatchStatus)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)?
+        }
+    }
+
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
+        harness_check_fault(state, .UpdateStatus)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.update_status(gvr, ns, name, body)?
+        }
+    }
+
+    fn apply(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.core.ApplyOptions,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        harness_check_fault(state, .Apply)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.apply(gvr, ns, name, options, body)?
+        }
+    }
+
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } {
+        harness_check_fault(state, .Delete)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.delete(gvr, ns, name, options)?
+        }
+    }
+
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        harness_check_fault(state, .Watch)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.watch(gvr, ns, options)?
+        }
+    }
+
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        harness_check_fault(state, .WatchNext)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.watch_next(id)?
+        }
+    }
+
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        harness_check_fault(state, .WatchNext)?
+        let c = harness_borrow_cluster(state)?
+        defer marrow.kube.MemoryCluster.close(move c)
+        provide { marrow.kube.Api.Memory(c) } {
+            marrow.kube.Api.watch_try_next(id)?
+        }
+    }
+
+    fn watch_close(id: u64) {
+        let opt: Option<marrow.kube.MemoryCluster> = state.with_mutex { mut inner =>
+            match inner.cluster {
+                .Some(c) => Option.Some(c.share())
+                .None => Option.None
+            }
+        }
+        if move opt is .Some(c) {
+            provide { marrow.kube.Api.Memory(c) } {
+                marrow.kube.Api.watch_close(id)
+            }
+            marrow.kube.MemoryCluster.close(move c)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal JSON inspection helpers (zero DOM overhead via std.json.Cursor)
+// ---------------------------------------------------------------------------
+
+priv fn extract_spec_json(raw_json: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    let field_opt: Option<std.json.Cursor> = c.get_field("spec") catch { std.json.Bad { .. } => .None }
+    let .Some(spec_c) = field_opt else { return .None }
+    let raw_opt: Option<[u8]> = try {
+        let r = spec_c.raw()?
+        Option.Some(r)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(slice) = raw_opt else { return .None }
+    let text_opt: Option<str> = try std.text.from_utf8_slice(slice)
+    text_opt
+}
+
+priv fn build_spec_merge_patch(variant_json: str) -> str {
+    match extract_spec_json(variant_json) {
+        .Some(inner_spec) => "{\"spec\":${inner_spec}}"
+        .None => "{\"spec\":${variant_json}}"
+    }
+}
+
+priv fn extract_status_observed_gen(raw_json: str) -> u64 {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    let st_opt: Option<std.json.Cursor> = c.get_field("status") catch { std.json.Bad { .. } => .None }
+    let .Some(st_c) = st_opt else { return 0u64 }
+    let og_opt: Option<u64> = st_c.opt_u64("observedGeneration") catch { std.json.Bad { .. } => .None }
+    og_opt ?? 0u64
+}
+
+priv fn has_ready_true_condition(raw_json: str) -> bool {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    let st_opt: Option<std.json.Cursor> = c.get_field("status") catch { std.json.Bad { .. } => .None }
+    let .Some(st_c) = st_opt else { return false }
+    let conds_opt: Option<std.json.Cursor> = st_c.get_field("conditions") catch { std.json.Bad { .. } => .None }
+    let .Some(conds_c) = conds_opt else { return false }
+    while true {
+        let elem_opt: Option<std.json.Cursor> = conds_c.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        let ctype: Option<str> = elem.opt_str("type") catch { std.json.Bad { .. } => .None }
+        let cstat: Option<str> = elem.opt_str("status") catch { std.json.Bad { .. } => .None }
+        if ctype == .Some("Ready") && cstat == .Some("True") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_finalizers(raw_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    let meta_opt: Option<std.json.Cursor> = c.get_field("metadata") catch { std.json.Bad { .. } => .None }
+    let .Some(meta_c) = meta_opt else { return out }
+    let fins_opt: Option<std.json.Cursor> = meta_c.get_field("finalizers") catch { std.json.Bad { .. } => .None }
+    let .Some(fins_c) = fins_opt else { return out }
+    while true {
+        let elem_opt: Option<std.json.Cursor> = fins_c.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        let s_opt: Option<str> = try {
+            let s = elem.as_str()?
+            Option.Some(move s)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if s_opt is .Some(f) {
+            out.push(move f)
+        }
+    }
+    out
+}
+
+priv fn has_owner_ref_uid(raw_json: str, owner_uid: str) -> bool {
+    if owner_uid.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    let meta_opt: Option<std.json.Cursor> = c.get_field("metadata") catch { std.json.Bad { .. } => .None }
+    let .Some(meta_c) = meta_opt else { return false }
+    let refs_opt: Option<std.json.Cursor> = meta_c.get_field("ownerReferences") catch { std.json.Bad { .. } => .None }
+    let .Some(refs_c) = refs_opt else { return false }
+    while true {
+        let elem_opt: Option<std.json.Cursor> = refs_c.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        let uid_opt: Option<str> = elem.opt_str("uid") catch { std.json.Bad { .. } => .None }
+        if uid_opt == .Some(owner_uid.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_meta(raw_json: str) -> marrow.core.ObjectMetaSummary {
+    let bytes = std.bytes.of_str(raw_json)
+    let res: Result<marrow.core.ObjectMetaSummary, marrow.core.MetaParseError> =
+        try marrow.core.extract_meta_summary(bytes)
+    match res {
+        .Ok(summary) => summary
+        .Err(_) => marrow.core.ObjectMetaSummary {}
+    }
+}
+
+priv fn clone_actions_slice(actions: [Action]) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for i in 0..actions.len {
+        out.push(actions[i])
+    }
+    out
+}
+
+priv fn make_violation(
+    invariant: InvariantKind,
+    detail: str,
+    actions: [Action],
+    seed: u64,
+) -> Verdict {
+    let vec_actions = clone_actions_slice(actions)
+    let n = vec_actions.len()
+    let token = encode_replay_token(seed, actions)
+    Verdict.Violated(Counterexample {
+        invariant: invariant,
+        detail: detail.clone(),
+        actions: move vec_actions,
+        initial_len: n,
+        shrunk_len: n,
+        seed: seed,
+        replay_token: move token,
+    })
+}
+
+priv fn effective_child_gvr(spec: ModelSpec, config: Config) -> Option<marrow.core.Gvr> {
+    match spec.child_gvr {
+        .Some(g) => .Some(g.clone())
+        .None => config.child_gvr.clone()
+    }
+}
+
+priv fn get_raw_opt(
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+) -> Option<str> needs { marrow.kube.Api } {
+    let res: Result<str, marrow.kube.Error> = try marrow.kube.Api.get(gvr, ns, name)
+    match res {
+        .Ok(raw) => .Some(move raw)
+        .Err(_) => .None
+    }
+}
+
+priv fn extract_list_items_json(list_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(list_json)
+    let c = std.json.Cursor.new(bytes)
+    let items_opt: Option<std.json.Cursor> = c.get_field("items") catch { std.json.Bad { .. } => .None }
+    let .Some(items_c) = items_opt else { return out }
+    while true {
+        let elem_opt: Option<std.json.Cursor> = items_c.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        let raw_opt: Option<[u8]> = try {
+            let r = elem.raw()?
+            Option.Some(r)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if raw_opt is .Some(slice) {
+            let text_opt: Option<str> = try std.text.from_utf8_slice(slice)
+            if text_opt is .Some(item_str) {
+                out.push(move item_str)
+            }
+        }
+    }
+    out
+}
+
+priv fn spec_json_matches(want_spec: str, got_spec: str) -> bool {
+    let res: Result<bool, marrow.ctrl.Error> = try marrow.ctrl.json_semantic_eq(want_spec, got_spec)
+    match res {
+        .Ok(eq) => eq
+        .Err(_) => false
+    }
+}
+
+priv fn list_raw_items(
+    gvr: marrow.core.Gvr,
+    ns: str,
+) -> Vec<str> needs { marrow.kube.Api } {
+    let res: Result<marrow.kube.RawList, marrow.kube.Error> =
+        try marrow.kube.Api.list(gvr, ns, marrow.kube.ListOptions.new())
+    match res {
+        .Ok(raw_list) => extract_list_items_json(raw_list.raw_json)
+        .Err(_) => []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-trace deterministic executor
+// ---------------------------------------------------------------------------
+
+priv fn fair_quiesce<T: marrow.kube.Resource + std.Json>(
+    ctrl: marrow.ctrl.Controller<T>,
+    max_steps: u64,
+    periodic_horizon: Option<std.time.Duration>,
+    key: marrow.core.NamespacedName,
+) -> Option<str> needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.sys.Clock } {
+    let q = ctrl.queue()
+    defer marrow.ctrl.WorkQueue.close(move q)
+    let start = std.sys.Clock.now()
+    let steps = 0u64
+    while true {
+        if q.len() == 0 {
+            return .None
+        }
+        if steps >= max_steps {
+            return .Some(
+                "controller '${ctrl.name()}' did not converge within ${max_steps} steps (last key: '${key.to_key()}')",
+            )
+        }
+        let step_res = try ctrl.step_once()
+        match step_res {
+            .Ok(.Some(report)) => {
+                steps += 1
+                // Only a successful periodic apply may leave a single future timer.
+                // Never truncate retry backoff, finalizer work, or immediate requeues.
+                if periodic_horizon is .Some(horizon) {
+                    if report.action is .Applied && q.len() == 1 && q.delayed_len() == 1 {
+                        if report.outcome is .RequeueAfter(delay) {
+                            let elapsed = std.sys.Clock.now() - start
+                            let limit = std.num.max<i64>(0, horizon.ns).to_u64()
+                            if delay.ns > 0 && (elapsed >= limit || delay.ns.to_u64() > limit - elapsed) {
+                                return .None
+                            }
+                        }
+                    }
+                }
+            }
+            .Ok(.None) => {
+                let .Some(wait_d) = q.next_delayed_wait() else {
+                    return .None
+                }
+                if wait_d.ns > 0 {
+                    std.sys.Clock.sleep(wait_d)
+                } else {
+                    return .None
+                }
+            }
+            .Err(err) => {
+                steps += 1
+                if !err.is_retryable() && !err.is_conflict() {
+                    return .Some(std.text.show(err))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    spec: ModelSpec,
+    actions: [Action],
+    config: Config,
+) -> Verdict needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl, std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.reset()
+    let namespaced = !spec.key.is_cluster_scoped()
+    let has_status = spec.has_status_subresource && config.has_status_subresource
+    let child_gvr_opt = effective_child_gvr(spec, config)
+
+    HarnessControl.reset_trial(
+        spec.gvr,
+        namespaced,
+        has_status,
+        child_gvr_opt,
+        spec.child_has_status,
+    )
+    defer HarnessControl.clear_trial()
+
+    let seed_res: Result<str, marrow.kube.Error> =
+        try HarnessControl.seed_json(spec.gvr, spec.key.ns, spec.initial_json)
+    let seeded_json = match seed_res {
+        .Ok(s) => s
+        .Err(err) => {
+            return make_violation(
+                .Convergence,
+                "failed to seed initial object: ${std.text.show(err)}",
+                actions,
+                config.seed,
+            )
+        }
+    }
+
+    let expected_spec = extract_spec_json(seeded_json)
+    let deleted = false
+    let conflict_injected = false
+    let fatal_err: Option<str> = .None
+
+    let ctrl_cfg = marrow.ctrl.ControllerConfig.new(spec.controller_name)
+        .with_queue_config(marrow.ctrl.RateLimiterConfig.fast_for_tests())
+    let ctrl = marrow.ctrl.Controller.new<T>(ctrl_cfg)
+    defer marrow.ctrl.Controller.close(move ctrl)
+
+    // 1. Execute every action in the trace deterministically.
+    for i in 0..actions.len {
+        let act = actions[i]
+        match act {
+            .Reconcile => {
+                ctrl.enqueue(spec.key)
+                let step_res = try ctrl.step_once()
+                if step_res is .Err(err) {
+                    if !err.is_retryable() && !err.is_conflict() && !err.is_gone() && !err.is_not_found() {
+                        fatal_err = .Some(std.text.show(err))
+                    }
+                }
+            }
+            .DuplicateDelivery => {
+                let r1 = try ctrl.reconcile_key(spec.key)
+                if r1 is .Err(err) {
+                    if !err.is_retryable() && !err.is_conflict() && !err.is_gone() && !err.is_not_found() {
+                        fatal_err = .Some(std.text.show(err))
+                    }
+                }
+                let r2 = try ctrl.reconcile_key(spec.key)
+                if r2 is .Err(err) {
+                    if !err.is_retryable() && !err.is_conflict() && !err.is_gone() && !err.is_not_found() {
+                        fatal_err = .Some(std.text.show(err))
+                    }
+                }
+                ctrl.enqueue(spec.key)
+            }
+            .UserSpecUpdate { version } => {
+                if !deleted && !spec.spec_variants.is_empty() {
+                    let idx = version % spec.spec_variants.len()
+                    let patch_body = build_spec_merge_patch(spec.spec_variants[idx])
+                    let patch_res: Result<str, marrow.kube.Error> = try marrow.kube.Api.patch(
+                        spec.gvr,
+                        spec.key.ns,
+                        spec.key.name,
+                        .Merge,
+                        patch_body,
+                    )
+                    if patch_res is .Ok(updated_raw) {
+                        expected_spec = extract_spec_json(updated_raw)
+                        ctrl.enqueue(spec.key)
+                    }
+                }
+            }
+            .UserDelete => {
+                if !deleted {
+                    let del_res = try marrow.kube.Api.delete(
+                        spec.gvr,
+                        spec.key.ns,
+                        spec.key.name,
+                        marrow.kube.DeleteOptions.new(),
+                    )
+                    if del_res is .Err(err) {
+                        if !err.is_not_found() {
+                            fatal_err = .Some(std.text.show(err))
+                        }
+                    }
+                    deleted = true
+                    ctrl.enqueue(spec.key)
+                }
+            }
+            .ChildDeleted { index } => {
+                if child_gvr_opt is .Some(cgvr) {
+                    let items = list_raw_items(cgvr, spec.key.ns)
+                    if !items.is_empty() {
+                        let chosen = items[index % items.len()]
+                        let cmeta = extract_meta(chosen)
+                        if !cmeta.name.is_empty() {
+                            let cdel_res = try marrow.kube.Api.delete(
+                                cgvr,
+                                cmeta.ns,
+                                cmeta.name,
+                                marrow.kube.DeleteOptions.new(),
+                            )
+                            if cdel_res is .Err(err) {
+                                if !err.is_not_found() {
+                                    fatal_err = .Some(std.text.show(err))
+                                }
+                            }
+                            ctrl.enqueue(spec.key)
+                        }
+                    }
+                }
+            }
+            .InjectConflict409 => {
+                conflict_injected = true
+                let plan = marrow.kube.FaultPlan.new()
+                    .on_op(.Create, 1, .Conflict409)
+                    .on_op(.Update, 1, .Conflict409)
+                    .on_op(.Patch, 1, .Conflict409)
+                    .on_op(.PatchStatus, 1, .Conflict409)
+                    .on_op(.UpdateStatus, 1, .Conflict409)
+                    .on_op(.Apply, 1, .Conflict409)
+                HarnessControl.arm_faults(plan)
+                let res = try ctrl.reconcile_key(spec.key)
+                HarnessControl.disarm_faults()
+                if res is .Err(err) {
+                    if !err.is_retryable() && !err.is_conflict() && !err.is_not_found() {
+                        fatal_err = .Some(std.text.show(err))
+                    }
+                }
+                ctrl.enqueue(spec.key)
+            }
+            .InjectGone410 => {
+                let plan = marrow.kube.FaultPlan.new()
+                    .on_op(.Get, 1, .Gone410)
+                    .on_op(.List, 1, .Gone410)
+                HarnessControl.arm_faults(plan)
+                let res = try ctrl.reconcile_key(spec.key)
+                HarnessControl.disarm_faults()
+                if res is .Err(err) {
+                    if !err.is_retryable() && !err.is_gone() && !err.is_not_found() {
+                        fatal_err = .Some(std.text.show(err))
+                    }
+                }
+                ctrl.enqueue(spec.key)
+            }
+            .InjectTransient503 => {
+                let plan = marrow.kube.FaultPlan.new()
+                    .on_op(.Any, 1, .ServiceUnavailable503 { retry_after_seconds: .Some(1) })
+                HarnessControl.arm_faults(plan)
+                let res = try ctrl.reconcile_key(spec.key)
+                HarnessControl.disarm_faults()
+                if res is .Err(err) {
+                    if !err.is_retryable() && !err.is_not_found() {
+                        fatal_err = .Some(std.text.show(err))
+                    }
+                }
+                ctrl.enqueue(spec.key)
+            }
+            .AdvanceClockMs(delta_ms) => {
+                std.sys.Clock.TestControl.advance(std.time.millis(delta_ms.to_i64()))
+                HarnessControl.set_clock_rfc3339(std.time.format_rfc3339(std.sys.Clock.wall()))
+            }
+        }
+    }
+
+    // 2. Fair quiescing phase after all actions and injected faults cease.
+    ctrl.enqueue(spec.key)
+    let quiesce_err = fair_quiesce<T>(ctrl, config.max_quiesce_steps, config.periodic_horizon, spec.key)
+    if quiesce_err is .Some(qerr) {
+        // Check spec corruption before reporting generic convergence failure.
+        if !deleted && config.invariants.conflict_safety {
+            if get_raw_opt(spec.gvr, spec.key.ns, spec.key.name) is .Some(cur_json) {
+                if expected_spec is .Some(want_spec) {
+                    let got_spec = extract_spec_json(cur_json) ?? ""
+                    let spec_eq = spec_json_matches(want_spec, got_spec)
+                    if !spec_eq {
+                        return make_violation(
+                            .ConflictSafety,
+                            "resource .spec was corrupted (expected ${want_spec}, got ${got_spec})",
+                            actions,
+                            config.seed,
+                        )
+                    }
+                }
+            }
+        }
+        if deleted {
+            if config.invariants.finalizer_termination {
+                return make_violation(
+                    .FinalizerTermination,
+                    "object did not terminate within ${config.max_quiesce_steps} fair steps after delete: ${qerr}",
+                    actions,
+                    config.seed,
+                )
+            }
+        } else if config.invariants.convergence {
+            return make_violation(
+                .Convergence,
+                "controller did not reach quiescence within ${config.max_quiesce_steps} fair steps: ${qerr}",
+                actions,
+                config.seed,
+            )
+        } else if conflict_injected && config.invariants.conflict_safety {
+            return make_violation(
+                .ConflictSafety,
+                "controller failed to recover after 409 Conflict injection: ${qerr}",
+                actions,
+                config.seed,
+            )
+        }
+    }
+
+    if fatal_err is .Some(msg) {
+        if deleted && config.invariants.finalizer_termination {
+            return make_violation(
+                .FinalizerTermination,
+                "fatal non-retryable reconcile error during deletion: ${msg}",
+                actions,
+                config.seed,
+            )
+        } else if conflict_injected && config.invariants.conflict_safety && !config.invariants.convergence {
+            return make_violation(
+                .ConflictSafety,
+                "fatal non-retryable reconcile error after 409 Conflict: ${msg}",
+                actions,
+                config.seed,
+            )
+        } else if config.invariants.convergence {
+            return make_violation(
+                .Convergence,
+                "fatal non-retryable reconcile error: ${msg}",
+                actions,
+                config.seed,
+            )
+        }
+    }
+
+    // 3. Universal Invariant Checks
+    if deleted {
+        // 3a. FinalizerTermination: deleted object MUST be completely purged.
+        if config.invariants.finalizer_termination {
+            if get_raw_opt(spec.gvr, spec.key.ns, spec.key.name) is .Some(remaining_json) {
+                let fins = extract_finalizers(remaining_json)
+                let fin_list = std.text.join(fins, ", ")
+                return make_violation(
+                    .FinalizerTermination,
+                    "object '${spec.key.to_key()}' still exists after delete + fair quiesce (remaining finalizers: [${fin_list}])",
+                    actions,
+                    config.seed,
+                )
+            }
+        }
+
+        // 3b. NoOrphanedChildren (post-deletion): run Kubernetes GC sweep, then zero
+        // children may remain in child_gvr.
+        if config.invariants.no_orphaned_children {
+            if child_gvr_opt is .Some(cgvr) {
+                let _ = HarnessControl.gc_sweep()
+                let orphans = list_raw_items(cgvr, spec.key.ns)
+                if !orphans.is_empty() {
+                    let first_name = extract_meta(orphans[0]).name
+                    return make_violation(
+                        .NoOrphanedChildren,
+                        "${orphans.len()} orphaned child resource(s) remained after owner deletion and GC (first: '${first_name}')",
+                        actions,
+                        config.seed,
+                    )
+                }
+            }
+        }
+    } else {
+        let current_opt = get_raw_opt(spec.gvr, spec.key.ns, spec.key.name)
+        let .Some(current_json) = current_opt else {
+            if config.invariants.convergence {
+                return make_violation(
+                    .Convergence,
+                    "active object '${spec.key.to_key()}' disappeared without UserDelete",
+                    actions,
+                    config.seed,
+                )
+            }
+            if conflict_injected && config.invariants.conflict_safety {
+                return make_violation(
+                    .ConflictSafety,
+                    "active object '${spec.key.to_key()}' disappeared after 409 Conflict",
+                    actions,
+                    config.seed,
+                )
+            }
+            return Verdict.Proved {
+                trials_run: 1,
+                total_steps: actions.len,
+                invariants_checked: config.invariants.enabled_list(),
+            }
+        }
+
+        let cur_meta = extract_meta(current_json)
+
+        // 3c. ConflictSafety: .spec must never be corrupted (especially after 409).
+        if config.invariants.conflict_safety {
+            if expected_spec is .Some(want_spec) {
+                let got_spec = extract_spec_json(current_json) ?? ""
+                let spec_eq = spec_json_matches(want_spec, got_spec)
+                if !spec_eq {
+                    return make_violation(
+                        .ConflictSafety,
+                        "resource .spec was corrupted (expected ${want_spec}, got ${got_spec})",
+                        actions,
+                        config.seed,
+                    )
+                }
+            }
+        }
+
+        // 3d. NoOrphanedChildren (active): every child in child_gvr must reference
+        // the active owner's UID via metadata.ownerReferences.
+        if config.invariants.no_orphaned_children {
+            if child_gvr_opt is .Some(cgvr) {
+                let children = list_raw_items(cgvr, spec.key.ns)
+                for ci in 0..children.len() {
+                    if !has_owner_ref_uid(children[ci], cur_meta.uid) {
+                        let cname = extract_meta(children[ci]).name
+                        return make_violation(
+                            .NoOrphanedChildren,
+                            "child resource '${cname}' is missing an ownerReference pointing to owner UID '${cur_meta.uid}'",
+                            actions,
+                            config.seed,
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3e. Convergence: Ready=True and status.observedGeneration == metadata.generation.
+        if config.invariants.convergence {
+            let obs_gen = extract_status_observed_gen(current_json)
+            if obs_gen != cur_meta.generation {
+                return make_violation(
+                    .Convergence,
+                    "status.observedGeneration (${obs_gen}) != metadata.generation (${cur_meta.generation})",
+                    actions,
+                    config.seed,
+                )
+            }
+            if !has_ready_true_condition(current_json) {
+                return make_violation(
+                    .Convergence,
+                    "status.conditions does not contain Ready=True after fair quiesce",
+                    actions,
+                    config.seed,
+                )
+            }
+        }
+
+        // 3f. Idempotency: one additional reconcile on a converged object must issue
+        // 0 mutating API writes!
+        if config.invariants.idempotency {
+            HarnessControl.reset_counters()
+            let extra_res = try marrow.ctrl.reconcile_one<T>(spec.key)
+            if extra_res is .Err(err) {
+                return make_violation(
+                    .Idempotency,
+                    "re-reconciling converged object failed unexpectedly: ${std.text.show(err)}",
+                    actions,
+                    config.seed,
+                )
+            }
+            let writes = HarnessControl.write_count()
+            if writes > 0 {
+                return make_violation(
+                    .Idempotency,
+                    "converged object issued ${writes} mutating API write(s) on re-reconcile (expected 0)",
+                    actions,
+                    config.seed,
+                )
+            }
+        }
+
+        // 3g. ConflictSafety liveness fallback when convergence is disabled.
+        if conflict_injected && config.invariants.conflict_safety && !config.invariants.convergence {
+            let obs_gen = extract_status_observed_gen(current_json)
+            if obs_gen != cur_meta.generation || !has_ready_true_condition(current_json) {
+                return make_violation(
+                    .ConflictSafety,
+                    "object did not converge to Ready=True at generation ${cur_meta.generation} after 409 Conflict",
+                    actions,
+                    config.seed,
+                )
+            }
+        }
+    }
+
+    Verdict.Proved {
+        trials_run: 1,
+        total_steps: actions.len,
+        invariants_checked: config.invariants.enabled_list(),
+    }
+}
+
+/// Executes a single deterministic trace of `actions` against `ReconcileHandler` in an isolated
+/// trial cluster managed by `Runtime`, runs fair quiescing steps once faults cease, and checks
+/// every enabled universal invariant.
+pub fn run_trace<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    spec: ModelSpec,
+    actions: [Action],
+    config: Config,
+) -> Verdict needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl } {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            run_trace_inner<T>(spec, actions, config)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Counterexample Shrinking (delta-debugging + action simplification)
+// ---------------------------------------------------------------------------
+
+priv fn remove_range(xs: Vec<Action>, start: u64, end: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for i in 0..xs.len() {
+        if i < start || i >= end {
+            out.push(xs[i])
+        }
+    }
+    out
+}
+
+priv fn simplify_action(a: Action) -> Option<Action> {
+    match a {
+        .UserSpecUpdate { version } => {
+            if version > 0 { .Some(.UserSpecUpdate { version: 0 }) } else { .None }
+        }
+        .ChildDeleted { index } => {
+            if index > 0 { .Some(.ChildDeleted { index: 0 }) } else { .None }
+        }
+        .AdvanceClockMs(ms) => {
+            if ms > 1 { .Some(.AdvanceClockMs(1)) } else { .None }
+        }
+        .DuplicateDelivery => .Some(.Reconcile)
+        _ => .None
+    }
+}
+
+priv fn probe_same_invariant<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    spec: ModelSpec,
+    candidate: [Action],
+    target: InvariantKind,
+    config: Config,
+    mut probes_used: u64,
+) -> Option<Counterexample> needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl, std.sys.Clock, std.sys.Clock.TestControl } {
+    if probes_used >= config.shrink_budget {
+        return .None
+    }
+    probes_used += 1
+    match run_trace_inner<T>(spec, candidate, config) {
+        .Violated(ce) => {
+            if ce.invariant == target {
+                .Some(move ce)
+            } else {
+                .None
+            }
+        }
+        .Proved { .. } => .None
+    }
+}
+
+priv fn shrink_counterexample<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    spec: ModelSpec,
+    initial_ce: Counterexample,
+    config: Config,
+) -> Counterexample needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl, std.sys.Clock, std.sys.Clock.TestControl } {
+    let target = initial_ce.invariant
+    let initial_len = initial_ce.actions.len()
+    let best_actions = initial_ce.actions.clone()
+    let best_detail = initial_ce.detail.clone()
+    let seed = initial_ce.seed
+    let probes_used = 0u64
+
+    // Pass 1: Try empty trace (initial state + fair quiesce).
+    if !best_actions.is_empty() {
+        let empty: Vec<Action> = []
+        if probe_same_invariant<T>(spec, empty.view_of(), target, config, mut probes_used) is .Some(ce) {
+            best_actions = []
+            best_detail = ce.detail.clone()
+        }
+    }
+
+    // Pass 2: Delta-debugging chunk removal (O(log N) halving granularity down to 1).
+    let chunk = best_actions.len() / 2
+    while chunk >= 1 && best_actions.len() > 1 && probes_used < config.shrink_budget {
+        let made_progress = false
+        let start = 0u64
+        while start < best_actions.len() && probes_used < config.shrink_budget {
+            let end = if start + chunk < best_actions.len() {
+                start + chunk
+            } else {
+                best_actions.len()
+            }
+            let cand = remove_range(best_actions, start, end)
+            if probe_same_invariant<T>(spec, cand.view_of(), target, config, mut probes_used) is .Some(ce) {
+                best_actions = move cand
+                best_detail = ce.detail.clone()
+                made_progress = true
+            } else {
+                start += chunk
+            }
+        }
+        if !made_progress {
+            chunk = chunk / 2
+        } else if chunk > best_actions.len() / 2 {
+            chunk = best_actions.len() / 2
+        }
+    }
+
+    // Pass 3: Single-element removal fixpoint sweep.
+    let sweep_changed = true
+    while sweep_changed && best_actions.len() > 1 && probes_used < config.shrink_budget {
+        sweep_changed = false
+        let idx = 0u64
+        while idx < best_actions.len() && probes_used < config.shrink_budget {
+            let cand = remove_range(best_actions, idx, idx + 1)
+            if probe_same_invariant<T>(spec, cand.view_of(), target, config, mut probes_used) is .Some(ce) {
+                best_actions = move cand
+                best_detail = ce.detail.clone()
+                sweep_changed = true
+            } else {
+                idx += 1
+            }
+        }
+    }
+
+    // Pass 4: Simplify individual action payloads toward canonical minimums.
+    for i in 0..best_actions.len() {
+        if probes_used >= config.shrink_budget {
+            break
+        }
+        if simplify_action(best_actions[i]) is .Some(simpler) {
+            let cand = best_actions.clone()
+            cand[i] = simpler
+            if probe_same_invariant<T>(spec, cand.view_of(), target, config, mut probes_used) is .Some(ce) {
+                best_actions = move cand
+                best_detail = ce.detail.clone()
+            }
+        }
+    }
+
+    let shrunk_len = best_actions.len()
+    let replay_token = encode_replay_token(seed, best_actions.view_of())
+    Counterexample {
+        invariant: target,
+        detail: move best_detail,
+        actions: move best_actions,
+        initial_len: initial_len,
+        shrunk_len: shrunk_len,
+        seed: seed,
+        replay_token: move replay_token,
+    }
+}
+
+/// Runs `actions` against `spec` and, if any invariant fails, shrinks `actions` to a minimal
+/// reproducing `Counterexample` with a deterministic replay token.
+pub fn shrink_actions<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    spec: ModelSpec,
+    actions: [Action],
+    config: Config,
+) -> Verdict needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl } {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            match run_trace_inner<T>(spec, actions, config) {
+                .Proved { trials_run, total_steps, invariants_checked } => {
+                    Verdict.Proved {
+                        trials_run: trials_run,
+                        total_steps: total_steps,
+                        invariants_checked: move invariants_checked,
+                    }
+                }
+                .Violated(ce) => {
+                    let shrunk = shrink_counterexample<T>(spec, ce, config)
+                    Verdict.Violated(move shrunk)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Model Exploration + Coverage Tracking (verify_model)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn derive_trial_seed(base_seed: u64, trial_index: u64) -> u64 {
+    let x = base_seed ^ (trial_index * 0x9e3779b97f4a7c15)
+    let z = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    let y = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    y ^ (y >> 31)
+}
+
+priv fn record_action_coverage(mut reach: verify.ReachTracker, a: Action) {
+    let tag = match a {
+        .Reconcile => "action:reconcile"
+        .UserSpecUpdate { .. } => "action:spec_update"
+        .UserDelete => "action:delete"
+        .ChildDeleted { .. } => "action:child_deleted"
+        .InjectConflict409 => "action:fault_409"
+        .InjectGone410 => "action:fault_410"
+        .InjectTransient503 => "action:fault_503"
+        .DuplicateDelivery => "action:duplicate"
+        .AdvanceClockMs(_) => "action:clock"
+    }
+    let _ = reach.sometimes(tag, true)
+}
+
+priv fn generate_trial_actions(
+    spec: ModelSpec,
+    config: Config,
+    trial_seed: u64,
+    mut reach: verify.ReachTracker,
+) -> Vec<Action> {
+    let tape = std.tape.fresh(trial_seed)
+    let len = tape.uint_span(1, config.max_steps)
+    let has_variants = !spec.spec_variants.is_empty()
+    let has_child = effective_child_gvr(spec, config).is_some()
+    let has_deleted = false
+    let actions: Vec<Action> = []
+
+    for _ in 0..len {
+        let choice = tape.pick(9)
+        let act: Action = match choice {
+            0 => .Reconcile
+            1 => {
+                if has_variants && !has_deleted {
+                    let v = tape.pick(spec.spec_variants.len())
+                    .UserSpecUpdate { version: v }
+                } else {
+                    .Reconcile
+                }
+            }
+            2 => {
+                if !has_deleted {
+                    has_deleted = true
+                    .UserDelete
+                } else {
+                    .Reconcile
+                }
+            }
+            3 => {
+                if has_child {
+                    let idx = tape.pick(3)
+                    .ChildDeleted { index: idx }
+                } else {
+                    .DuplicateDelivery
+                }
+            }
+            4 => .InjectConflict409
+            5 => .InjectGone410
+            6 => .InjectTransient503
+            7 => .DuplicateDelivery
+            _ => {
+                let mult = tape.uint_span(1, 3)
+                .AdvanceClockMs(config.clock_step_ms * mult)
+            }
+        }
+        record_action_coverage(mut reach, act)
+        actions.push(act)
+    }
+
+    actions
+}
+
+priv fn build_canonical_scenarios(spec: ModelSpec, config: Config) -> Vec<Vec<Action>> {
+    let scenarios: Vec<Vec<Action>> = []
+    scenarios.push([Action.Reconcile])
+    scenarios.push([Action.Reconcile, Action.UserDelete])
+    if !spec.spec_variants.is_empty() {
+        scenarios.push([
+            Action.Reconcile,
+            Action.UserSpecUpdate { version: 0 },
+            Action.Reconcile,
+        ])
+    }
+    scenarios.push([Action.InjectConflict409, Action.Reconcile])
+    if effective_child_gvr(spec, config).is_some() {
+        scenarios.push([
+            Action.Reconcile,
+            Action.ChildDeleted { index: 0 },
+            Action.Reconcile,
+        ])
+    }
+    scenarios.push([
+        Action.Reconcile,
+        Action.DuplicateDelivery,
+        Action.InjectTransient503,
+        Action.AdvanceClockMs(config.clock_step_ms),
+        Action.UserDelete,
+    ])
+    scenarios
+}
+
+/// Formally explores `ReconcileHandler` across canonical lifecycle scenarios and seeded
+/// randomized cluster/fault traces, checking every invariant enabled in `config.invariants`.
+///
+/// On the first violation, automatically shrinks the failing trace to a minimal `Counterexample`
+/// carrying a deterministic `mv1_` replay token.
+pub fn verify_model<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    spec: ModelSpec,
+    config: Config,
+) -> Verdict needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl } {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            let reach = verify.ReachTracker.new()
+            let total_steps = 0u64
+            let trials_run = 0u64
+
+            // 1. Canonical scenarios cover core operator lifecycles deterministically first.
+            let canonical = build_canonical_scenarios(spec, config)
+            for ci in 0..canonical.len() {
+                if trials_run >= config.trials {
+                    break
+                }
+                let trial_seed = derive_trial_seed(config.seed, trials_run)
+                let trial_cfg = config.clone().with_seed(trial_seed)
+                let trace = canonical[ci].clone()
+                for ai in 0..trace.len() {
+                    record_action_coverage(mut reach, trace[ai])
+                }
+                trials_run += 1
+                total_steps += trace.len()
+                if run_trace_inner<T>(spec, trace.view_of(), trial_cfg) is .Violated(ce) {
+                    let shrunk = shrink_counterexample<T>(spec, ce, trial_cfg)
+                    return Verdict.Violated(move shrunk)
+                }
+            }
+
+            // 2. Seeded randomized exploration via std.Tape for remaining trials.
+            while trials_run < config.trials {
+                let trial_seed = derive_trial_seed(config.seed, trials_run)
+                let trial_cfg = config.clone().with_seed(trial_seed)
+                let trace = generate_trial_actions(spec, config, trial_seed, mut reach)
+                trials_run += 1
+                total_steps += trace.len()
+                if run_trace_inner<T>(spec, trace.view_of(), trial_cfg) is .Violated(ce) {
+                    let shrunk = shrink_counterexample<T>(spec, ce, trial_cfg)
+                    return Verdict.Violated(move shrunk)
+                }
+            }
+
+            Verdict.Proved {
+                trials_run: trials_run,
+                total_steps: total_steps,
+                invariants_checked: config.invariants.enabled_list(),
+            }
+        }
+    }
+}
+
+/// Deterministically replays a counterexample `token` emitted by `verify_model` or
+/// `shrink_actions`, re-executing the exact action sequence and seed.
+pub fn replay_trace<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    spec: ModelSpec,
+    token: str,
+    config: Config,
+) -> Verdict needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl } {
+    let .Some((seed, actions)) = decode_replay_token(token) else {
+        return Verdict.Violated(Counterexample {
+            invariant: .Convergence,
+            detail: "malformed replay token '${token}' (expected mv1_<seed>_<codes>)",
+            actions: [],
+            initial_len: 0,
+            shrunk_len: 0,
+            seed: config.seed,
+            replay_token: token.clone(),
+        })
+    }
+    let replay_cfg = config.clone().with_seed(seed)
+    run_trace<T>(spec, actions.view_of(), replay_cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Mutation Verification Gate
+// ---------------------------------------------------------------------------
+
+/// Runs `verify_model` against a deliberately buggy reconciler (`mutant_name`) and reports
+/// whether the verification suite caught the bug under `expected`.
+pub fn check_mutant<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    mutant_name: str,
+    expected: InvariantKind,
+    spec: ModelSpec,
+    config: Config,
+) -> MutationResult needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl } {
+    let verdict = verify_model<T>(spec, config)
+    let caught = match verdict {
+        .Violated(ce) => ce.invariant == expected
+        .Proved { .. } => false
+    }
+    MutationResult {
+        mutant_name: mutant_name.clone(),
+        expected_invariant: expected,
+        caught: caught,
+        verdict: move verdict,
+    }
+}
+
+/// Asserts inside a `test` block that a deliberately buggy reconciler (`mutant_name`) is caught
+/// under `expected`, returning the resulting `MutationResult`.
+pub fn expect_violation<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    mutant_name: str,
+    expected: InvariantKind,
+    spec: ModelSpec,
+    config: Config,
+) -> MutationResult needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl, std.test.Asserts } {
+    let res = check_mutant<T>(mutant_name, expected, spec, config)
+    res.assert_caught()
+    res
+}

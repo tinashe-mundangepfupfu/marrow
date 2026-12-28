@@ -1,0 +1,935 @@
+namespace marrow.kube.http
+
+priv const STREAM_READ_CHUNK_BYTES: u64 = 16_384
+
+priv const BASE64_TABLE: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+    'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X',
+    'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n',
+    'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3',
+    '4', '5', '6', '7', '8', '9', '+', '/',
+]
+
+priv fn encode_base64(input: str) -> str {
+    let n = input.len()
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = input.byte(i)
+        let has_b1 = (i + 1) < n
+        let has_b2 = (i + 2) < n
+        let b1: u8 = if has_b1 { input.byte(i + 1) } else { 0 }
+        let b2: u8 = if has_b2 { input.byte(i + 2) } else { 0 }
+
+        let c0 = (b0 >> 2).to_u64()
+        let c1 = (((b0 & 0x03) << 4) | (b1 >> 4)).to_u64()
+        let c2 = (((b1 & 0x0f) << 2) | (b2 >> 6)).to_u64()
+        let c3 = (b2 & 0x3f).to_u64()
+
+        out.push_byte(BASE64_TABLE[c0])
+        out.push_byte(BASE64_TABLE[c1])
+        if has_b1 {
+            out.push_byte(BASE64_TABLE[c2])
+        } else {
+            out.push_byte('=')
+        }
+        if has_b2 {
+            out.push_byte(BASE64_TABLE[c3])
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn join_server_url(server_url: str, path_and_query: str) -> str {
+    let end = server_url.len()
+    while end > 0 && server_url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let base = server_url[0..end]
+    let out = std.bytes.Bytes.with_capacity(base.len() + path_and_query.len() + 1)
+    out.push_str(base)
+    if !path_and_query.is_empty() {
+        if !path_and_query.starts_with("/") {
+            out.push_byte('/')
+        }
+        out.push_str(path_and_query)
+    }
+    out.to_str() catch { std.Malformed { .. } => server_url.clone() }
+}
+
+priv fn map_http_method(m: marrow.kube.HttpMethod) -> http.Method {
+    match m {
+        .Get => http.Method.Get
+        .Post => http.Method.Post
+        .Put => http.Method.Put
+        .Patch => http.Method.Patch
+        .Delete => http.Method.Delete
+    }
+}
+
+priv fn build_client_request(
+    cfg: marrow.kube.ClusterConfig,
+    req: marrow.kube.HttpRequest,
+    streaming: bool,
+) -> http.ClientRequest fails { marrow.kube.TransportError } {
+    validate_blood_http_config(cfg)?
+    let full_url = join_server_url(cfg.server_url, req.path_and_query)
+    let out = http.ClientRequest.new(map_http_method(req.method), full_url)
+
+    for i in 0..req.headers.len() {
+        let hdr = req.headers[i]
+        out = try { out.with_added_header(hdr.name, hdr.value)? } catch {
+            err => fail marrow.kube.TransportError.ProtocolError {
+                detail: "invalid request header '${hdr.name}': ${std.text.show(err)}",
+            }
+        }
+    }
+
+    if req.header_view("Authorization") is .None {
+        match cfg.auth {
+            .None => {}
+            .BearerToken(token) => {
+                if !token.is_empty() {
+                    out = try { out.with_bearer(token)? } catch {
+                        err => fail marrow.kube.TransportError.ProtocolError {
+                            detail: "invalid bearer authorization header: ${std.text.show(err)}",
+                        }
+                    }
+                }
+            }
+            .Basic { username, password } => {
+                let creds = "$username:$password"
+                let encoded = encode_base64(creds)
+                out = try { out.with_header("Authorization", "Basic $encoded")? } catch {
+                    err => fail marrow.kube.TransportError.ProtocolError {
+                        detail: "invalid basic authorization header: ${std.text.show(err)}",
+                    }
+                }
+            }
+            .ClientCert { .. } => {
+                // Already rejected by `validate_blood_http_config`.
+            }
+        }
+    }
+
+    if !req.body.is_empty() {
+        out = out.with_bytes_body(std.bytes.of_str(req.body))
+    }
+
+    if streaming {
+        out = out.with_timeout(http.ClientTimeout.streaming())
+    }
+
+    out
+}
+
+priv fn convert_response_headers(headers: http.ClientHeaders) -> Vec<marrow.kube.HttpHeader> {
+    let entries = headers.entries()
+    let out: Vec<marrow.kube.HttpHeader> = Vec.with_capacity<marrow.kube.HttpHeader>(entries.len)
+    for i in 0..entries.len {
+        let val = std.text.from_utf8_slice(entries[i].value) catch {
+            std.Malformed { .. } => "<non-utf8>"
+        }
+        out.push(marrow.kube.HttpHeader.new(entries[i].name, val))
+    }
+    out
+}
+
+priv fn map_client_error(err: http.ClientError) -> marrow.kube.TransportError {
+    match err {
+        .Request { url, kind, .. } => match kind {
+            .InvalidUrl { detail } => marrow.kube.TransportError.InvalidUrl {
+                url: url.clone(),
+                detail: detail.clone(),
+            }
+            .InvalidHeader { err: hdr_err } => marrow.kube.TransportError.ProtocolError {
+                detail: "invalid HTTP header: ${std.text.show(hdr_err)}",
+            }
+            .Insecure => marrow.kube.TransportError.TlsError {
+                detail: "plain HTTP request rejected by transport policy for '$url'",
+            }
+            .Downgrade { target } => marrow.kube.TransportError.TlsError {
+                detail: "HTTPS downgrade blocked to '$target'",
+            }
+            .BadRedirect { detail } => marrow.kube.TransportError.ProtocolError {
+                detail: "bad redirect: $detail",
+            }
+            .TooManyRedirects { max } => marrow.kube.TransportError.ProtocolError {
+                detail: "too many redirects (max $max)",
+            }
+            .Connect { detail } => marrow.kube.TransportError.ConnectionFailed {
+                detail: detail.clone(),
+            }
+            .Dns { host, detail } => marrow.kube.TransportError.DnsFailed {
+                host: host.clone(),
+                detail: detail.clone(),
+            }
+            .Tls { kind: tls_kind, detail } => marrow.kube.TransportError.TlsError {
+                detail: "${std.text.show(tls_kind)}: $detail",
+            }
+            .Timeout { phase } => marrow.kube.TransportError.Timeout {
+                detail: "request timed out during ${std.text.show(phase)}",
+            }
+            .Cancelled => marrow.kube.TransportError.StreamClosed {
+                detail: "request cancelled",
+            }
+            .Transport { detail } => marrow.kube.TransportError.IoFailed {
+                detail: detail.clone(),
+            }
+            .BodyRead { detail } => marrow.kube.TransportError.StreamClosed {
+                detail: detail.clone(),
+            }
+        }
+        .Response { status, kind, .. } => marrow.kube.TransportError.ProtocolError {
+            detail: "HTTP $status response error: ${std.text.show(kind)}",
+        }
+    }
+}
+
+priv linear struct HttpStreamTable {
+    handles: Vec<Option<http.BodyHandle>>,
+    closed: Vec<bool>,
+}
+
+priv fn stream_table_new() -> HttpStreamTable {
+    HttpStreamTable {
+        handles: Vec.new_linear<Option<http.BodyHandle>>(),
+        closed: [],
+    }
+}
+
+priv fn close_opt_body_handle(move opt: Option<http.BodyHandle>) needs { http.Client } {
+    match move opt {
+        .Some(handle) => http.Client.close_body_quiet(move handle)
+        .None => {}
+    }
+}
+
+priv fn drain_stream_table(move table: HttpStreamTable) needs { http.Client } {
+    let HttpStreamTable { handles, closed: _ } = move table
+    Vec.drain_with<Option<http.BodyHandle>>(move handles, { move opt =>
+        close_opt_body_handle(move opt)
+    })
+}
+
+priv fn release_stream_table(
+    move shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+) needs { http.Client } {
+    std.sync.Shared.release_mutex_with<HttpStreamTable>(move shared, { move tbl =>
+        drain_stream_table(move tbl)
+    })
+}
+
+priv fn table_insert_handle(
+    shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+    move handle: http.BodyHandle,
+) -> u64 {
+    shared.with_mutex { mut st =>
+        let id = st.handles.len_linear() + 1
+        st.handles.push_linear(Option.Some(move handle))
+        st.closed.push(false)
+        id
+    }
+}
+
+priv fn table_take_handle(
+    shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+    id: u64,
+) -> Option<http.BodyHandle> {
+    shared.with_mutex { mut st =>
+        if id == 0 || id > st.handles.len_linear() {
+            return .None
+        }
+        let idx = id - 1
+        if st.closed[idx] {
+            return .None
+        }
+        std.mem.replace(mut st.handles[idx], Option.None)
+    }
+}
+
+priv fn table_return_handle(
+    shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+    id: u64,
+    move handle: http.BodyHandle,
+) -> Option<http.BodyHandle> {
+    shared.with_mutex { mut st =>
+        if id == 0 || id > st.handles.len_linear() {
+            return .Some(move handle)
+        }
+        let idx = id - 1
+        if st.closed[idx] {
+            return .Some(move handle)
+        }
+        std.mem.replace(mut st.handles[idx], Option.Some(move handle))
+    }
+}
+
+priv fn table_mark_closed(
+    shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+    id: u64,
+) -> Option<http.BodyHandle> {
+    shared.with_mutex { mut st =>
+        if id == 0 || id > st.handles.len_linear() {
+            return .None
+        }
+        let idx = id - 1
+        st.closed[idx] = true
+        std.mem.replace(mut st.handles[idx], Option.None)
+    }
+}
+
+priv fn table_is_known(
+    shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+    id: u64,
+) -> bool {
+    shared.with_mutex { mut st =>
+        id > 0 && id <= st.handles.len_linear()
+    }
+}
+
+priv fn execute_request_over_client(
+    cfg: marrow.kube.ClusterConfig,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.HttpResponse needs { http.Client } fails { marrow.kube.TransportError } {
+    let client_req = build_client_request(cfg, req, false)?
+    let resp = try { http.Client.execute(client_req)? } catch {
+        err => fail map_client_error(err)
+    }
+    let body_str = std.text.from_utf8(resp.body) catch {
+        std.Malformed { .. } => fail marrow.kube.TransportError.ProtocolError {
+            detail: "API server returned non-UTF-8 response body",
+        }
+    }
+    marrow.kube.HttpResponse {
+        status: resp.status,
+        headers: convert_response_headers(resp.headers),
+        body: move body_str,
+    }
+}
+
+priv fn open_stream_over_client(
+    cfg: marrow.kube.ClusterConfig,
+    shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.OpenedStream needs { http.Client } fails { marrow.kube.TransportError } {
+    let client_req = build_client_request(cfg, req, true)?
+    let opened = try { http.Client.open(client_req)? } catch {
+        err => fail map_client_error(err)
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    let converted_headers = convert_response_headers(headers)
+    let id = table_insert_handle(shared, move body)
+    marrow.kube.OpenedStream.new(status, converted_headers, marrow.kube.ByteStream.from_raw_id(id))
+}
+
+priv fn read_stream_over_client(
+    shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+    id: u64,
+) -> marrow.kube.StreamChunk needs { http.Client } fails { marrow.kube.TransportError } {
+    if !table_is_known(shared, id) {
+        fail marrow.kube.TransportError.StreamClosed {
+            detail: "unknown HTTP stream id $id",
+        }
+    }
+    let .Some(handle) = table_take_handle(shared, id) else {
+        return marrow.kube.StreamChunk.Eof
+    }
+    while true {
+        let chunk_res = try http.Client.read_body(mut handle, STREAM_READ_CHUNK_BYTES)
+        match chunk_res {
+            .Err(err) => {
+                http.Client.close_body_quiet(move handle)
+                let stray = table_mark_closed(shared, id)
+                close_opt_body_handle(move stray)
+                fail map_client_error(err)
+            }
+            .Ok(chunk) => {
+                if chunk.done {
+                    http.Client.close_body_quiet(move handle)
+                    let stray = table_mark_closed(shared, id)
+                    close_opt_body_handle(move stray)
+                    if !chunk.data.is_empty() {
+                        return marrow.kube.StreamChunk.Data(move chunk.data)
+                    }
+                    return marrow.kube.StreamChunk.Eof
+                }
+                if !chunk.data.is_empty() {
+                    let leftover = table_return_handle(shared, id, move handle)
+                    close_opt_body_handle(move leftover)
+                    return marrow.kube.StreamChunk.Data(move chunk.data)
+                }
+            }
+        }
+    }
+    http.Client.close_body_quiet(move handle)
+    marrow.kube.StreamChunk.Eof
+}
+
+priv fn close_stream_over_client(
+    shared: std.sync.Shared<std.sync.Mutex<HttpStreamTable>>,
+    id: u64,
+) needs { http.Client } {
+    let opt = table_mark_closed(shared, id)
+    close_opt_body_handle(move opt)
+}
+
+/// Private `marrow.kube.Transport` adapter backed by Blood's `http.Client`.
+///
+/// Kept `priv` so zero `http.*` or `tls.*` types appear in any `pub` signature (`AC-UPG-01`).
+priv layer BloodHttpOverClient(cfg: marrow.kube.ClusterConfig): marrow.kube.Transport needs { http.Client } {
+    let streams: std.sync.Shared<std.sync.Mutex<HttpStreamTable>> = std.sync.Shared.new_mutex<HttpStreamTable>(stream_table_new())
+    defer release_stream_table(move streams)
+
+    fn request(req: marrow.kube.HttpRequest) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
+        execute_request_over_client(cfg, req)?
+    }
+
+    fn open_stream(req: marrow.kube.HttpRequest) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
+        open_stream_over_client(cfg, streams, req)?
+    }
+
+    fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
+        read_stream_over_client(streams, id)?
+    }
+
+    fn close_stream(id: u64) {
+        close_stream_over_client(streams, id)
+    }
+}
+
+priv fn build_reactor_config(cfg: marrow.kube.ClusterConfig) -> http.ClientReactorConfig {
+    let is_http = cfg.server_url.starts_with("http://")
+    http.ClientReactorConfig.default()
+        .with_allow_http(is_http)
+        .with_allow_private_ips(true)
+}
+
+priv const MAX_BUFFERED_RESPONSE_BYTES: u64 = 64 * 1024 * 1024
+priv const REACTOR_POLL_SLICE_NS: u64 = 50_000_000
+
+priv fn load_trust_store_for_config(
+    cfg: marrow.kube.ClusterConfig,
+) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } fails { marrow.kube.TransportError } {
+    if !cfg.server_url.starts_with("https://") {
+        return .None
+    }
+    if cfg.ca_pem is .Some(pem) {
+        let store = try { tls.TrustStore.from_pem(std.bytes.of_str(pem))? } catch {
+            err => fail marrow.kube.TransportError.TlsError {
+                detail: "failed to parse cluster CA PEM bundle: ${std.text.show(err)}",
+            }
+        }
+        return .Some(move store)
+    }
+    let store = try { tls.TrustStore.system()? } catch {
+        err => fail marrow.kube.TransportError.TlsError {
+            detail: "failed to load system TLS roots: ${std.text.show(err)}",
+        }
+    }
+    .Some(move store)
+}
+
+priv fn prepare_reactor_open(
+    cfg: marrow.kube.ClusterConfig,
+    reactor_cfg: http.ClientReactorConfig,
+    req: marrow.kube.HttpRequest,
+    streaming: bool,
+) -> http.PreparedOpen needs { std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+    let client_req = build_client_request(cfg, req, streaming)?
+    let roots = load_trust_store_for_config(cfg)?
+    provide { http.DnsLookup } {
+        try { reactor_cfg.resolve_request(move client_req, move roots)? } catch {
+            err => fail map_client_error(err)
+        }
+    }
+}
+
+priv fn reactor_poll_timeout_ns(
+    core: http.ClientReactorCore,
+) -> Option<u64> needs { std.sys.Clock } {
+    match core.next_deadline_ns() {
+        .Some(dl) => {
+            let now = std.sys.Clock.now()
+            if dl <= now {
+                .Some(0)
+            } else {
+                let rem = dl - now
+                if rem > REACTOR_POLL_SLICE_NS { .Some(REACTOR_POLL_SLICE_NS) } else { .Some(rem) }
+            }
+        }
+        .None => .Some(REACTOR_POLL_SLICE_NS)
+    }
+}
+
+priv fn reactor_discard_event(
+    mut core: http.ClientReactorCore,
+    move ev: http.ReactorEvent,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move ev {
+        .Opened { response, .. } => {
+            let (_, _, body) = http.OpenedResponse.into_parts(move response)
+            let _ = core.submit_close(move body, true, std.sys.Clock.now())
+        }
+        .OpenFailed { .. } => {}
+        .ReadDone { .. } => {}
+        .ReadFailed { .. } => {}
+        .Closed { .. } => {}
+    }
+}
+
+priv fn reactor_discard_events(
+    mut core: http.ClientReactorCore,
+    move events: Vec<http.ReactorEvent>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    while !events.is_empty_linear() {
+        let ev_res = try events.pop_linear()
+        if move ev_res is .Ok(ev) {
+            reactor_discard_event(mut core, move ev)
+        }
+    }
+    Vec.drain_with<http.ReactorEvent>(move events, { move ev =>
+        reactor_discard_event(mut core, move ev)
+    })
+}
+
+priv fn reactor_drive_open(
+    mut core: http.ClientReactorCore,
+    move prep: http.PreparedOpen,
+) -> http.OpenedResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { marrow.kube.TransportError } {
+    let _ticket = core.submit_open(move prep, std.sys.Clock.now())
+    while true {
+        let events = core.take_events()
+        while !events.is_empty_linear() {
+            let ev_res = try events.pop_linear()
+            let .Ok(ev) = move ev_res else { break }
+            match move ev {
+                .Opened { response, .. } => {
+                    reactor_discard_events(mut core, move events)
+                    return move response
+                }
+                .OpenFailed { err, .. } => {
+                    reactor_discard_events(mut core, move events)
+                    fail map_client_error(err)
+                }
+                .ReadDone { .. } => {}
+                .ReadFailed { .. } => {}
+                .Closed { .. } => {}
+            }
+        }
+        reactor_discard_events(mut core, move events)
+        let timeout = reactor_poll_timeout_ns(core)
+        let _ = try { core.poll_once(timeout)? } catch {
+            std.sys.IoError { kind, path } => fail marrow.kube.TransportError.IoFailed {
+                detail: "HTTP reactor poll failed ($path): ${format_io_kind(kind)}",
+            }
+        }
+    }
+    fail marrow.kube.TransportError.StreamClosed {
+        detail: "HTTP reactor exited open loop unexpectedly",
+    }
+}
+
+priv fn reactor_drive_read(
+    mut core: http.ClientReactorCore,
+    handle: http.BodyHandle,
+    streaming: bool,
+    resume: bool,
+) -> http.ClientBodyChunk needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { marrow.kube.TransportError } {
+    if !resume {
+        let sub = core.submit_read(handle, STREAM_READ_CHUNK_BYTES, std.sys.Clock.now())
+        match sub {
+            .Ok(_) => {}
+            .Err(err) => fail map_client_error(err)
+        }
+    }
+    let started = std.sys.Clock.now()
+    while true {
+        let events = core.take_events()
+        while !events.is_empty_linear() {
+            let ev_res = try events.pop_linear()
+            let .Ok(ev) = move ev_res else { break }
+            match move ev {
+                .ReadDone { chunk, .. } => {
+                    reactor_discard_events(mut core, move events)
+                    return move chunk
+                }
+                .ReadFailed { err, .. } => {
+                    reactor_discard_events(mut core, move events)
+                    fail map_client_error(err)
+                }
+                .Closed { .. } => {
+                    reactor_discard_events(mut core, move events)
+                    return http.ClientBodyChunk { data: [], done: true }
+                }
+                .Opened { response, .. } => {
+                    let (_, _, body) = http.OpenedResponse.into_parts(move response)
+                    let _ = core.submit_close(move body, true, std.sys.Clock.now())
+                }
+                .OpenFailed { .. } => {}
+            }
+        }
+        reactor_discard_events(mut core, move events)
+        // A submitted read remains in the reactor across cancellation checks.
+        if streaming && std.sys.Clock.now() - started >= 1_000_000_000u64 {
+            fail marrow.kube.TransportError.ReadPending
+        }
+        let timeout = reactor_poll_timeout_ns(core)
+        let _ = try { core.poll_once(timeout)? } catch {
+            std.sys.IoError { kind, path } => fail marrow.kube.TransportError.IoFailed {
+                detail: "HTTP reactor poll failed during read ($path): ${format_io_kind(kind)}",
+            }
+        }
+    }
+    http.ClientBodyChunk { data: [], done: true }
+}
+
+priv linear struct LiveReactorStream {
+    pending: bool,
+    core: http.ClientReactorCore,
+    handle: Option<http.BodyHandle>,
+}
+
+priv fn close_live_reactor_stream(
+    move st: LiveReactorStream,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let LiveReactorStream { core, handle, pending: _ } = move st
+    match move handle {
+        .Some(h) => {
+            let _ = core.submit_close(move h, true, std.sys.Clock.now())
+        }
+        .None => {}
+    }
+    core.shutdown()
+}
+
+priv fn close_opt_live_stream(
+    move opt: Option<LiveReactorStream>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move opt {
+        .Some(st) => close_live_reactor_stream(move st)
+        .None => {}
+    }
+}
+
+priv linear struct LiveStreamTable {
+    streams: Vec<Option<LiveReactorStream>>,
+    closed: Vec<bool>,
+}
+
+priv fn live_stream_table_new() -> LiveStreamTable {
+    LiveStreamTable {
+        streams: Vec.new_linear<Option<LiveReactorStream>>(),
+        closed: [],
+    }
+}
+
+priv fn drain_live_stream_table(
+    move table: LiveStreamTable,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let LiveStreamTable { streams, closed: _ } = move table
+    Vec.drain_with<Option<LiveReactorStream>>(move streams, { move opt =>
+        close_opt_live_stream(move opt)
+    })
+}
+
+priv fn release_live_stream_table(
+    move shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    std.sync.Shared.release_mutex_with<LiveStreamTable>(move shared, { move tbl =>
+        drain_live_stream_table(move tbl)
+    })
+}
+
+priv fn live_table_insert(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    move st: LiveReactorStream,
+) -> u64 {
+    shared.with_mutex { mut tbl =>
+        let id = tbl.streams.len_linear() + 1
+        tbl.streams.push_linear(Option.Some(move st))
+        tbl.closed.push(false)
+        id
+    }
+}
+
+priv fn live_table_is_known(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    id: u64,
+) -> bool {
+    shared.with_mutex { mut tbl =>
+        id > 0 && id <= tbl.streams.len_linear()
+    }
+}
+
+priv fn live_table_take(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    id: u64,
+) -> Option<LiveReactorStream> {
+    shared.with_mutex { mut tbl =>
+        if id == 0 || id > tbl.streams.len_linear() {
+            return .None
+        }
+        let idx = id - 1
+        if tbl.closed[idx] {
+            return .None
+        }
+        std.mem.replace(mut tbl.streams[idx], Option.None)
+    }
+}
+
+priv fn live_table_return(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    id: u64,
+    move st: LiveReactorStream,
+) -> Option<LiveReactorStream> {
+    shared.with_mutex { mut tbl =>
+        if id == 0 || id > tbl.streams.len_linear() {
+            return .Some(move st)
+        }
+        let idx = id - 1
+        if tbl.closed[idx] {
+            return .Some(move st)
+        }
+        std.mem.replace(mut tbl.streams[idx], Option.Some(move st))
+    }
+}
+
+priv fn live_table_mark_closed(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    id: u64,
+) -> Option<LiveReactorStream> {
+    shared.with_mutex { mut tbl =>
+        if id == 0 || id > tbl.streams.len_linear() {
+            return .None
+        }
+        let idx = id - 1
+        tbl.closed[idx] = true
+        std.mem.replace(mut tbl.streams[idx], Option.None)
+    }
+}
+
+priv fn live_execute_request(
+    cfg: marrow.kube.ClusterConfig,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.HttpResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+    let reactor_cfg = build_reactor_config(cfg)
+    let core = try { http.ClientReactorCore.open(reactor_cfg)? } catch {
+        std.sys.IoError { kind, path } => fail marrow.kube.TransportError.IoFailed {
+            detail: "failed to open HTTP reactor ($path): ${format_io_kind(kind)}",
+        }
+    }
+    let prep_res = try prepare_reactor_open(cfg, reactor_cfg, req, false)
+    let prep = match move prep_res {
+        .Ok(p) => move p
+        .Err(err) => {
+            core.shutdown()
+            fail err
+        }
+    }
+    let opened_res = try reactor_drive_open(mut core, move prep)
+    let opened = match move opened_res {
+        .Ok(resp) => move resp
+        .Err(err) => {
+            core.shutdown()
+            fail err
+        }
+    }
+    let (status, headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+    let converted_headers = convert_response_headers(headers)
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let chunk_res = try reactor_drive_read(mut core, body_handle, false, false)
+        match chunk_res {
+            .Err(err) => {
+                let _ = core.submit_close(move body_handle, true, std.sys.Clock.now())
+                core.shutdown()
+                fail err
+            }
+            .Ok(chunk) => {
+                if !chunk.data.is_empty() {
+                    if buf.len() + chunk.data.len() > MAX_BUFFERED_RESPONSE_BYTES {
+                        let _ = core.submit_close(move body_handle, true, std.sys.Clock.now())
+                        core.shutdown()
+                        fail marrow.kube.TransportError.ProtocolError {
+                            detail: "API server response exceeded maximum buffered size ($MAX_BUFFERED_RESPONSE_BYTES bytes)",
+                        }
+                    }
+                    buf.push_bytes(chunk.data.view_of())
+                }
+                if chunk.done {
+                    break
+                }
+            }
+        }
+    }
+    let _ = core.submit_close(move body_handle, false, std.sys.Clock.now())
+    core.shutdown()
+    let body_str = buf.to_str() catch {
+        std.Malformed { .. } => fail marrow.kube.TransportError.ProtocolError {
+            detail: "API server returned non-UTF-8 response body",
+        }
+    }
+    marrow.kube.HttpResponse {
+        status: status,
+        headers: move converted_headers,
+        body: move body_str,
+    }
+}
+
+priv fn live_open_stream(
+    cfg: marrow.kube.ClusterConfig,
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.OpenedStream needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+    let reactor_cfg = build_reactor_config(cfg)
+    let core = try { http.ClientReactorCore.open(reactor_cfg)? } catch {
+        std.sys.IoError { kind, path } => fail marrow.kube.TransportError.IoFailed {
+            detail: "failed to open HTTP stream reactor ($path): ${format_io_kind(kind)}",
+        }
+    }
+    let prep_res = try prepare_reactor_open(cfg, reactor_cfg, req, true)
+    let prep = match move prep_res {
+        .Ok(p) => move p
+        .Err(err) => {
+            core.shutdown()
+            fail err
+        }
+    }
+    let opened_res = try reactor_drive_open(mut core, move prep)
+    let opened = match move opened_res {
+        .Ok(resp) => move resp
+        .Err(err) => {
+            core.shutdown()
+            fail err
+        }
+    }
+    let (status, headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+    let converted_headers = convert_response_headers(headers)
+    let id = live_table_insert(shared, LiveReactorStream {
+        pending: false,
+        core: move core,
+        handle: Option.Some(move body_handle),
+    })
+    marrow.kube.OpenedStream.new(status, converted_headers, marrow.kube.ByteStream.from_raw_id(id))
+}
+
+priv fn live_read_stream(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    id: u64,
+) -> marrow.kube.StreamChunk needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { marrow.kube.TransportError } {
+    if !live_table_is_known(shared, id) {
+        fail marrow.kube.TransportError.StreamClosed {
+            detail: "unknown live HTTP stream id $id",
+        }
+    }
+    let .Some(st) = live_table_take(shared, id) else {
+        return marrow.kube.StreamChunk.Eof
+    }
+    let LiveReactorStream { core, handle: opt_handle, pending } = move st
+    let .Some(body_handle) = move opt_handle else {
+        core.shutdown()
+        let stray = live_table_mark_closed(shared, id)
+        close_opt_live_stream(move stray)
+        return marrow.kube.StreamChunk.Eof
+    }
+    while true {
+        let chunk_res = try reactor_drive_read(mut core, body_handle, true, pending)
+        pending = false
+        match chunk_res {
+            .Err(.ReadPending) => {
+                let leftover = live_table_return(shared, id, LiveReactorStream {
+                    pending: true,
+                    core: move core,
+                    handle: Option.Some(move body_handle),
+                })
+                close_opt_live_stream(move leftover)
+                fail marrow.kube.TransportError.ReadPending
+            }
+            .Err(err) => {
+                let _ = core.submit_close(move body_handle, true, std.sys.Clock.now())
+                core.shutdown()
+                let stray = live_table_mark_closed(shared, id)
+                close_opt_live_stream(move stray)
+                fail err
+            }
+            .Ok(chunk) => {
+                if chunk.done {
+                    let _ = core.submit_close(move body_handle, false, std.sys.Clock.now())
+                    core.shutdown()
+                    let stray = live_table_mark_closed(shared, id)
+                    close_opt_live_stream(move stray)
+                    if !chunk.data.is_empty() {
+                        return marrow.kube.StreamChunk.Data(move chunk.data)
+                    }
+                    return marrow.kube.StreamChunk.Eof
+                }
+                if !chunk.data.is_empty() {
+                    let leftover = live_table_return(shared, id, LiveReactorStream {
+                        pending: false,
+                        core: move core,
+                        handle: Option.Some(move body_handle),
+                    })
+                    close_opt_live_stream(move leftover)
+                    return marrow.kube.StreamChunk.Data(move chunk.data)
+                }
+            }
+        }
+    }
+    let _ = core.submit_close(move body_handle, true, std.sys.Clock.now())
+    core.shutdown()
+    marrow.kube.StreamChunk.Eof
+}
+
+priv fn live_close_stream(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    id: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let opt = live_table_mark_closed(shared, id)
+    close_opt_live_stream(move opt)
+}
+
+/// Live `marrow.kube.Transport` layer backed by Blood's `pkg/http` + `pkg/http/tls` reactor
+/// configured from `config` (`FR-221`, `DX-203`).
+///
+/// Validates `config` eagerly via `validate_blood_http_config`, permits private IPs (for `kubectl
+/// proxy` and in-cluster Service IPs), enables plain HTTP only when `config.server_url` starts
+/// with `http://`, and automatically trusts `config.ca_pem` when `.Some(...)` (falling back to
+/// `std.sys.TlsRoots` when `.None`).
+///
+/// Exposes zero `http.*` or `tls.*` types in its public signature (`AC-UPG-01`).
+///
+/// Note (`DEBT-004`): Blood `v0.0.23` `pkg/tls` is pre-alpha and unaudited; use `kubectl proxy`
+/// or Phase 6 `Transport.FfiTls` when audited production TLS is required.
+pub layer BloodHttp(
+    config: marrow.kube.ClusterConfig,
+): marrow.kube.Transport needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+    let validated: () = validate_blood_http_config(config)?
+    let streams: std.sync.Shared<std.sync.Mutex<LiveStreamTable>> = std.sync.Shared.new_mutex<LiveStreamTable>(live_stream_table_new())
+    defer release_live_stream_table(move streams)
+
+    fn request(req: marrow.kube.HttpRequest) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
+        live_execute_request(config, req)?
+    }
+
+    fn open_stream(req: marrow.kube.HttpRequest) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
+        live_open_stream(config, streams, req)?
+    }
+
+    fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
+        live_read_stream(streams, id)?
+    }
+
+    fn close_stream(id: u64) {
+        live_close_stream(streams, id)
+    }
+}

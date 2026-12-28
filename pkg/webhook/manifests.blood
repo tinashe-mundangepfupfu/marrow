@@ -1,0 +1,486 @@
+namespace marrow.webhook
+
+/// Kubernetes `admissionregistration.k8s.io/v1` API version string.
+pub const ADMISSION_REGISTRATION_API_VERSION: str = "admissionregistration.k8s.io/v1"
+
+/// Kubernetes webhook `failurePolicy` determining how unrecognized errors and timeouts are
+/// handled by the API server.
+@derive(std.Eq, std.Show, Copy)
+pub enum FailurePolicy {
+    /// Reject the admission request if the webhook fails or times out (`"Fail"`).
+    Fail,
+    /// Ignore webhook errors and allow the admission request to proceed (`"Ignore"`).
+    Ignore,
+}
+
+/// Returns the Kubernetes YAML string for `p` (`"Fail"` or `"Ignore"`).
+pub fn FailurePolicy.as_str(p: FailurePolicy) -> str {
+    match p {
+        .Fail => "Fail"
+        .Ignore => "Ignore"
+    }
+}
+
+/// Kubernetes webhook `sideEffects` declaration required by `admissionregistration.k8s.io/v1`.
+@derive(std.Eq, std.Show, Copy)
+pub enum SideEffects {
+    /// Calling the webhook has no side effects (`"None"`).
+    None,
+    /// Calling the webhook has no side effects when `dryRun: true` (`"NoneOnDryRun"`).
+    NoneOnDryRun,
+}
+
+/// Returns the Kubernetes YAML string for `se` (`"None"` or `"NoneOnDryRun"`).
+pub fn SideEffects.as_str(se: SideEffects) -> str {
+    match se {
+        .None => "None"
+        .NoneOnDryRun => "NoneOnDryRun"
+    }
+}
+
+/// Single `RuleWithOperations` entry matching resources routed to an admission webhook.
+@derive(std.Eq, std.Show)
+pub struct Rule {
+    /// API groups matched by this rule (`""` for core `v1`, `"*"` for all groups).
+    pub api_groups: Vec<str>,
+    /// API versions matched by this rule (for example `["v1"]`).
+    pub api_versions: Vec<str>,
+    /// Plural resource names matched by this rule (for example `["cronjobs"]`).
+    pub resources: Vec<str>,
+    /// Admission operations matched by this rule (for example `[.Create, .Update]`).
+    pub operations: Vec<Operation>,
+}
+
+/// Constructs a `Rule` matching `api_groups`, `api_versions`, `resources`, and `operations`.
+pub fn Rule.new(
+    move api_groups: Vec<str>,
+    move api_versions: Vec<str>,
+    move resources: Vec<str>,
+    move operations: Vec<Operation>,
+) -> Rule {
+    Rule {
+        api_groups: move api_groups,
+        api_versions: move api_versions,
+        resources: move resources,
+        operations: move operations,
+    }
+}
+
+/// Declarative definition of one webhook endpoint inside a `ValidatingWebhookConfiguration` or
+/// `MutatingWebhookConfiguration`.
+@derive(std.Eq, std.Show)
+pub struct Endpoint {
+    /// Fully-qualified webhook name (DNS-1123 subdomain such as `"vcronjob.marrow.io"`).
+    pub name: str,
+    /// HTTP path served by the webhook Service (must start with `'/'`, for example `"/validate"`).
+    pub path: str,
+    /// Namespace of the backing Kubernetes Service.
+    pub service_ns: str,
+    /// Name of the backing Kubernetes Service.
+    pub service_name: str,
+    /// Port of the backing Kubernetes Service (defaults to `443`).
+    pub service_port: u16 = 443u16,
+    /// Resource and operation match rules routed to this endpoint.
+    pub rules: Vec<Rule> = [],
+    /// API server error handling policy (`Fail` or `Ignore`).
+    pub failure_policy: FailurePolicy = .Fail,
+    /// Side-effect declaration (`None` or `NoneOnDryRun`).
+    pub side_effects: SideEffects = .None,
+    /// Supported `AdmissionReview` versions (defaults to `["v1"]`).
+    pub admission_review_versions: Vec<str> = ["v1"],
+}
+
+/// Constructs an `Endpoint` targeting `service` (`marrow.core.NamespacedName`) at `path` on port
+/// `443`.
+pub fn Endpoint.new(name: str, path: str, service: marrow.core.NamespacedName) -> Endpoint {
+    Endpoint {
+        name: name.clone(),
+        path: path.clone(),
+        service_ns: service.ns.clone(),
+        service_name: service.name.clone(),
+    }
+}
+
+/// Sets the backing Kubernetes Service port on `ep`.
+pub fn Endpoint.port(move ep: Endpoint, port: u16) -> Endpoint {
+    ep.service_port = port
+    ep
+}
+
+/// Appends a matching `Rule` to `ep.rules`.
+pub fn Endpoint.rule(move ep: Endpoint, move rule: Rule) -> Endpoint {
+    ep.rules.push(move rule)
+    ep
+}
+
+/// Sets `failure_policy` on `ep`.
+pub fn Endpoint.failure_policy(move ep: Endpoint, policy: FailurePolicy) -> Endpoint {
+    ep.failure_policy = policy
+    ep
+}
+
+/// Sets `side_effects` on `ep`.
+pub fn Endpoint.side_effects(move ep: Endpoint, effects: SideEffects) -> Endpoint {
+    ep.side_effects = effects
+    ep
+}
+
+/// Sets `admission_review_versions` on `ep`.
+pub fn Endpoint.admission_review_versions(move ep: Endpoint, move versions: Vec<str>) -> Endpoint {
+    ep.admission_review_versions = move versions
+    ep
+}
+
+/// Declarative specification of a Kubernetes `admissionregistration.k8s.io/v1`
+/// `ValidatingWebhookConfiguration`.
+@derive(std.Eq)
+pub struct ValidatingConfigSpec {
+    /// Configuration object `metadata.name`.
+    pub name: str,
+    /// Labels attached to `metadata.labels`.
+    pub labels: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Annotations attached to `metadata.annotations`.
+    pub annotations: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Validating webhook endpoints registered in this configuration.
+    pub webhooks: Vec<Endpoint> = [],
+}
+
+/// Constructs a `ValidatingConfigSpec` named `name`.
+pub fn ValidatingConfigSpec.new(name: str) -> ValidatingConfigSpec {
+    ValidatingConfigSpec { name: name.clone() }
+}
+
+/// Adds or replaces label `(k, v)` on `c.labels`.
+pub fn ValidatingConfigSpec.label(move c: ValidatingConfigSpec, k: str, v: str) -> ValidatingConfigSpec {
+    c.labels.set(k, v)
+    c
+}
+
+/// Adds or replaces annotation `(k, v)` on `c.annotations`.
+pub fn ValidatingConfigSpec.annotation(move c: ValidatingConfigSpec, k: str, v: str) -> ValidatingConfigSpec {
+    c.annotations.set(k, v)
+    c
+}
+
+/// Appends a validating webhook `Endpoint` to `c.webhooks`.
+pub fn ValidatingConfigSpec.webhook(move c: ValidatingConfigSpec, move ep: Endpoint) -> ValidatingConfigSpec {
+    c.webhooks.push(move ep)
+    c
+}
+
+/// Declarative specification of a Kubernetes `admissionregistration.k8s.io/v1`
+/// `MutatingWebhookConfiguration`.
+@derive(std.Eq)
+pub struct MutatingConfigSpec {
+    /// Configuration object `metadata.name`.
+    pub name: str,
+    /// Labels attached to `metadata.labels`.
+    pub labels: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Annotations attached to `metadata.annotations`.
+    pub annotations: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Mutating webhook endpoints registered in this configuration.
+    pub webhooks: Vec<Endpoint> = [],
+}
+
+/// Constructs a `MutatingConfigSpec` named `name`.
+pub fn MutatingConfigSpec.new(name: str) -> MutatingConfigSpec {
+    MutatingConfigSpec { name: name.clone() }
+}
+
+/// Adds or replaces label `(k, v)` on `c.labels`.
+pub fn MutatingConfigSpec.label(move c: MutatingConfigSpec, k: str, v: str) -> MutatingConfigSpec {
+    c.labels.set(k, v)
+    c
+}
+
+/// Adds or replaces annotation `(k, v)` on `c.annotations`.
+pub fn MutatingConfigSpec.annotation(move c: MutatingConfigSpec, k: str, v: str) -> MutatingConfigSpec {
+    c.annotations.set(k, v)
+    c
+}
+
+/// Appends a mutating webhook `Endpoint` to `c.webhooks`.
+pub fn MutatingConfigSpec.webhook(move c: MutatingConfigSpec, move ep: Endpoint) -> MutatingConfigSpec {
+    c.webhooks.push(move ep)
+    c
+}
+
+priv fn validate_webhook_config(
+    kind_label: str,
+    name: str,
+    labels: marrow.core.StringMap,
+    annotations: marrow.core.StringMap,
+    webhooks: [Endpoint],
+) fails { Error } {
+    marrow.core.validate_dns1123_subdomain(name) catch {
+        err => fail Error.invalid_config("${kind_label}.metadata.name", err.reason, err.hint)
+    }
+    let lkeys = labels.sorted_keys()
+    for i in 0..lkeys.len() {
+        marrow.core.validate_qualified_name(lkeys[i]) catch {
+            err => fail Error.invalid_config("${kind_label}.metadata.labels.${lkeys[i]}", err.reason, err.hint)
+        }
+    }
+    let akeys = annotations.sorted_keys()
+    for i in 0..akeys.len() {
+        marrow.core.validate_qualified_name(akeys[i]) catch {
+            err => fail Error.invalid_config("${kind_label}.metadata.annotations.${akeys[i]}", err.reason, err.hint)
+        }
+    }
+    if webhooks.len == 0 {
+        fail Error.invalid_config(
+            "${kind_label}.webhooks",
+            "webhook configuration must define at least one endpoint",
+            "add an endpoint with .webhook(Endpoint.new(...))",
+        )
+    }
+    let seen_names: Set<str> = Set.new<str>()
+    for i in 0..webhooks.len {
+        let ep = webhooks[i]
+        let prefix = "${kind_label}.webhooks[${i}]"
+        marrow.core.validate_dns1123_subdomain(ep.name) catch {
+            err => fail Error.invalid_config("${prefix}.name", err.reason, err.hint)
+        }
+        let ep_name_owned: str = ep.name.clone()
+        if !seen_names.insert(move ep_name_owned) {
+            fail Error.invalid_config(
+                "${prefix}.name",
+                "duplicate webhook name '${ep.name}'",
+                "give each webhook endpoint a unique DNS subdomain name",
+            )
+        }
+        if ep.path.is_empty() || ep.path.byte(0) != '/' {
+            fail Error.invalid_config(
+                "${prefix}.path",
+                "webhook path '${ep.path}' must start with '/'",
+                "set a path such as '/validate' or '/mutate'",
+            )
+        }
+        marrow.core.validate_dns1123_label(ep.service_ns) catch {
+            err => fail Error.invalid_config("${prefix}.service_ns", err.reason, err.hint)
+        }
+        marrow.core.validate_dns1123_label(ep.service_name) catch {
+            err => fail Error.invalid_config("${prefix}.service_name", err.reason, err.hint)
+        }
+        if ep.service_port == 0u16 {
+            fail Error.invalid_config(
+                "${prefix}.service_port",
+                "service_port must be greater than 0",
+                "use port 443 (default) or a valid TCP port in 1..=65535",
+            )
+        }
+        if ep.admission_review_versions.is_empty() {
+            fail Error.invalid_config(
+                "${prefix}.admission_review_versions",
+                "admissionReviewVersions must not be empty",
+                "specify at least [\"v1\"]",
+            )
+        }
+        if ep.rules.is_empty() {
+            fail Error.invalid_config(
+                "${prefix}.rules",
+                "webhook endpoint '${ep.name}' must define at least one Rule",
+                "add a rule with .rule(Rule.new(...))",
+            )
+        }
+        for j in 0..ep.rules.len() {
+            let r = ep.rules[j]
+            let rprefix = "${prefix}.rules[${j}]"
+            if r.api_groups.is_empty() {
+                fail Error.invalid_config("${rprefix}.api_groups", "apiGroups must not be empty", "pass [\"\"] for core or a group name")
+            }
+            if r.api_versions.is_empty() {
+                fail Error.invalid_config("${rprefix}.api_versions", "apiVersions must not be empty", "pass versions such as [\"v1\"]")
+            }
+            if r.resources.is_empty() {
+                fail Error.invalid_config("${rprefix}.resources", "resources must not be empty", "pass plural resource names such as [\"cronjobs\"]")
+            }
+            if r.operations.is_empty() {
+                fail Error.invalid_config("${rprefix}.operations", "operations must not be empty", "pass operations such as [.Create, .Update]")
+            }
+        }
+    }
+}
+
+priv fn yaml_needs_quotes(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    if s == "true" || s == "false" || s == "null" || s == "yes" || s == "no" || s == "on" || s == "off" || s == "~" {
+        return true
+    }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first <= ' ' || last <= ' ' {
+        return true
+    }
+    if first == '-' || first == '?' || first == ':' || first == '*' || first == '&' || first == '!' || first == '\'' || first == '"' || first == '[' || first == '{' || first == '#' || first == '%' || first == '@' || first == '`' {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f || b == '"' || b == '\'' || b == '\\' || b == '#' || b == '{' || b == '}' || b == '[' || b == ']' || b == ',' {
+            return true
+        }
+        if b == ':' && (i + 1 == s.len() || s.byte(i + 1) == ' ') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_yaml_scalar(mut out: std.bytes.Bytes, s: str) {
+    if !yaml_needs_quotes(s) {
+        out.push_str(s)
+        return
+    }
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_spaces(mut out: std.bytes.Bytes, n: u64) {
+    for _ in 0..n {
+        out.push_byte(' ')
+    }
+}
+
+priv fn write_kv_str(mut out: std.bytes.Bytes, indent: u64, key: str, val: str) {
+    write_spaces(mut out, indent)
+    write_yaml_scalar(mut out, key)
+    out.push_str(": ")
+    write_yaml_scalar(mut out, val)
+    out.push_byte('\n')
+}
+
+priv fn write_kv_u64(mut out: std.bytes.Bytes, indent: u64, key: str, val: u64) {
+    write_spaces(mut out, indent)
+    write_yaml_scalar(mut out, key)
+    out.push_str(": ")
+    out.push_u64(val)
+    out.push_byte('\n')
+}
+
+priv fn write_key_line(mut out: std.bytes.Bytes, indent: u64, key: str) {
+    write_spaces(mut out, indent)
+    write_yaml_scalar(mut out, key)
+    out.push_str(":\n")
+}
+
+priv fn write_str_list_yaml(mut out: std.bytes.Bytes, indent: u64, key: str, items: [str]) {
+    write_key_line(mut out, indent, key)
+    for i in 0..items.len {
+        write_spaces(mut out, indent + 2)
+        out.push_str("- ")
+        write_yaml_scalar(mut out, items[i])
+        out.push_byte('\n')
+    }
+}
+
+priv fn write_map_yaml(mut out: std.bytes.Bytes, indent: u64, key: str, m: marrow.core.StringMap) {
+    if m.is_empty() {
+        return
+    }
+    write_key_line(mut out, indent, key)
+    let keys = m.sorted_keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if m.get_view(k) is .Some(v) {
+            write_kv_str(mut out, indent + 2, k, v)
+        }
+    }
+}
+
+priv fn emit_webhook_config_yaml(
+    kind: str,
+    name: str,
+    labels: marrow.core.StringMap,
+    annotations: marrow.core.StringMap,
+    webhooks: [Endpoint],
+) -> str fails { Error } {
+    validate_webhook_config(kind, name, labels, annotations, webhooks)?
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    write_kv_str(mut out, 0, "apiVersion", ADMISSION_REGISTRATION_API_VERSION)
+    write_kv_str(mut out, 0, "kind", kind)
+    write_key_line(mut out, 0, "metadata")
+    write_kv_str(mut out, 2, "name", name)
+    write_map_yaml(mut out, 2, "labels", labels)
+    write_map_yaml(mut out, 2, "annotations", annotations)
+
+    write_key_line(mut out, 0, "webhooks")
+    for i in 0..webhooks.len {
+        let ep = webhooks[i]
+        out.push_str("  - name: ")
+        write_yaml_scalar(mut out, ep.name)
+        out.push_byte('\n')
+        write_str_list_yaml(mut out, 4, "admissionReviewVersions", ep.admission_review_versions)
+        write_key_line(mut out, 4, "clientConfig")
+        write_key_line(mut out, 6, "service")
+        write_kv_str(mut out, 8, "name", ep.service_name)
+        write_kv_str(mut out, 8, "namespace", ep.service_ns)
+        write_kv_str(mut out, 8, "path", ep.path)
+        write_kv_u64(mut out, 8, "port", ep.service_port.to_u64())
+        write_kv_str(mut out, 4, "failurePolicy", ep.failure_policy.as_str())
+        write_key_line(mut out, 4, "rules")
+        for j in 0..ep.rules.len() {
+            let r = ep.rules[j]
+            out.push_str("      - apiGroups:\n")
+            for k in 0..r.api_groups.len() {
+                out.push_str("          - ")
+                write_yaml_scalar(mut out, r.api_groups[k])
+                out.push_byte('\n')
+            }
+            write_str_list_yaml(mut out, 8, "apiVersions", r.api_versions)
+            write_key_line(mut out, 8, "operations")
+            for k in 0..r.operations.len() {
+                out.push_str("          - ")
+                write_yaml_scalar(mut out, r.operations[k].as_str())
+                out.push_byte('\n')
+            }
+            write_str_list_yaml(mut out, 8, "resources", r.resources)
+        }
+        write_kv_str(mut out, 4, "sideEffects", ep.side_effects.as_str())
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => fail Error.invalid_config(kind, "emitted YAML is not valid UTF-8", "check string fields for valid UTF-8")
+    }
+}
+
+/// Validates `c` (metadata names, endpoints, service references, and rules).
+pub fn ValidatingConfigSpec.validate(c: ValidatingConfigSpec) fails { Error } {
+    validate_webhook_config("ValidatingWebhookConfiguration", c.name, c.labels, c.annotations, c.webhooks)?
+}
+
+/// Validates `c` and emits a deterministic Kubernetes `admissionregistration.k8s.io/v1`
+/// `ValidatingWebhookConfiguration` YAML document.
+pub fn ValidatingConfigSpec.to_yaml(c: ValidatingConfigSpec) -> str fails { Error } {
+    emit_webhook_config_yaml("ValidatingWebhookConfiguration", c.name, c.labels, c.annotations, c.webhooks)?
+}
+
+/// Validates `c` (metadata names, endpoints, service references, and rules).
+pub fn MutatingConfigSpec.validate(c: MutatingConfigSpec) fails { Error } {
+    validate_webhook_config("MutatingWebhookConfiguration", c.name, c.labels, c.annotations, c.webhooks)?
+}
+
+/// Validates `c` and emits a deterministic Kubernetes `admissionregistration.k8s.io/v1`
+/// `MutatingWebhookConfiguration` YAML document.
+pub fn MutatingConfigSpec.to_yaml(c: MutatingConfigSpec) -> str fails { Error } {
+    emit_webhook_config_yaml("MutatingWebhookConfiguration", c.name, c.labels, c.annotations, c.webhooks)?
+}

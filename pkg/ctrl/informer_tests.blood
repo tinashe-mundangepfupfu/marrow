@@ -1,0 +1,358 @@
+namespace marrow.ctrl
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TestWidgetSpec {
+    replicas: u64 = 1,
+    image: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TestWidgetStatus {
+    observed_generation: u64 = 0,
+    ready_replicas: u64 = 0,
+    conditions: Vec<marrow.core.Condition> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestWidget {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: TestWidgetSpec = TestWidgetSpec {},
+    status: TestWidgetStatus = TestWidgetStatus {},
+}
+
+impl marrow.kube.Resource for TestWidget {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("demo.marrow.io", "v1", "Widget")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("demo.marrow.io", "v1", "widgets")
+    }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: TestWidget) -> view marrow.core.ObjectMeta {
+        obj.metadata
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestPod {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+}
+
+impl marrow.kube.Resource for TestPod {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.core("v1", "Pod")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.core("v1", "pods")
+    }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: TestPod) -> view marrow.core.ObjectMeta {
+        obj.metadata
+    }
+}
+
+priv fn make_widget(ns: str, name: str, image: str, gen: u64) -> TestWidget {
+    let meta = marrow.core.ObjectMeta.named(ns, name)
+    meta.generation = gen
+    TestWidget {
+        type_meta: marrow.core.TypeMeta.new("demo.marrow.io/v1", "Widget"),
+        metadata: move meta,
+        spec: TestWidgetSpec { replicas: 1, image: image.clone() },
+        status: TestWidgetStatus {},
+    }
+}
+
+priv fn index_by_image(w: TestWidget) -> Vec<str> {
+    if w.spec.image.is_empty() { [] } else { [w.spec.image.clone()] }
+}
+
+priv fn custom_replicas_changed(old_w: TestWidget, new_w: TestWidget) -> bool {
+    old_w.spec.replicas != new_w.spec.replicas
+}
+
+priv fn custom_always_true(_w: TestWidget) -> bool { true }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_predicates(
+    p_gen: Predicate<TestWidget>,
+    p_rv: Predicate<TestWidget>,
+    p_lbl: Predicate<TestWidget>,
+    p_ann: Predicate<TestWidget>,
+    p_del: Predicate<TestWidget>,
+    old_w: TestWidget,
+    new_w: TestWidget,
+) -> bool {
+    let a = p_gen.eval_update(old_w, new_w)
+    let b = p_rv.eval_update(old_w, new_w)
+    let c = p_lbl.eval_update(old_w, new_w)
+    let d = p_ann.eval_update(old_w, new_w)
+    let e = p_del.eval_update(old_w, new_w)
+    a && b && c && d && !e
+}
+
+test "Store secondary indexing, deterministic sorted list, and replace_all pruning" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let store = Store.new<TestWidget>().with_index("by_image", index_by_image)
+        defer Store.close(move store)
+
+        let w_b = make_widget("ns1", "b", "nginx:1", 1)
+        let w_a = make_widget("ns1", "a", "nginx:1", 1)
+        let w_c = make_widget("ns2", "c", "redis:7", 1)
+
+        let d1 = store.upsert(w_b)
+        assert d1 is .Added(_)
+        let _ = store.upsert(w_a)
+        let _ = store.upsert(w_c)
+
+        assert store.len() == 3
+        let all = store.list()
+        assert all.len() == 3
+        assert all[0].metadata.name == "a"
+        assert all[1].metadata.name == "b"
+        assert all[2].metadata.name == "c"
+
+        let ns1 = store.list_ns("ns1")
+        assert ns1.len() == 2
+
+        let nginx = store.by_index("by_image", "nginx:1")
+        assert nginx.len() == 2
+        assert nginx[0].metadata.name == "a"
+        assert nginx[1].metadata.name == "b"
+
+        // Update b's image -> index updates cleanly
+        let w_b2 = make_widget("ns1", "b", "redis:7", 2)
+        let d2 = store.upsert(w_b2)
+        assert d2 is .Updated { .. }
+        assert store.by_index("by_image", "nginx:1").len() == 1
+        assert store.by_index("by_image", "redis:7").len() == 2
+
+        // replace_all prunes deleted objects and sets synced + last_rv
+        let next_items: Vec<TestWidget> = [make_widget("ns1", "a", "nginx:1", 1)]
+        let diffs = store.replace_all(next_items, "42")
+        assert store.has_synced()
+        assert store.last_rv() == "42"
+        assert store.len() == 1
+        assert store.by_index("by_image", "redis:7").len() == 0
+        // 1 Updated (ns1/a) + 2 Deleted (ns1/b, ns2/c)
+        assert diffs.len() == 3
+        let deleted_count = 0u64
+        for i in 0..diffs.len() {
+            if diffs[i] is .Deleted(_) {
+                deleted_count += 1
+            }
+        }
+        assert deleted_count == 2
+    }
+}
+
+test "Predicate combinators and zero-allocation built-in evaluation" {
+    let w1 = make_widget("default", "w", "v1", 1)
+    w1.metadata.resource_version = "10"
+    w1.metadata.set_label("app", "web")
+    w1.metadata.set_annotation("note", "a")
+
+    let w2 = make_widget("default", "w", "v1", 2)
+    w2.metadata.resource_version = "11"
+    w2.metadata.set_label("app", "api")
+    w2.metadata.set_annotation("note", "b")
+
+    let p_gen = Predicate.generation_changed<TestWidget>()
+    let p_rv = Predicate.resource_version_changed<TestWidget>()
+    let p_lbl = Predicate.label_changed<TestWidget>("app")
+    let p_ann = Predicate.annotation_changed<TestWidget>("note")
+    let p_del = Predicate.deleting<TestWidget>()
+
+    assert zero_alloc_predicates(p_gen, p_rv, p_lbl, p_ann, p_del, w1, w2)
+
+    let p_and = Predicate.and(
+        Predicate.generation_changed<TestWidget>(),
+        Predicate.not(Predicate.deleting<TestWidget>()),
+    )
+    assert p_and.eval_update(w1, w2)
+
+    let p_custom = Predicate.custom<TestWidget>(
+        custom_always_true,
+        custom_replicas_changed,
+        custom_always_true,
+    )
+    assert !p_custom.eval_update(w1, w2)
+    w2.spec.replicas = 3
+    assert p_custom.eval_update(w1, w2)
+
+    let p_or = Predicate.or(Predicate.deleting<TestWidget>(), Predicate.label_changed<TestWidget>("app"))
+    assert p_or.eval_update(w1, w2)
+}
+
+test "Informer paginated sync, live watch, bookmark RV, 410 Gone relist, and owner mapping" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(
+                marrow.kube.Resource.gvr<TestWidget>(),
+                marrow.kube.ResourceOptions.namespaced_with_status(),
+            )
+            .with_resource(
+                marrow.kube.Resource.gvr<TestPod>(),
+                marrow.kube.ResourceOptions.namespaced(),
+            )
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let seeded1 = cluster.seed<TestWidget>("default", make_widget("default", "w1", "img:1", 1))?
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "w2", "img:2", 1))?
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "w3", "img:3", 1))?
+
+        let queue = WorkQueue.new<marrow.core.NamespacedName>(RateLimiterConfig.fast_for_tests())
+        defer WorkQueue.close(move queue)
+
+        let cfg = ReflectorConfig.new().with_ns("default").with_page_size(2)
+        let store = Store.new<TestWidget>()
+        let inf = Informer.new<TestWidget>(cfg, move store)
+            .with_queue(queue, Predicate.generation_changed<TestWidget>())
+        defer Informer.close(move inf)
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            // 1. Paginated initial sync (3 items with page_size=2)
+            let synced = inf.sync_once()?
+            assert synced == 3
+            assert inf.has_synced()
+            assert !inf.last_rv().is_empty()
+            assert queue.len() == 3
+
+            // Drain initial queue items
+            for _ in 0..3u64 {
+                let .Some(t) = queue.try_pop() else { assert false; return }
+                WorkTicket.ack(move t)
+            }
+            assert queue.len() == 0
+
+            // 2. Live watch: Bookmark updates RV without enqueuing; spec update enqueues!
+            let wopts = marrow.kube.WatchOptions.from_resource_version(inf.last_rv())
+            let wh = marrow.kube.watch<TestWidget>("default", wopts)?
+            defer marrow.kube.WatchHandle.close(move wh)
+
+            let rv_before = inf.last_rv()
+            cluster.emit_bookmark(marrow.kube.Resource.gvr<TestWidget>(), "default")
+            assert inf.watch_step(mut wh)?
+            assert queue.len() == 0
+            assert !inf.last_rv().is_empty()
+            let _ = rv_before
+
+            // Mutate w1 spec -> generation increments -> GenerationChanged predicate enqueues!
+            let updated_w1 = marrow.kube.get<TestWidget>("default", "w1")?
+            updated_w1.spec.replicas = 5
+            let _ = marrow.kube.update<TestWidget>(updated_w1)?
+            assert inf.watch_step(mut wh)?
+            assert queue.len() == 1
+            let .Some(tw) = queue.try_pop() else { assert false; return }
+            assert tw.key() == marrow.core.NamespacedName.new("default", "w1")
+            WorkTicket.ack(move tw)
+
+            // 3. OwnerReference mapping: child Pod change enqueues owning Widget!
+            let owner_ref = marrow.core.OwnerReference.controller_of(
+                marrow.kube.Resource.gvk<TestWidget>(),
+                seeded1.metadata.name,
+                seeded1.metadata.uid,
+            )
+            let pod_meta = marrow.core.ObjectMeta.named("default", "w1-pod-0").with_owner(owner_ref)
+            let pod = TestPod {
+                type_meta: marrow.core.TypeMeta.new("v1", "Pod"),
+                metadata: move pod_meta,
+            }
+            let _ = marrow.kube.create<TestPod>("default", pod)?
+
+            let pod_inf = Informer.new<TestPod>(
+                ReflectorConfig.new().with_ns("default"),
+                Store.new<TestPod>(),
+            ).with_owner_target(
+                queue,
+                marrow.kube.Resource.gvk<TestWidget>(),
+                true,
+                Predicate.always<TestPod>(),
+            )
+            defer Informer.close(move pod_inf)
+            let pod_count = pod_inf.sync_once()?
+            assert pod_count == 1
+            let .Some(to) = queue.try_pop() else { assert false; return }
+            assert to.key() == marrow.core.NamespacedName.new("default", "w1")
+            WorkTicket.ack(move to)
+        }
+    }
+}
+
+test "Informer.run recovers from 410 Gone by relisting and pruning stale objects" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+        if !vm_virtual_clock {
+            return
+        }
+
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(
+                marrow.kube.Resource.gvr<TestWidget>(),
+                marrow.kube.ResourceOptions.namespaced_with_status(),
+            )
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "keep", "a", 1))?
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "gone", "b", 1))?
+
+        let queue = WorkQueue.new<marrow.core.NamespacedName>(RateLimiterConfig.fast_for_tests())
+        defer WorkQueue.close(move queue)
+
+        let reader = StoreReader.new<TestWidget>()
+        defer StoreReader.close(move reader)
+
+        let cfg = ReflectorConfig.new()
+            .with_ns("default")
+            .with_reconnect_backoff(BackoffConfig.new(std.time.millis(5), std.time.millis(50)).with_jitter(0, 1))
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            // Initial sync sees both objects
+            {
+                let init_inf = Informer.new<TestWidget>(cfg, Store.from_reader(reader))
+                    .with_queue(queue, Predicate.always<TestWidget>())
+                defer Informer.close(move init_inf)
+                assert init_inf.sync_once()? == 2
+            }
+
+            // Delete "gone" and compact RV past informer's last_rv so next watch gets 410 Gone!
+            marrow.kube.delete<TestWidget>("default", "gone", marrow.kube.DeleteOptions.new())?
+            cluster.compact_to(cluster.current_rv())
+
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+            let cancel_tok = cancel_src.token()
+            scope {
+                let runner = fork {
+                    let inf = Informer.new<TestWidget>(cfg, Store.from_reader(reader))
+                        .with_queue(queue, Predicate.always<TestWidget>())
+                    defer Informer.close(move inf)
+                    let res = try inf.run(cancel_tok)
+                    res.is_ok()
+                }
+                // Let informer hit 410 Gone, relist, prune "gone", and resume watching
+                let slept = (try std.tasks.sleep(std.time.millis(50))).is_ok()
+                let len_ok = reader.len() == 1
+                let has_keep = reader.contains(marrow.core.NamespacedName.new("default", "keep"))
+                let has_gone = reader.contains(marrow.core.NamespacedName.new("default", "gone"))
+                cancel_src.cancel()
+                std.tasks.scope_token().cancel()
+                let joined_ok = runner.join_ok()
+                assert slept
+                assert len_ok
+                assert has_keep
+                assert !has_gone
+                assert joined_ok
+            }
+        }
+    }
+}

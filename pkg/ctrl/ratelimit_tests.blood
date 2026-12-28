@@ -1,0 +1,219 @@
+namespace marrow.ctrl
+
+test "IMP-05 ApiRateLimit rejects with 429 TooManyRequests and retry_after_seconds when reject_on_limit is true" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "rl1", "v1", 1))?
+
+        let def_cfg = ApiRateLimitConfig.default()
+        assert def_cfg.qps == 20u64
+        assert def_cfg.burst == 30u64
+        assert !def_cfg.reject_on_limit
+
+        let rl_cfg = ApiRateLimitConfig.new(2u64, 2u64).with_reject_on_limit(true)
+        let limiter = ApiRateLimiter.new(rl_cfg)
+        defer ApiRateLimiter.close(move limiter)
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiRateLimit(limiter),
+        } {
+            // Burst of 2 succeeds immediately
+            let _ = marrow.kube.get<TestWidget>("default", "rl1")?
+            let _ = marrow.kube.get<TestWidget>("default", "rl1")?
+            assert limiter.allowed_count() == 2u64
+            assert limiter.throttled_count() == 0u64
+
+            // 3rd call immediately fails fast with 429 TooManyRequests
+            let res = try marrow.kube.get<TestWidget>("default", "rl1")
+            let .Err(err) = res else { assert false; return }
+            assert err.is_rate_limited()
+            let .Some(st) = err.status_error() else { assert false; return }
+            assert st.code == 429
+            assert st.retry_after_seconds is .Some(secs) && secs >= 1u64
+            assert limiter.allowed_count() == 2u64
+            assert limiter.throttled_count() == 1u64
+
+            // On VM virtual clock, advancing 1 second refills tokens cleanly (rejected call consumed 0 debt)
+            if vm_virtual_clock {
+                std.tasks.sleep(std.time.seconds(1))?
+                let ok_after = marrow.kube.get<TestWidget>("default", "rl1")?
+                assert ok_after.metadata.name == "rl1"
+                assert limiter.allowed_count() == 3u64
+            }
+        }
+    }
+}
+
+test "IMP-05 ApiRateLimit smoothly paces callers via WaitFlag.wait_timeout when reject_on_limit is false" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "pace", "v1", 1))?
+
+        // 50 QPS = 20ms per token after burst of 2 -> 4 calls require >= 40ms total pacing
+        let limiter = ApiRateLimiter.new(ApiRateLimitConfig.new(50u64, 2u64))
+        defer ApiRateLimiter.close(move limiter)
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiRateLimit(limiter),
+        } {
+            let t0 = std.sys.Clock.now()
+            for _ in 0..4 {
+                let got = marrow.kube.get<TestWidget>("default", "pace")?
+                assert got.metadata.name == "pace"
+            }
+            let t1 = std.sys.Clock.now()
+            assert limiter.allowed_count() == 4u64
+            assert limiter.throttled_count() == 2u64
+            if vm_virtual_clock {
+                assert (t1 - t0) >= 40_000_000u64
+            }
+        }
+    }
+}
+
+test "IMP-05 ApiRateLimit with qps == 0 bypasses throttling completely and watch streaming is unthrottled" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "unlim", "v1", 1))?
+
+        // 1. qps == 0 -> unlimited bypass
+        let unlim = ApiRateLimiter.new(ApiRateLimitConfig.new(0u64, 0u64).with_reject_on_limit(true))
+        defer ApiRateLimiter.close(move unlim)
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiRateLimit(unlim),
+        } {
+            for _ in 0..10 {
+                let got = marrow.kube.get<TestWidget>("default", "unlim")?
+                assert got.metadata.name == "unlim"
+            }
+        }
+        assert unlim.allowed_count() == 10u64
+        assert unlim.throttled_count() == 0u64
+
+        // 2. watch acquires 1 token; watch_try_next / watch_close pass straight through unthrottled
+        let tight = ApiRateLimiter.new(ApiRateLimitConfig.new(1u64, 1u64).with_reject_on_limit(true))
+        defer ApiRateLimiter.close(move tight)
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiRateLimit(tight),
+        } {
+            let h = marrow.kube.watch<TestWidget>("default", marrow.kube.WatchOptions.new())?
+            defer marrow.kube.WatchHandle.close(move h)
+            assert tight.allowed_count() == 1u64
+
+            // Even though burst is now 0, watch_try_next and watch_close do NOT fail or consume tokens!
+            let _ = h.try_next()?
+            let _ = h.try_next()?
+            assert tight.allowed_count() == 1u64
+            assert tight.throttled_count() == 0u64
+        }
+    }
+}
+
+test "IMP-05 flat middleware stack Api.Memory + ApiRateLimit + ApiCached + ApiMetrics" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "cached1", "v1", 1))?
+
+        let raw_cache = RawCache.new()
+        defer RawCache.close(move raw_cache)
+
+        let store = Store.new<TestWidget>()
+        let inf = Informer.new<TestWidget>(ReflectorConfig.new().with_ns("default"), move store)
+            .with_raw_cache(raw_cache.share())
+        defer Informer.close(move inf)
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let synced = inf.sync_once()?
+            assert synced == 1
+        }
+
+        cluster.reset_counters()
+        raw_cache.reset_stats()
+
+        let limiter = ApiRateLimiter.new(ApiRateLimitConfig.new(1u64, 1u64).with_reject_on_limit(true))
+        defer ApiRateLimiter.close(move limiter)
+        let reg = MetricsRegistry.new()
+        defer MetricsRegistry.close(move reg)
+
+        // Flat composition: Memory -> ApiRateLimit -> ApiCached -> ApiMetrics
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiRateLimit(limiter),
+            ApiCached(raw_cache),
+            ApiMetrics(reg),
+        } {
+            // 5 gets + 2 lists served directly from ApiCached -> 0 tokens consumed, 0 upstream reads!
+            for _ in 0..5 {
+                let got = marrow.kube.get<TestWidget>("default", "cached1")?
+                assert got.metadata.name == "cached1"
+            }
+            for _ in 0..2 {
+                let listed = marrow.kube.list<TestWidget>("default", marrow.kube.ListOptions.new())?
+                assert listed.items.len() == 1
+            }
+
+            assert cluster.read_count() == 0
+            assert raw_cache.hits() == 7
+            assert limiter.allowed_count() == 0
+            assert limiter.throttled_count() == 0
+
+            // 1st write passes through ApiCached to ApiRateLimit (consumes the 1 burst token) -> succeeds
+            let created = marrow.kube.create<TestWidget>(
+                "default",
+                make_widget("default", "w-new", "v2", 1),
+            )?
+            assert created.metadata.name == "w-new"
+            assert limiter.allowed_count() == 1
+
+            // New object is immediately readable from cache with 0 rate-limit tokens!
+            let got_new = marrow.kube.get<TestWidget>("default", "w-new")?
+            assert got_new.spec.image == "v2"
+            assert limiter.allowed_count() == 1
+
+            // 2nd immediate write exhausts burst -> fails with 429 and recorded in ApiMetrics!
+            let r2 = try marrow.kube.create<TestWidget>(
+                "default",
+                make_widget("default", "w-new-2", "v3", 1),
+            )
+            let .Err(e2) = r2 else { assert false; return }
+            assert e2.is_rate_limited()
+        }
+
+        assert limiter.allowed_count() == 1
+        assert limiter.throttled_count() == 1
+        assert reg.api_request_count("get", "widgets", "200") == 6
+        assert reg.api_request_count("list", "widgets", "200") == 2
+        assert reg.api_request_count("create", "widgets", "201") == 1
+        assert reg.api_request_count("create", "widgets", "429") == 1
+    }
+}

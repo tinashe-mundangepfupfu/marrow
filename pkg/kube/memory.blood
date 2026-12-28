@@ -1,0 +1,1553 @@
+namespace marrow.kube
+
+priv const FOREGROUND_DELETION_FINALIZER: str = "foregroundDeletion"
+
+/// Scope and subresource configuration for a resource registered in `MemoryCluster`.
+@derive(std.Eq, std.Show, Copy)
+pub struct ResourceOptions {
+    /// Whether the resource is namespace-scoped (`true`) or cluster-scoped (`false`).
+    pub namespaced: bool = true,
+    /// Whether the resource exposes an isolated `/status` subresource.
+    pub has_status: bool = true,
+}
+
+/// Constructs `ResourceOptions` for a namespace-scoped resource without `/status` isolation.
+pub fn ResourceOptions.namespaced() -> ResourceOptions {
+    ResourceOptions { namespaced: true, has_status: false }
+}
+
+/// Constructs `ResourceOptions` for a namespace-scoped resource with `/status` isolation.
+pub fn ResourceOptions.namespaced_with_status() -> ResourceOptions {
+    ResourceOptions { namespaced: true, has_status: true }
+}
+
+/// Constructs `ResourceOptions` for a cluster-scoped resource without `/status` isolation.
+pub fn ResourceOptions.cluster_scoped() -> ResourceOptions {
+    ResourceOptions { namespaced: false, has_status: false }
+}
+
+/// Constructs `ResourceOptions` for a cluster-scoped resource with `/status` isolation.
+pub fn ResourceOptions.cluster_scoped_with_status() -> ResourceOptions {
+    ResourceOptions { namespaced: false, has_status: true }
+}
+
+priv struct ResourceConfig {
+    gvr: marrow.core.Gvr,
+    namespaced: bool,
+    has_status: bool,
+}
+
+priv struct StoredObject {
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    uid: str,
+    rv: u64,
+    generation: u64,
+    doc: JsonVal,
+    ssa_owners: Map<str, str>,
+}
+
+priv struct HistoryEvent {
+    rv: u64,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    labels: Map<str, str>,
+    event: RawWatchEvent,
+}
+
+priv struct WatchSub {
+    id: u64,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    label_selector: str,
+    field_selector: str,
+    allow_bookmarks: bool,
+    sink: std.sync.Sink<RawWatchEvent>,
+    ch: std.sync.Shared<std.sync.Channel<RawWatchEvent>>,
+}
+
+priv struct MemoryState {
+    resources: Vec<ResourceConfig>,
+    objects: Vec<StoredObject>,
+    history: Vec<HistoryEvent>,
+    history_capacity: u64,
+    compacted_rv: u64,
+    next_rv: u64,
+    next_uid: u64,
+    next_watch_id: u64,
+    clock_rfc3339: str,
+    auto_gc: bool,
+    read_count: u64,
+    write_count: u64,
+    watchers: Vec<Option<WatchSub>>,
+}
+
+priv fn memory_state_new() -> MemoryState {
+    MemoryState {
+        resources: [],
+        objects: [],
+        history: [],
+        history_capacity: 1024,
+        compacted_rv: 0,
+        next_rv: 0,
+        next_uid: 0,
+        next_watch_id: 0,
+        clock_rfc3339: "2026-01-01T00:00:00Z",
+        auto_gc: false,
+        read_count: 0,
+        write_count: 0,
+        watchers: Vec.new_linear<Option<WatchSub>>(),
+    }
+}
+
+priv fn release_watch_channel(move ch: std.sync.Shared<std.sync.Channel<RawWatchEvent>>) {
+    std.sync.Shared.release_with(move ch) { move inner =>
+        std.sync.Channel.release(move inner)
+    }
+}
+
+priv fn drop_watch_sub(move sub_opt: Option<WatchSub>) {
+    match move sub_opt {
+        .Some(sub) => {
+            let WatchSub {
+                id: _,
+                gvr: _,
+                ns: _,
+                label_selector: _,
+                field_selector: _,
+                allow_bookmarks: _,
+                sink,
+                ch,
+            } = move sub
+            sink.close()
+            std.sync.Sink.release(move sink)
+            ch.with { c => c.close() }
+            release_watch_channel(move ch)
+        }
+        .None => {}
+    }
+}
+
+priv fn release_memory_state(move st: std.sync.Shared<std.sync.Mutex<MemoryState>>) {
+    std.sync.Shared.release_mutex_with(move st) { move inner =>
+        let MemoryState {
+            resources: _,
+            objects: _,
+            history: _,
+            history_capacity: _,
+            compacted_rv: _,
+            next_rv: _,
+            next_uid: _,
+            next_watch_id: _,
+            clock_rfc3339: _,
+            auto_gc: _,
+            read_count: _,
+            write_count: _,
+            watchers,
+        } = move inner
+        watchers.drain_with { move sub_opt =>
+            drop_watch_sub(move sub_opt)
+        }
+    }
+}
+
+/// Authoritative, deterministic in-memory Kubernetes API server (`caps: []`) replacing slow
+/// external `envtest` binaries in operator unit and simulation tests.
+///
+/// Enforces monotonic `resourceVersion`, optimistic concurrency (`409 Conflict`), `404 NotFound`,
+/// `409 AlreadyExists`, `deletionTimestamp` + finalizer blocking, `/status` subresource isolation,
+/// `generation` tracking, Server-Side Apply field ownership and pruning, label/field selectors,
+/// pagination with `continue` tokens, `OwnerReference` GC, and bounded watch replay with `410 Gone`
+/// compaction.
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `MemoryCluster.close(move c)`.
+pub struct MemoryCluster {
+    priv state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
+}
+
+/// Creates a new empty `MemoryCluster` with default history capacity (`1024`) and deterministic
+/// clock (`"2026-01-01T00:00:00Z"`).
+pub fn MemoryCluster.new() -> MemoryCluster {
+    MemoryCluster {
+        state: std.sync.Shared.new_mutex<MemoryState>(memory_state_new()),
+    }
+}
+
+/// Creates an independent shared handle referencing the same `MemoryCluster`.
+pub fn MemoryCluster.share(c: MemoryCluster) -> MemoryCluster {
+    MemoryCluster { state: c.state.share() }
+}
+
+/// Registers resource scope and `/status` subresource behavior on `c` (fluent builder).
+pub fn MemoryCluster.with_resource(
+    move c: MemoryCluster,
+    gvr: marrow.core.Gvr,
+    options: ResourceOptions,
+) -> MemoryCluster {
+    c.register_resource(gvr, options)
+    move c
+}
+
+/// Configures the bounded watch replay ring capacity on `c` (fluent builder).
+pub fn MemoryCluster.with_history_capacity(move c: MemoryCluster, cap: u64) -> MemoryCluster {
+    c.state.with_mutex { mut st =>
+        st.history_capacity = if cap == 0 { 1 } else { cap }
+    }
+    move c
+}
+
+/// Sets the deterministic RFC 3339 timestamp stamped onto `creationTimestamp` and
+/// `deletionTimestamp` (fluent builder).
+pub fn MemoryCluster.with_clock_rfc3339(move c: MemoryCluster, ts: str) -> MemoryCluster {
+    c.set_clock_rfc3339(ts)
+    move c
+}
+
+/// Enables or disables automatic background garbage collection immediately on owner deletion
+/// (fluent builder).
+pub fn MemoryCluster.with_auto_gc(move c: MemoryCluster, enabled: bool) -> MemoryCluster {
+    c.set_auto_gc(enabled)
+    move c
+}
+
+/// Registers or updates resource scope and `/status` subresource configuration for `gvr`.
+pub fn MemoryCluster.register_resource(
+    c: MemoryCluster,
+    gvr: marrow.core.Gvr,
+    options: ResourceOptions,
+) {
+    c.state.with_mutex { mut st =>
+        for i in 0..st.resources.len() {
+            if st.resources[i].gvr == gvr {
+                st.resources[i].namespaced = options.namespaced
+                st.resources[i].has_status = options.has_status
+                return
+            }
+        }
+        st.resources.push(ResourceConfig {
+            gvr: gvr.clone(),
+            namespaced: options.namespaced,
+            has_status: options.has_status,
+        })
+    }
+}
+
+/// Updates the deterministic RFC 3339 timestamp used for subsequent `creationTimestamp` and
+/// `deletionTimestamp` values.
+pub fn MemoryCluster.set_clock_rfc3339(c: MemoryCluster, ts: str) {
+    c.state.with_mutex { mut st =>
+        st.clock_rfc3339 = ts.clone()
+    }
+}
+
+/// Enables or disables automatic `gc_sweep` on every object purge.
+pub fn MemoryCluster.set_auto_gc(c: MemoryCluster, enabled: bool) {
+    c.state.with_mutex { mut st =>
+        st.auto_gc = enabled
+    }
+}
+
+/// Seeds a raw JSON object into `c` without incrementing `write_count` and returns the stamped
+/// JSON.
+pub fn MemoryCluster.seed_json(c: MemoryCluster, gvr: marrow.core.Gvr, ns: str, json: str) -> str fails { Error } {
+    let res: Result<str, Error> = c.state.with_mutex { mut st =>
+        try mem_create_locked(mut st, gvr, ns, json, false)
+    }
+    res?
+}
+
+/// Seeds a typed resource `T` into `c` without incrementing `write_count` and returns the stamped
+/// object.
+pub fn MemoryCluster.seed<T: Resource + std.Json>(c: MemoryCluster, ns: str, obj: T) -> T fails { Error } {
+    let body = std.json.encode(obj)
+    let raw = c.seed_json(Resource.gvr<T>(), effective_ns<T>(ns), body)?
+    decode_typed<T>(raw, "MemoryCluster.seed")?
+}
+
+/// Returns the number of mutating API calls recorded since creation or the last `reset_counters`.
+pub fn MemoryCluster.write_count(c: MemoryCluster) -> u64 {
+    c.state.with_mutex { mut st =>
+        st.write_count
+    }
+}
+
+/// Returns the number of read/list/watch API calls recorded since creation or the last
+/// `reset_counters`.
+pub fn MemoryCluster.read_count(c: MemoryCluster) -> u64 {
+    c.state.with_mutex { mut st =>
+        st.read_count
+    }
+}
+
+/// Resets `read_count` and `write_count` to `0`.
+pub fn MemoryCluster.reset_counters(c: MemoryCluster) {
+    c.state.with_mutex { mut st =>
+        st.read_count = 0
+        st.write_count = 0
+    }
+}
+
+/// Returns the current monotonic cluster `resourceVersion`.
+pub fn MemoryCluster.current_rv(c: MemoryCluster) -> u64 {
+    c.state.with_mutex { mut st =>
+        st.next_rv
+    }
+}
+
+/// Compacts watch event history up to `rv`, causing subsequent watches requesting
+/// `resourceVersion < rv` to fail immediately with `410 Gone`.
+pub fn MemoryCluster.compact_to(c: MemoryCluster, rv: u64) {
+    c.state.with_mutex { mut st =>
+        if rv > st.compacted_rv {
+            st.compacted_rv = rv
+        }
+        let kept: Vec<HistoryEvent> = []
+        for i in 0..st.history.len() {
+            if st.history[i].rv > st.compacted_rv {
+                kept.push(st.history[i].clone())
+            }
+        }
+        st.history = move kept
+    }
+}
+
+/// Emits a watch `BOOKMARK` event at the current `resourceVersion` to all matching watchers with
+/// `allow_watch_bookmarks == true`.
+pub fn MemoryCluster.emit_bookmark(c: MemoryCluster, gvr: marrow.core.Gvr, ns: str) {
+    c.state.with_mutex { mut st =>
+        let rv_str = "${st.next_rv}"
+        let ev = RawWatchEvent.bookmark(rv_str)
+        for i in 0..st.watchers.len() {
+            if st.watchers[i] is .Some(sub) {
+                if sub.allow_bookmarks && sub.gvr == gvr && (sub.ns.is_empty() || sub.ns == ns) {
+                    let _ = sub.sink.try_send(ev.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Runs one garbage-collection pass removing dependents whose `ownerReferences` all refer to
+/// missing/deleted owners (honoring dependent finalizers), returning the number of dependents
+/// deleted or marked for deletion.
+pub fn MemoryCluster.gc_sweep(c: MemoryCluster) -> u64 {
+    c.state.with_mutex { mut st =>
+        gc_sweep_locked(mut st)
+    }
+}
+
+/// Returns the number of currently active watch subscriptions on `c`.
+pub fn MemoryCluster.active_watcher_count(c: MemoryCluster) -> u64 {
+    c.state.with_mutex { mut st =>
+        let count: u64 = 0
+        for i in 0..st.watchers.len() {
+            if st.watchers[i].is_some() {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
+/// Consumes and releases this `MemoryCluster` handle.
+pub fn MemoryCluster.close(move c: MemoryCluster) {
+    let MemoryCluster { state } = move c
+    release_memory_state(move state)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers for MemoryState
+// ---------------------------------------------------------------------------
+
+priv fn resource_has_status(st: MemoryState, gvr: marrow.core.Gvr) -> bool {
+    for i in 0..st.resources.len() {
+        if st.resources[i].gvr == gvr {
+            return st.resources[i].has_status
+        }
+    }
+    true
+}
+
+priv fn resource_is_namespaced(st: MemoryState, gvr: marrow.core.Gvr, fallback_ns: str) -> bool {
+    for i in 0..st.resources.len() {
+        if st.resources[i].gvr == gvr {
+            return st.resources[i].namespaced
+        }
+    }
+    !fallback_ns.is_empty()
+}
+
+priv fn find_object_index(st: MemoryState, gvr: marrow.core.Gvr, ns: str, name: str) -> Option<u64> {
+    for i in 0..st.objects.len() {
+        if st.objects[i].gvr == gvr && st.objects[i].ns == ns && st.objects[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_object_by_uid(st: MemoryState, uid: str) -> Option<u64> {
+    for i in 0..st.objects.len() {
+        if st.objects[i].uid == uid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn format_resource_label(gvr: marrow.core.Gvr, ns: str, name: str) -> str {
+    let base = if gvr.group.is_empty() {
+        "${gvr.version}/${gvr.resource}"
+    } else {
+        "${gvr.group}/${gvr.version}/${gvr.resource}"
+    }
+    if ns.is_empty() {
+        "$base $name"
+    } else {
+        "$base $ns/$name"
+    }
+}
+
+priv fn parse_doc_meta(doc: JsonVal) -> marrow.core.ObjectMeta fails { Error } {
+    let .Some(meta_val) = json_obj_get_cloned(doc, "metadata") else {
+        return std.Default.default()
+    }
+    let meta_json = encode_json_val(meta_val)
+    std.json.decode<marrow.core.ObjectMeta>(meta_json) catch {
+        err => fail Error.Decode { context: "metadata", detail: err.format() }
+    }
+}
+
+priv fn write_doc_meta(mut doc: JsonVal, meta: marrow.core.ObjectMeta) {
+    let meta_val = meta_to_json_val(meta)
+    json_obj_set(mut doc, "metadata", move meta_val)
+}
+
+priv fn bump_rv(mut st: MemoryState) -> u64 {
+    st.next_rv += 1
+    st.next_rv
+}
+
+priv fn allocate_uid(mut st: MemoryState) -> str {
+    st.next_uid += 1
+    "uid-${st.next_uid}"
+}
+
+priv fn record_and_broadcast(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    rv: u64,
+    kind: WatchEventKind,
+    doc: JsonVal,
+) {
+    let raw_json = encode_json_val(doc)
+    let rv_str = "$rv"
+    let ev = RawWatchEvent {
+        kind: kind,
+        object_json: move raw_json,
+        resource_version: move rv_str,
+    }
+    let labels = extract_labels_map(doc)
+    st.history.push(HistoryEvent {
+        rv: rv,
+        gvr: gvr.clone(),
+        ns: ns.clone(),
+        name: name.clone(),
+        labels: labels.clone(),
+        event: ev.clone(),
+    })
+    if st.history.len() > st.history_capacity {
+        let drop_count = st.history.len() - st.history_capacity
+        let evicted_rv = st.history[drop_count - 1].rv
+        if evicted_rv > st.compacted_rv {
+            st.compacted_rv = evicted_rv
+        }
+        let kept: Vec<HistoryEvent> = []
+        for i in drop_count..st.history.len() {
+            kept.push(st.history[i].clone())
+        }
+        st.history = move kept
+    }
+
+    for i in 0..st.watchers.len() {
+        if st.watchers[i] is .Some(sub) {
+            if sub.gvr != gvr {
+                continue
+            }
+            if !sub.ns.is_empty() && sub.ns != ns {
+                continue
+            }
+            if !eval_label_selector(labels, sub.label_selector) {
+                continue
+            }
+            if !eval_field_selector(ns, name, sub.field_selector) {
+                continue
+            }
+            let _ = sub.sink.try_send(ev.clone())
+        }
+    }
+}
+
+priv fn validate_no_new_finalizers_when_deleting(
+    old_meta: marrow.core.ObjectMeta,
+    new_meta: marrow.core.ObjectMeta,
+    res_label: str,
+) fails { Error } {
+    if !old_meta.is_deleting() {
+        return
+    }
+    for i in 0..new_meta.finalizers.len() {
+        let f = new_meta.finalizers[i]
+        if !old_meta.has_finalizer(f) {
+            fail Error.Status(marrow.core.StatusError.invalid(
+                res_label,
+                "cannot add finalizer '$f' to an object that already has deletionTimestamp set",
+            ))
+        }
+    }
+}
+
+priv fn remove_object_at(mut st: MemoryState, idx: u64) -> StoredObject {
+    let removed = st.objects[idx].clone()
+    let kept: Vec<StoredObject> = []
+    for i in 0..st.objects.len() {
+        if i != idx {
+            kept.push(st.objects[i].clone())
+        }
+    }
+    st.objects = move kept
+    removed
+}
+
+priv fn has_blocking_dependents(st: MemoryState, owner_uid: str) -> bool {
+    for i in 0..st.objects.len() {
+        let meta = doc_meta_from_json_val(st.objects[i].doc)
+        for j in 0..meta.owner_references.len() {
+            let oref = meta.owner_references[j]
+            if oref.uid == owner_uid {
+                let blocks = oref.block_owner_deletion ?? false
+                if blocks {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn purge_object_at(mut st: MemoryState, idx: u64, final_doc: JsonVal) {
+    let removed = remove_object_at(mut st, idx)
+    let rv = bump_rv(mut st)
+    let doc = final_doc.clone()
+    let meta = doc_meta_from_json_val(doc)
+    meta.resource_version = "$rv"
+    write_doc_meta(mut doc, meta)
+    record_and_broadcast(mut st, removed.gvr, removed.ns, removed.name, rv, .Deleted, doc)
+    reconcile_foreground_owners(mut st)
+    if st.auto_gc {
+        let _ = gc_sweep_locked(mut st)
+    }
+}
+
+priv fn reconcile_foreground_owners(mut st: MemoryState) {
+    let changed: bool = true
+    while changed {
+        changed = false
+        for i in 0..st.objects.len() {
+            let meta = doc_meta_from_json_val(st.objects[i].doc)
+            if meta.is_deleting() && meta.has_finalizer(FOREGROUND_DELETION_FINALIZER) {
+                if !has_blocking_dependents(st, st.objects[i].uid) {
+                    let _ = meta.remove_finalizer(FOREGROUND_DELETION_FINALIZER)
+                    let doc = st.objects[i].doc.clone()
+                    if meta.finalizers.is_empty() {
+                        write_doc_meta(mut doc, meta)
+                        let removed = remove_object_at(mut st, i)
+                        let rv = bump_rv(mut st)
+                        let fmeta = doc_meta_from_json_val(doc)
+                        fmeta.resource_version = "$rv"
+                        write_doc_meta(mut doc, fmeta)
+                        record_and_broadcast(mut st, removed.gvr, removed.ns, removed.name, rv, .Deleted, doc)
+                    } else {
+                        let rv = bump_rv(mut st)
+                        meta.resource_version = "$rv"
+                        write_doc_meta(mut doc, meta)
+                        st.objects[i].rv = rv
+                        st.objects[i].doc = doc.clone()
+                        record_and_broadcast(mut st, st.objects[i].gvr, st.objects[i].ns, st.objects[i].name, rv, .Modified, doc)
+                    }
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn delete_object_internal(mut st: MemoryState, idx: u64, policy: PropagationPolicy) {
+    let owner_uid = st.objects[idx].uid.clone()
+    let owner_gvr = st.objects[idx].gvr.clone()
+    let owner_ns = st.objects[idx].ns.clone()
+    let owner_name = st.objects[idx].name.clone()
+
+    match policy {
+        .Orphan => {
+            // Strip owner references pointing to owner_uid from all dependents.
+            for i in 0..st.objects.len() {
+                if i == idx {
+                    continue
+                }
+                let meta = doc_meta_from_json_val(st.objects[i].doc)
+                if !meta.is_owned_by(owner_uid) {
+                    continue
+                }
+                let kept_refs: Vec<marrow.core.OwnerReference> = []
+                for j in 0..meta.owner_references.len() {
+                    if meta.owner_references[j].uid != owner_uid {
+                        kept_refs.push(meta.owner_references[j].clone())
+                    }
+                }
+                meta.owner_references = move kept_refs
+                let rv = bump_rv(mut st)
+                meta.resource_version = "$rv"
+                let doc = st.objects[i].doc.clone()
+                write_doc_meta(mut doc, meta)
+                st.objects[i].rv = rv
+                st.objects[i].doc = doc.clone()
+                record_and_broadcast(mut st, st.objects[i].gvr, st.objects[i].ns, st.objects[i].name, rv, .Modified, doc)
+            }
+            let .Some(cur_idx) = find_object_index(st, owner_gvr, owner_ns, owner_name) else { return }
+            let meta = doc_meta_from_json_val(st.objects[cur_idx].doc)
+            if meta.finalizers.is_empty() {
+                let doc = st.objects[cur_idx].doc.clone()
+                purge_object_at(mut st, cur_idx, doc)
+            } else {
+                if !meta.is_deleting() {
+                    meta.deletion_timestamp = .Some(st.clock_rfc3339.clone())
+                }
+                let rv = bump_rv(mut st)
+                meta.resource_version = "$rv"
+                let doc = st.objects[cur_idx].doc.clone()
+                write_doc_meta(mut doc, meta)
+                st.objects[cur_idx].rv = rv
+                st.objects[cur_idx].doc = doc.clone()
+                record_and_broadcast(mut st, owner_gvr, owner_ns, owner_name, rv, .Modified, doc)
+            }
+        }
+        .Foreground => {
+            let meta = doc_meta_from_json_val(st.objects[idx].doc)
+            let _ = meta.add_finalizer(FOREGROUND_DELETION_FINALIZER)
+            if !meta.is_deleting() {
+                meta.deletion_timestamp = .Some(st.clock_rfc3339.clone())
+            }
+            let rv = bump_rv(mut st)
+            meta.resource_version = "$rv"
+            let doc = st.objects[idx].doc.clone()
+            write_doc_meta(mut doc, meta)
+            st.objects[idx].rv = rv
+            st.objects[idx].doc = doc.clone()
+            record_and_broadcast(mut st, owner_gvr, owner_ns, owner_name, rv, .Modified, doc)
+
+            // Cascade deletion to all dependents owned by `owner_uid`.
+            let dep_keys: Vec<(marrow.core.Gvr, str, str)> = []
+            for i in 0..st.objects.len() {
+                let dmeta = doc_meta_from_json_val(st.objects[i].doc)
+                if dmeta.is_owned_by(owner_uid) {
+                    dep_keys.push((st.objects[i].gvr.clone(), st.objects[i].ns.clone(), st.objects[i].name.clone()))
+                }
+            }
+            for i in 0..dep_keys.len() {
+                let (dgvr, dns, dname) = dep_keys[i]
+                if find_object_index(st, dgvr, dns, dname) is .Some(didx) {
+                    delete_object_internal(mut st, didx, .Background)
+                }
+            }
+            reconcile_foreground_owners(mut st)
+        }
+        .Background => {
+            let meta = doc_meta_from_json_val(st.objects[idx].doc)
+            if meta.finalizers.is_empty() {
+                let doc = st.objects[idx].doc.clone()
+                purge_object_at(mut st, idx, doc)
+            } else {
+                if !meta.is_deleting() {
+                    meta.deletion_timestamp = .Some(st.clock_rfc3339.clone())
+                }
+                let rv = bump_rv(mut st)
+                meta.resource_version = "$rv"
+                let doc = st.objects[idx].doc.clone()
+                write_doc_meta(mut doc, meta)
+                st.objects[idx].rv = rv
+                st.objects[idx].doc = doc.clone()
+                record_and_broadcast(mut st, owner_gvr, owner_ns, owner_name, rv, .Modified, doc)
+            }
+        }
+    }
+}
+
+priv fn gc_sweep_locked(mut st: MemoryState) -> u64 {
+    let swept: u64 = 0
+    let progress: bool = true
+    while progress {
+        progress = false
+        for i in 0..st.objects.len() {
+            let meta = doc_meta_from_json_val(st.objects[i].doc)
+            if meta.owner_references.is_empty() {
+                continue
+            }
+            let any_owner_alive = for j in 0..meta.owner_references.len() {
+                if find_object_by_uid(st, meta.owner_references[j].uid).is_some() {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !any_owner_alive {
+                if meta.finalizers.is_empty() {
+                    let doc = st.objects[i].doc.clone()
+                    let removed = remove_object_at(mut st, i)
+                    let rv = bump_rv(mut st)
+                    let fmeta = doc_meta_from_json_val(doc)
+                    fmeta.resource_version = "$rv"
+                    write_doc_meta(mut doc, fmeta)
+                    record_and_broadcast(mut st, removed.gvr, removed.ns, removed.name, rv, .Deleted, doc)
+                    swept += 1
+                    progress = true
+                    break
+                } else if !meta.is_deleting() {
+                    meta.deletion_timestamp = .Some(st.clock_rfc3339.clone())
+                    let rv = bump_rv(mut st)
+                    meta.resource_version = "$rv"
+                    let doc = st.objects[i].doc.clone()
+                    write_doc_meta(mut doc, meta)
+                    st.objects[i].rv = rv
+                    st.objects[i].doc = doc.clone()
+                    record_and_broadcast(mut st, st.objects[i].gvr, st.objects[i].ns, st.objects[i].name, rv, .Modified, doc)
+                    swept += 1
+                    progress = true
+                    break
+                }
+            }
+        }
+    }
+    reconcile_foreground_owners(mut st)
+    swept
+}
+
+priv fn mem_create_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    body: str,
+    count_write: bool,
+) -> str fails { Error } {
+    if count_write {
+        st.write_count += 1
+    }
+    let doc = parse_json_val(body)?
+    if !(doc is .Obj(_)) {
+        fail Error.Status(marrow.core.StatusError.invalid("", "object body must be a JSON object"))
+    }
+    let meta = parse_doc_meta(doc)?
+    if meta.name.is_empty() {
+        fail Error.Status(marrow.core.StatusError.invalid("", "metadata.name is required"))
+    }
+    marrow.core.validate_dns1123_subdomain(meta.name) catch {
+        err => fail Error.Status(marrow.core.StatusError.invalid(meta.name, std.text.show(err)))
+    }
+
+    let namespaced = resource_is_namespaced(st, gvr, if !ns.is_empty() { ns } else { meta.ns })
+    let eff_ns = if namespaced {
+        if !ns.is_empty() { ns.clone() } else { meta.ns.clone() }
+    } else {
+        ""
+    }
+    let res_label = format_resource_label(gvr, eff_ns, meta.name)
+
+    if find_object_index(st, gvr, eff_ns, meta.name).is_some() {
+        fail Error.Status(marrow.core.StatusError.already_exists(
+            res_label,
+            "object '$res_label' already exists",
+        ))
+    }
+
+    let rv = bump_rv(mut st)
+    let uid = allocate_uid(mut st)
+    meta.ns = eff_ns.clone()
+    meta.uid = uid.clone()
+    meta.resource_version = "$rv"
+    meta.generation = 1
+    meta.creation_timestamp = .Some(st.clock_rfc3339.clone())
+    meta.deletion_timestamp = .None
+    write_doc_meta(mut doc, meta)
+
+    let name = meta.name.clone()
+    st.objects.push(StoredObject {
+        gvr: gvr.clone(),
+        ns: eff_ns.clone(),
+        name: name.clone(),
+        uid: move uid,
+        rv: rv,
+        generation: 1,
+        doc: doc.clone(),
+        ssa_owners: Map.new<str, str>(),
+    })
+    record_and_broadcast(mut st, gvr, eff_ns, name, rv, .Added, doc)
+    encode_json_val(doc)
+}
+
+priv fn mem_get_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+) -> str fails { Error } {
+    ensure_non_empty_name("get", name)?
+    st.read_count += 1
+    let eff_ns = if resource_is_namespaced(st, gvr, ns) { ns } else { "" }
+    let .Some(idx) = find_object_index(st, gvr, eff_ns, name) else {
+        let res_label = format_resource_label(gvr, eff_ns, name)
+        fail Error.Status(marrow.core.StatusError.not_found(res_label, "object '$res_label' not found"))
+    }
+    encode_json_val(st.objects[idx].doc)
+}
+
+priv fn parse_continue_token(token: str) -> (u64, u64) fails { Error } {
+    // Format: "rv=<u64>:off=<u64>"
+    if !token.starts_with("rv=") {
+        fail Error.Status(marrow.core.StatusError {
+            code: 410,
+            reason: .Expired,
+            message: "invalid continue token '$token'",
+            retry_after_seconds: .None,
+            resource: .None,
+        })
+    }
+    let sep_opt = try { Option.Some(token.find(":off=")?) } catch { NotFound { .. } => .None }
+    let .Some(sep) = sep_opt else {
+        fail Error.Status(marrow.core.StatusError {
+            code: 410,
+            reason: .Expired,
+            message: "malformed continue token '$token'",
+            retry_after_seconds: .None,
+            resource: .None,
+        })
+    }
+    let rv_part = token[3..sep]
+    let off_part = token[sep + 5 .. token.len()]
+    let snap_rv = std.num.parse_u64(rv_part) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Error.Status(marrow.core.StatusError {
+            code: 410,
+            reason: .Expired,
+            message: "malformed rv in continue token '$token'",
+            retry_after_seconds: .None,
+            resource: .None,
+        })
+    }
+    let offset = std.num.parse_u64(off_part) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Error.Status(marrow.core.StatusError {
+            code: 410,
+            reason: .Expired,
+            message: "malformed offset in continue token '$token'",
+            retry_after_seconds: .None,
+            resource: .None,
+        })
+    }
+    (snap_rv, offset)
+}
+
+priv fn mem_list_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    opts: ListOptions,
+) -> RawList fails { Error } {
+    st.read_count += 1
+    let offset: u64 = 0
+    if !opts.continue_token.is_empty() {
+        let (snap_rv, tok_off) = parse_continue_token(opts.continue_token)?
+        if snap_rv < st.compacted_rv || snap_rv > st.next_rv {
+            fail Error.Status(marrow.core.StatusError {
+                code: 410,
+                reason: .Expired,
+                message: "continue token expired (snapshot rv $snap_rv, compacted rv ${st.compacted_rv})",
+                retry_after_seconds: .None,
+                resource: .None,
+            })
+        }
+        offset = tok_off
+    }
+
+    // Collect matching indices and sort deterministically by (ns, name).
+    let matched: Vec<u64> = []
+    for i in 0..st.objects.len() {
+        if st.objects[i].gvr != gvr {
+            continue
+        }
+        if !ns.is_empty() && st.objects[i].ns != ns {
+            continue
+        }
+        let labels = extract_labels_map(st.objects[i].doc)
+        if !matches_label_selector(labels, opts.label_selector)? {
+            continue
+        }
+        if !matches_field_selector(st.objects[i].ns, st.objects[i].name, opts.field_selector)? {
+            continue
+        }
+        matched.push(i)
+    }
+
+    // Insertion sort matched indices by (ns, name) for deterministic list order.
+    let k: u64 = 1
+    while k < matched.len() {
+        let cur_idx = matched[k]
+        let cur_ns = st.objects[cur_idx].ns
+        let cur_name = st.objects[cur_idx].name
+        let j = k
+        while j > 0 {
+            let prev_idx = matched[j - 1]
+            let prev_ns = st.objects[prev_idx].ns
+            let prev_name = st.objects[prev_idx].name
+            let swap_needed = (prev_ns > cur_ns) || (prev_ns == cur_ns && prev_name > cur_name)
+            if !swap_needed {
+                break
+            }
+            matched[j] = prev_idx
+            j -= 1
+        }
+        matched[j] = cur_idx
+        k += 1
+    }
+
+    let total = matched.len()
+    let start = if offset > total { total } else { offset }
+    let end = match opts.limit {
+        .Some(lim) if lim > 0 => {
+            if start + lim < total { start + lim } else { total }
+        }
+        _ => total
+    }
+
+    let list_rv = "${st.next_rv}"
+    let next_continue: str = ""
+    let remaining: Option<i64> = .None
+    if end < total {
+        next_continue = "rv=${st.next_rv}:off=$end"
+        remaining = .Some((total - end).to_i64())
+    }
+
+    let list_meta = marrow.core.ListMeta {
+        resource_version: list_rv.clone(),
+        continue_token: next_continue.clone(),
+        remaining_item_count: remaining,
+    }
+
+    let api_version = if gvr.group.is_empty() { gvr.version.clone() } else { "${gvr.group}/${gvr.version}" }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"apiVersion\":")
+    write_json_str_bytes(mut out, api_version)
+    out.push_str(",\"kind\":\"List\",\"metadata\":")
+    out.push_str(std.json.encode(list_meta))
+    out.push_str(",\"items\":[")
+    for idx in start..end {
+        if idx > start {
+            out.push_byte(',')
+        }
+        write_json_val(st.objects[matched[idx]].doc, mut out)
+    }
+    out.push_str("]}")
+    let raw_json = bytes_to_str_lossless(out)
+    RawList { raw_json: move raw_json, metadata: move list_meta }
+}
+
+priv fn finalize_non_status_mutation(
+    mut st: MemoryState,
+    idx: u64,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    old_meta: marrow.core.ObjectMeta,
+    old_doc: JsonVal,
+    mut new_doc: JsonVal,
+) -> str fails { Error } {
+    let res_label = format_resource_label(gvr, ns, name)
+    let new_meta = parse_doc_meta(new_doc)?
+    validate_no_new_finalizers_when_deleting(old_meta, new_meta, res_label)?
+
+    // Preserve immutable identity & lifecycle fields.
+    new_meta.name = name.clone()
+    new_meta.ns = ns.clone()
+    new_meta.uid = old_meta.uid.clone()
+    new_meta.creation_timestamp = old_meta.creation_timestamp.clone()
+    new_meta.deletion_timestamp = old_meta.deletion_timestamp.clone()
+
+    // Preserve `.status` when `/status` subresource is enabled.
+    if resource_has_status(st, gvr) {
+        if json_obj_get_cloned(old_doc, "status") is .Some(old_status) {
+            json_obj_set(mut new_doc, "status", move old_status)
+        } else {
+            let _ = json_obj_remove(mut new_doc, "status")
+        }
+    }
+
+    // Bump `generation` iff non-metadata/non-status fields changed.
+    let next_gen = if spec_fields_differ(old_doc, new_doc) {
+        st.objects[idx].generation + 1
+    } else {
+        st.objects[idx].generation
+    }
+    new_meta.generation = next_gen
+
+    // If deleting and all finalizers have been removed, purge immediately!
+    if new_meta.is_deleting() && new_meta.finalizers.is_empty() {
+        write_doc_meta(mut new_doc, new_meta)
+        purge_object_at(mut st, idx, new_doc)
+        let rv_str = "${st.next_rv}"
+        new_meta.resource_version = move rv_str
+        write_doc_meta(mut new_doc, new_meta)
+        return encode_json_val(new_doc)
+    }
+
+    let rv = bump_rv(mut st)
+    new_meta.resource_version = "$rv"
+    write_doc_meta(mut new_doc, new_meta)
+    st.objects[idx].rv = rv
+    st.objects[idx].generation = next_gen
+    st.objects[idx].doc = new_doc.clone()
+    record_and_broadcast(mut st, gvr, ns, name, rv, .Modified, new_doc)
+    encode_json_val(new_doc)
+}
+
+priv fn mem_update_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    body: str,
+) -> str fails { Error } {
+    ensure_non_empty_name("update", name)?
+    st.write_count += 1
+    let eff_ns = if resource_is_namespaced(st, gvr, ns) { ns } else { "" }
+    let res_label = format_resource_label(gvr, eff_ns, name)
+    let .Some(idx) = find_object_index(st, gvr, eff_ns, name) else {
+        fail Error.Status(marrow.core.StatusError.not_found(res_label, "object '$res_label' not found"))
+    }
+    let incoming_doc = parse_json_val(body)?
+    if !(incoming_doc is .Obj(_)) {
+        fail Error.Status(marrow.core.StatusError.invalid(res_label, "update body must be a JSON object"))
+    }
+    let incoming_meta = parse_doc_meta(incoming_doc)?
+    let stored_rv = "${st.objects[idx].rv}"
+    if !incoming_meta.resource_version.is_empty() && incoming_meta.resource_version != stored_rv {
+        fail Error.Status(marrow.core.StatusError.conflict(
+            res_label,
+            "resourceVersion '${incoming_meta.resource_version}' does not match current '$stored_rv'",
+        ))
+    }
+    let old_doc = st.objects[idx].doc.clone()
+    let old_meta = parse_doc_meta(old_doc)?
+    finalize_non_status_mutation(mut st, idx, gvr, eff_ns, name, old_meta, old_doc, mut incoming_doc)?
+}
+
+priv fn extract_doc_rv_str(doc: JsonVal) -> str {
+    let .Some(meta_val) = json_obj_get_cloned(doc, "metadata") else { return "" }
+    match json_obj_get_cloned(meta_val, "resourceVersion") {
+        .Some(.Str(s)) => s
+        _ => ""
+    }
+}
+
+priv fn mem_patch_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    patch_type: marrow.core.PatchType,
+    body: str,
+) -> str fails { Error } {
+    ensure_non_empty_name("patch", name)?
+    st.write_count += 1
+    let eff_ns = if resource_is_namespaced(st, gvr, ns) { ns } else { "" }
+    let res_label = format_resource_label(gvr, eff_ns, name)
+    let .Some(idx) = find_object_index(st, gvr, eff_ns, name) else {
+        fail Error.Status(marrow.core.StatusError.not_found(res_label, "object '$res_label' not found"))
+    }
+    let old_doc = st.objects[idx].doc.clone()
+    let old_meta = parse_doc_meta(old_doc)?
+    let stored_rv = "${st.objects[idx].rv}"
+
+    let patched_doc = match patch_type {
+        .Merge | .StrategicMerge | .ServerSideApply => {
+            let patch_val = parse_json_val(body)?
+            let patch_rv = extract_doc_rv_str(patch_val)
+            if !patch_rv.is_empty() && patch_rv != stored_rv {
+                fail Error.Status(marrow.core.StatusError.conflict(
+                    res_label,
+                    "patch resourceVersion '$patch_rv' does not match current '$stored_rv'",
+                ))
+            }
+            apply_merge_patch(old_doc, patch_val)
+        }
+        .JsonPatch => apply_json_patch(old_doc, body)?
+    }
+    finalize_non_status_mutation(mut st, idx, gvr, eff_ns, name, old_meta, old_doc, mut patched_doc)?
+}
+
+priv fn mem_patch_status_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    patch_type: marrow.core.PatchType,
+    body: str,
+) -> str fails { Error } {
+    ensure_non_empty_name("patch_status", name)?
+    st.write_count += 1
+    let eff_ns = if resource_is_namespaced(st, gvr, ns) { ns } else { "" }
+    let res_label = format_resource_label(gvr, eff_ns, name)
+    let .Some(idx) = find_object_index(st, gvr, eff_ns, name) else {
+        fail Error.Status(marrow.core.StatusError.not_found(res_label, "object '$res_label' not found"))
+    }
+    let old_doc = st.objects[idx].doc.clone()
+    let stored_rv = "${st.objects[idx].rv}"
+
+    let patched_candidate = match patch_type {
+        .Merge | .StrategicMerge | .ServerSideApply => {
+            let patch_val = parse_json_val(body)?
+            let patch_rv = extract_doc_rv_str(patch_val)
+            if !patch_rv.is_empty() && patch_rv != stored_rv {
+                fail Error.Status(marrow.core.StatusError.conflict(
+                    res_label,
+                    "status patch resourceVersion '$patch_rv' does not match current '$stored_rv'",
+                ))
+            }
+            apply_merge_patch(old_doc, patch_val)
+        }
+        .JsonPatch => apply_json_patch(old_doc, body)?
+    }
+
+    // Isolate strictly to `.status`: copy ONLY `.status` onto `old_doc`, never mutating `.spec`,
+    // `metadata.finalizers`, or `metadata.generation`!
+    let next_doc = old_doc.clone()
+    if json_obj_get_cloned(patched_candidate, "status") is .Some(new_status) {
+        json_obj_set(mut next_doc, "status", move new_status)
+    } else {
+        let _ = json_obj_remove(mut next_doc, "status")
+    }
+
+    let meta = parse_doc_meta(next_doc)?
+    let rv = bump_rv(mut st)
+    meta.resource_version = "$rv"
+    meta.generation = st.objects[idx].generation
+    write_doc_meta(mut next_doc, meta)
+
+    st.objects[idx].rv = rv
+    st.objects[idx].doc = next_doc.clone()
+    record_and_broadcast(mut st, gvr, eff_ns, name, rv, .Modified, next_doc)
+    encode_json_val(next_doc)
+}
+
+priv fn mem_update_status_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    body: str,
+) -> str fails { Error } {
+    ensure_non_empty_name("update_status", name)?
+    st.write_count += 1
+    let eff_ns = if resource_is_namespaced(st, gvr, ns) { ns } else { "" }
+    let res_label = format_resource_label(gvr, eff_ns, name)
+    let .Some(idx) = find_object_index(st, gvr, eff_ns, name) else {
+        fail Error.Status(marrow.core.StatusError.not_found(res_label, "object '$res_label' not found"))
+    }
+    let incoming_doc = parse_json_val(body)?
+    let incoming_meta = parse_doc_meta(incoming_doc)?
+    let stored_rv = "${st.objects[idx].rv}"
+    if !incoming_meta.resource_version.is_empty() && incoming_meta.resource_version != stored_rv {
+        fail Error.Status(marrow.core.StatusError.conflict(
+            res_label,
+            "status update resourceVersion '${incoming_meta.resource_version}' does not match current '$stored_rv'",
+        ))
+    }
+
+    // Isolate strictly to `.status` and keep `.spec`, labels, finalizers, and `generation` intact.
+    let next_doc = st.objects[idx].doc.clone()
+    if json_obj_get_cloned(incoming_doc, "status") is .Some(new_status) {
+        json_obj_set(mut next_doc, "status", move new_status)
+    } else {
+        let _ = json_obj_remove(mut next_doc, "status")
+    }
+
+    let meta = parse_doc_meta(next_doc)?
+    let rv = bump_rv(mut st)
+    meta.resource_version = "$rv"
+    meta.generation = st.objects[idx].generation
+    write_doc_meta(mut next_doc, meta)
+
+    st.objects[idx].rv = rv
+    st.objects[idx].doc = next_doc.clone()
+    record_and_broadcast(mut st, gvr, eff_ns, name, rv, .Modified, next_doc)
+    encode_json_val(next_doc)
+}
+
+priv fn mem_apply_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    opts: marrow.core.ApplyOptions,
+    body: str,
+) -> str fails { Error } {
+    ensure_non_empty_name("apply", name)?
+    if opts.field_manager.is_empty() {
+        fail Error.InvalidRequest {
+            message: "Server-Side Apply requires a non-empty field_manager",
+            hint: "pass marrow.core.ApplyOptions.new(\"my-controller\")",
+        }
+    }
+    st.write_count += 1
+    let incoming_doc = parse_json_val(body)?
+    if !(incoming_doc is .Obj(_)) {
+        fail Error.Status(marrow.core.StatusError.invalid(name, "apply body must be a JSON object"))
+    }
+    let eff_ns = if resource_is_namespaced(st, gvr, ns) { ns } else { "" }
+
+    let existing_idx = find_object_index(st, gvr, eff_ns, name)
+    if existing_idx is .Some(idx) {
+        let old_doc = st.objects[idx].doc.clone()
+        let old_meta = parse_doc_meta(old_doc)?
+        let owners = st.objects[idx].ssa_owners.clone()
+        let merged = apply_ssa_merge_and_prune(
+            old_doc,
+            incoming_doc,
+            opts.field_manager,
+            opts.force,
+            mut owners,
+        )?
+        let out_json = finalize_non_status_mutation(mut st, idx, gvr, eff_ns, name, old_meta, old_doc, mut merged)?
+        // Only update stored ownership if the object wasn't purged during finalization.
+        if find_object_index(st, gvr, eff_ns, name) is .Some(still_idx) {
+            st.objects[still_idx].ssa_owners = move owners
+        }
+        return out_json
+    }
+
+    // Object does not exist yet: create it and record initial SSA ownership.
+    marrow.core.validate_dns1123_subdomain(name) catch {
+        err => fail Error.Status(marrow.core.StatusError.invalid(name, std.text.show(err)))
+    }
+    let meta = parse_doc_meta(incoming_doc)?
+    meta.name = name.clone()
+    meta.ns = eff_ns.clone()
+    let rv = bump_rv(mut st)
+    let uid = allocate_uid(mut st)
+    meta.uid = uid.clone()
+    meta.resource_version = "$rv"
+    meta.generation = 1
+    meta.creation_timestamp = .Some(st.clock_rfc3339.clone())
+    meta.deletion_timestamp = .None
+
+    let owners: Map<str, str> = Map.new<str, str>()
+    record_initial_ssa_owners(incoming_doc, "", opts.field_manager, mut owners)
+    write_doc_meta(mut incoming_doc, meta)
+
+    st.objects.push(StoredObject {
+        gvr: gvr.clone(),
+        ns: eff_ns.clone(),
+        name: name.clone(),
+        uid: move uid,
+        rv: rv,
+        generation: 1,
+        doc: incoming_doc.clone(),
+        ssa_owners: move owners,
+    })
+    record_and_broadcast(mut st, gvr, eff_ns, name, rv, .Added, incoming_doc)
+    encode_json_val(incoming_doc)
+}
+
+priv fn mem_delete_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+    opts: DeleteOptions,
+) fails { Error } {
+    ensure_non_empty_name("delete", name)?
+    st.write_count += 1
+    let eff_ns = if resource_is_namespaced(st, gvr, ns) { ns } else { "" }
+    let res_label = format_resource_label(gvr, eff_ns, name)
+    let .Some(idx) = find_object_index(st, gvr, eff_ns, name) else {
+        fail Error.Status(marrow.core.StatusError.not_found(res_label, "object '$res_label' not found"))
+    }
+    let stored_rv = "${st.objects[idx].rv}"
+    if opts.precondition_rv is .Some(want_rv) {
+        if want_rv != stored_rv {
+            fail Error.Status(marrow.core.StatusError.conflict(
+                res_label,
+                "delete precondition resourceVersion '$want_rv' does not match current '$stored_rv'",
+            ))
+        }
+    }
+    if opts.precondition_uid is .Some(want_uid) {
+        if want_uid != st.objects[idx].uid {
+            fail Error.Status(marrow.core.StatusError.conflict(
+                res_label,
+                "delete precondition uid '$want_uid' does not match current '${st.objects[idx].uid}'",
+            ))
+        }
+    }
+    delete_object_internal(mut st, idx, opts.propagation_policy)
+}
+
+priv fn mem_watch_locked(
+    mut st: MemoryState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    opts: WatchOptions,
+) -> WatchHandle fails { Error } {
+    st.read_count += 1
+    // Validate selectors upfront so callers get immediate feedback on invalid selectors.
+    let empty_labels: Map<str, str> = Map.new<str, str>()
+    let _ = matches_label_selector(empty_labels, opts.label_selector)?
+    let _ = matches_field_selector("", "", opts.field_selector)?
+
+    let replay_from_snapshot = opts.resource_version.is_empty() || opts.resource_version == "0"
+    let req_rv: u64 = 0
+    if !replay_from_snapshot {
+        req_rv = std.num.parse_u64(opts.resource_version) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail Error.Status(marrow.core.StatusError.gone(
+                "invalid watch resourceVersion '${opts.resource_version}'",
+            ))
+        }
+        if req_rv < st.compacted_rv {
+            fail Error.Status(marrow.core.StatusError.gone(
+                "too old resource version: ${opts.resource_version} (compacted to ${st.compacted_rv})",
+            ))
+        }
+    }
+
+    let raw_ch = std.sync.Channel.unbounded<RawWatchEvent>()
+    let sink = raw_ch.sink()
+
+    if replay_from_snapshot {
+        // Synthesize ADDED events for matching currently stored objects.
+        for i in 0..st.objects.len() {
+            if st.objects[i].gvr != gvr {
+                continue
+            }
+            if !ns.is_empty() && st.objects[i].ns != ns {
+                continue
+            }
+            let labels = extract_labels_map(st.objects[i].doc)
+            if !eval_label_selector(labels, opts.label_selector) {
+                continue
+            }
+            if !eval_field_selector(st.objects[i].ns, st.objects[i].name, opts.field_selector) {
+                continue
+            }
+            let ev = RawWatchEvent.added(encode_json_val(st.objects[i].doc), "${st.objects[i].rv}")
+            let _ = sink.try_send(move ev)
+        }
+    } else {
+        // Replay history events strictly after `req_rv`.
+        for i in 0..st.history.len() {
+            let h = st.history[i]
+            if h.rv <= req_rv {
+                continue
+            }
+            if h.gvr != gvr {
+                continue
+            }
+            if !ns.is_empty() && h.ns != ns {
+                continue
+            }
+            if !eval_label_selector(h.labels, opts.label_selector) {
+                continue
+            }
+            if !eval_field_selector(h.ns, h.name, opts.field_selector) {
+                continue
+            }
+            let _ = sink.try_send(h.event.clone())
+        }
+    }
+
+    st.next_watch_id += 1
+    let wid = st.next_watch_id
+    let shared_ch = std.sync.Shared.new<std.sync.Channel<RawWatchEvent>>(move raw_ch)
+    let sub = WatchSub {
+        id: wid,
+        gvr: gvr.clone(),
+        ns: ns.clone(),
+        label_selector: opts.label_selector.clone(),
+        field_selector: opts.field_selector.clone(),
+        allow_bookmarks: opts.allow_watch_bookmarks,
+        sink: move sink,
+        ch: move shared_ch,
+    }
+    for i in 0..st.watchers.len() {
+        if st.watchers[i].is_none() {
+            let prev = std.mem.replace(mut st.watchers[i], Option.Some(move sub))
+            drop_watch_sub(move prev)
+            return WatchHandle.from_raw_id(wid)
+        }
+    }
+    st.watchers.push_linear(Option.Some(move sub))
+    WatchHandle.from_raw_id(wid)
+}
+
+priv fn clone_watch_channel(
+    state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
+    wid: u64,
+) -> Option<std.sync.Shared<std.sync.Channel<RawWatchEvent>>> {
+    state.with_mutex { mut st =>
+        for i in 0..st.watchers.len() {
+            if st.watchers[i] is .Some(sub) {
+                if sub.id == wid {
+                    return Option.Some(sub.ch.share())
+                }
+            }
+        }
+        Option.None
+    }
+}
+
+priv fn mem_watch_next_impl(
+    state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
+    wid: u64,
+) -> Option<RawWatchEvent> {
+    let ch_opt = clone_watch_channel(state, wid)
+    let .Some(ch) = move ch_opt else { return .None }
+    defer release_watch_channel(move ch)
+    let res: Result<RawWatchEvent, std.sync.ChannelClosed> = ch.with { c =>
+        try c.recv()
+    }
+    match res {
+        .Ok(ev) => .Some(move ev)
+        .Err(_) => .None
+    }
+}
+
+priv fn mem_watch_try_next_impl(
+    state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
+    wid: u64,
+) -> Option<RawWatchEvent> {
+    let ch_opt = clone_watch_channel(state, wid)
+    let .Some(ch) = move ch_opt else { return .None }
+    defer release_watch_channel(move ch)
+    let res: Result<RawWatchEvent, std.sync.TryRecvError> = ch.with { c =>
+        c.try_recv()
+    }
+    match res {
+        .Ok(ev) => .Some(move ev)
+        .Err(_) => .None
+    }
+}
+
+priv fn mem_watch_close_impl(
+    state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
+    wid: u64,
+) {
+    state.with_mutex { mut st =>
+        for i in 0..st.watchers.len() {
+            let is_match = match st.watchers[i] {
+                .Some(sub) => sub.id == wid
+                .None => false
+            }
+            if is_match {
+                let removed = std.mem.replace(mut st.watchers[i], .None)
+                drop_watch_sub(move removed)
+                return
+            }
+        }
+    }
+}
+
+/// Authoritative in-memory Kubernetes `Api` layer backed by `cluster` (`caps: []`).
+pub layer Api.Memory(cluster: MemoryCluster): Api {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error } {
+        let res: Result<str, Error> = cluster.state.with_mutex { mut st =>
+            try mem_get_locked(mut st, gvr, ns, name)
+        }
+        res?
+    }
+
+    fn list(gvr: marrow.core.Gvr, ns: str, opts: ListOptions) -> RawList fails { Error } {
+        let res: Result<RawList, Error> = cluster.state.with_mutex { mut st =>
+            try mem_list_locked(mut st, gvr, ns, opts)
+        }
+        res?
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { Error } {
+        let res: Result<str, Error> = cluster.state.with_mutex { mut st =>
+            try mem_create_locked(mut st, gvr, ns, body, true)
+        }
+        res?
+    }
+
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        let res: Result<str, Error> = cluster.state.with_mutex { mut st =>
+            try mem_update_locked(mut st, gvr, ns, name, body)
+        }
+        res?
+    }
+
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        let res: Result<str, Error> = cluster.state.with_mutex { mut st =>
+            try mem_patch_locked(mut st, gvr, ns, name, patch_type, body)
+        }
+        res?
+    }
+
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        let res: Result<str, Error> = cluster.state.with_mutex { mut st =>
+            try mem_patch_status_locked(mut st, gvr, ns, name, patch_type, body)
+        }
+        res?
+    }
+
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        let res: Result<str, Error> = cluster.state.with_mutex { mut st =>
+            try mem_update_status_locked(mut st, gvr, ns, name, body)
+        }
+        res?
+    }
+
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, opts: marrow.core.ApplyOptions, body: str) -> str fails { Error } {
+        let res: Result<str, Error> = cluster.state.with_mutex { mut st =>
+            try mem_apply_locked(mut st, gvr, ns, name, opts, body)
+        }
+        res?
+    }
+
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, opts: DeleteOptions) -> () fails { Error } {
+        let res: Result<(), Error> = cluster.state.with_mutex { mut st =>
+            try mem_delete_locked(mut st, gvr, ns, name, opts)
+        }
+        res?
+    }
+
+    fn watch(gvr: marrow.core.Gvr, ns: str, opts: WatchOptions) -> WatchHandle fails { Error } {
+        let res: Result<WatchHandle, Error> = cluster.state.with_mutex { mut st =>
+            try mem_watch_locked(mut st, gvr, ns, opts)
+        }
+        res?
+    }
+
+    fn watch_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        mem_watch_next_impl(cluster.state, id)
+    }
+
+    fn watch_try_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        mem_watch_try_next_impl(cluster.state, id)
+    }
+
+    fn watch_close(id: u64) {
+        mem_watch_close_impl(cluster.state, id)
+    }
+}

@@ -1,0 +1,89 @@
+namespace marrow.core
+
+test "ConditionStatus helpers and JSON wire values" {
+    assert ConditionStatus.from_bool(true) == .True
+    assert ConditionStatus.from_bool(false) == .False
+    assert ConditionStatus.True.is_true()
+    assert !ConditionStatus.False.is_true()
+    assert !ConditionStatus.Unknown.is_true()
+
+    assert ConditionStatus.True.as_str() == "True"
+    assert ConditionStatus.False.as_str() == "False"
+    assert ConditionStatus.Unknown.as_str() == "Unknown"
+
+    assert ConditionStatus.parse("True")? == .True
+    assert ConditionStatus.parse("False")? == .False
+    assert ConditionStatus.parse("Unknown")? == .Unknown
+    assert (try ConditionStatus.parse("Yes")).is_err()
+
+    assert std.json.encode(ConditionStatus.True) == "\"True\""
+    assert std.json.encode(ConditionStatus.False) == "\"False\""
+    assert std.json.encode(ConditionStatus.Unknown) == "\"Unknown\""
+    assert std.json.decode<ConditionStatus>("\"Unknown\"")? == .Unknown
+}
+
+test "Condition JSON wire round-trip and omit_empty" {
+    let c = Condition.ready(3, "Reconciled", "All pods running", "2026-01-15T12:00:00Z")
+    let json = std.json.encode(c)
+    assert json == "{\"type\":\"Ready\",\"status\":\"True\",\"observedGeneration\":3,\"lastTransitionTime\":\"2026-01-15T12:00:00Z\",\"reason\":\"Reconciled\",\"message\":\"All pods running\"}"
+    let decoded = std.json.decode<Condition>(json)?
+    assert decoded == c
+
+    let minimal = Condition.new("Synced", .Unknown, "", "", "")
+    assert std.json.encode(minimal) == "{\"type\":\"Synced\",\"status\":\"Unknown\"}"
+    let decoded_min = std.json.decode<Condition>("{\"type\":\"Synced\",\"status\":\"Unknown\",\"extraField\":42}")?
+    assert decoded_min == minimal
+}
+
+test "AC-104 upsert_condition transition time preservation and no-op detection" {
+    let conds: Vec<Condition> = []
+
+    // (a) Insert sets lastTransitionTime and returns true.
+    let inserted = upsert_condition(
+        mut conds,
+        Condition.not_ready(1, "Progressing", "Waiting for job", "2026-01-15T10:00:00Z"),
+    )
+    assert inserted
+    assert conds.len() == 1
+    assert !is_condition_true(conds, "Ready")
+    let .Some(c1) = find_condition(conds, "Ready") else { assert false }
+    assert c1.last_transition_time == "2026-01-15T10:00:00Z"
+
+    // (b) Same-status update preserves lastTransitionTime even when next supplies a newer timestamp.
+    let updated_same_status = upsert_condition(
+        mut conds,
+        Condition.not_ready(2, "StillProgressing", "2/3 pods ready", "2026-01-15T10:05:00Z"),
+    )
+    assert updated_same_status
+    let .Some(c2) = find_condition(conds, "Ready") else { assert false }
+    assert c2.status == .False
+    assert c2.observed_generation == 2
+    assert c2.reason == "StillProgressing"
+    assert c2.last_transition_time == "2026-01-15T10:00:00Z"
+
+    // (d) Identical re-upsert returns false (no-op) even with a newer timestamp when status is unchanged.
+    let noop = upsert_condition(
+        mut conds,
+        Condition.not_ready(2, "StillProgressing", "2/3 pods ready", "2026-01-15T10:09:00Z"),
+    )
+    assert !noop
+
+    // (c) Status flip updates lastTransitionTime and returns true.
+    let flipped = upsert_condition(
+        mut conds,
+        Condition.ready(2, "Available", "All pods ready", "2026-01-15T10:10:00Z"),
+    )
+    assert flipped
+    assert is_condition_true(conds, "Ready")
+    let .Some(c3) = find_condition(conds, "Ready") else { assert false }
+    assert c3.last_transition_time == "2026-01-15T10:10:00Z"
+
+    // Degraded + remove_condition
+    assert upsert_condition(mut conds, Condition.degraded(2, "DiskPressure", "Low disk", "2026-01-15T10:11:00Z"))
+    assert conds.len() == 2
+    assert is_condition_true(conds, "Degraded")
+    assert remove_condition(mut conds, "Degraded")
+    assert !remove_condition(mut conds, "Degraded")
+    assert conds.len() == 1
+    assert find_condition(conds, "Degraded") is .None
+}

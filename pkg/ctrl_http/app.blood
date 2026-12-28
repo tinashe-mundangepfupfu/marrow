@@ -1,0 +1,992 @@
+namespace marrow.ctrl.http
+
+priv const DEFAULT_SERVER_URL: str = "http://127.0.0.1:8001"
+priv const DEFAULT_LIST_PAGE_SIZE: u64 = 500u64
+priv const WATCH_TIMEOUT_SECS: u64 = 60u64
+priv const SIGNAL_POLL_NS: u64 = 50_000_000u64
+priv const CANCEL_POLL_NS: u64 = 20_000_000u64
+priv const SYNC_POLL_NS: u64 = 10_000_000u64
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// High-level runtime configuration for a Marrow Kubernetes operator binary.
+///
+/// Wires cluster discovery, optional read-through/write-through `RawCache` + `ApiCached`,
+/// optional client-side `ApiRateLimit`, Prometheus `ApiMetrics` + OS `process_*` metrics,
+/// `/healthz` + `/readyz` + `/metrics` probe serving, optional `LeaseGuard` leader election,
+/// smart filtered periodic resync, and graceful `SIGINT`/`SIGTERM` shutdown.
+@derive(std.Eq, std.Show)
+pub struct OperatorConfig {
+    /// Operator name used in logs, metrics, event recording, and default lease naming.
+    pub name: str = "marrow-operator",
+    /// Optional explicit Kubernetes API server URL overriding kubeconfig and in-cluster discovery.
+    pub server: Option<str> = .None,
+    /// Namespace to watch (`""` watches all namespaces).
+    pub ns: str = "",
+    /// TCP bind address for `/healthz`, `/readyz`, and `/metrics` HTTP probes.
+    pub probe_addr: str = "127.0.0.1:8081",
+    /// Number of concurrent reconcile worker tasks (minimum `1`).
+    pub concurrency: u64 = 2u64,
+    /// Periodic resync interval in seconds (`0` disables periodic re-enqueue).
+    pub resync_secs: u64 = 0u64,
+    /// Client-side sustained API rate limit in queries per second (`0` disables rate limiting).
+    pub api_qps: u64 = 0u64,
+    /// Client-side API rate-limit burst token capacity.
+    pub api_burst: u64 = 30u64,
+    /// When `true`, populates `marrow.ctrl.RawCache` from informers for zero-API-read steady state.
+    pub enable_cache: bool = true,
+    /// When `true`, appends OS `process_*` Prometheus gauges to `/metrics`.
+    pub include_process_metrics: bool = true,
+    /// When `true`, enables `coordination.k8s.io/v1` `Lease` leader election via `run_managed`.
+    pub leader_elect: bool = false,
+    /// Namespace holding the leader-election `Lease` object.
+    pub lease_ns: str = "default",
+    /// Name of the leader-election `Lease` object (defaults to `"${name}-leader"` when empty).
+    pub lease_name: str = "",
+    /// Holder identity written to the `Lease` (defaults to `$POD_NAME`, `$HOSTNAME`, or a unique id).
+    pub holder_id: str = "",
+}
+
+impl std.Default for OperatorConfig {
+    fn default() -> OperatorConfig {
+        OperatorConfig {
+            name: "marrow-operator",
+            server: .None,
+            ns: "",
+            probe_addr: "127.0.0.1:8081",
+            concurrency: 2u64,
+            resync_secs: 0u64,
+            api_qps: 0u64,
+            api_burst: 30u64,
+            enable_cache: true,
+            include_process_metrics: true,
+            leader_elect: false,
+            lease_ns: "default",
+            lease_name: "",
+            holder_id: "",
+        }
+    }
+}
+
+/// Returns the default `OperatorConfig`.
+pub fn OperatorConfig.default() -> OperatorConfig {
+    std.Default.default()
+}
+
+/// Constructs an `OperatorConfig` named `name` with production defaults (caching and process
+/// metrics enabled, concurrency `2`, probe server on `127.0.0.1:8081`).
+pub fn OperatorConfig.new(name: str) -> OperatorConfig {
+    let config = OperatorConfig.default()
+    config.name = name.clone()
+    config
+}
+
+/// Sets an explicit Kubernetes API server URL on `config`, overriding automatic kubeconfig and
+/// in-cluster discovery when `.Some(url)` is non-empty.
+pub fn OperatorConfig.with_server(
+    move config: OperatorConfig,
+    server: Option<str>,
+) -> OperatorConfig {
+    config.server = server.clone()
+    config
+}
+
+/// Restricts informer list/watch operations on `config` to namespace `ns` (`""` watches all).
+pub fn OperatorConfig.with_ns(move config: OperatorConfig, ns: str) -> OperatorConfig {
+    config.ns = ns.clone()
+    config
+}
+
+/// Sets the HTTP bind address for `/healthz`, `/readyz`, and `/metrics` on `config`.
+pub fn OperatorConfig.with_probe_addr(
+    move config: OperatorConfig,
+    probe_addr: str,
+) -> OperatorConfig {
+    config.probe_addr = probe_addr.clone()
+    config
+}
+
+/// Sets the controller reconcile worker concurrency (minimum `1`) on `config`.
+pub fn OperatorConfig.with_concurrency(
+    move config: OperatorConfig,
+    concurrency: u64,
+) -> OperatorConfig {
+    config.concurrency = if concurrency == 0u64 { 1u64 } else { concurrency }
+    config
+}
+
+/// Sets the optional periodic resync interval in seconds on `config` (`0` disables resync).
+pub fn OperatorConfig.with_resync_secs(
+    move config: OperatorConfig,
+    resync_secs: u64,
+) -> OperatorConfig {
+    config.resync_secs = resync_secs
+    config
+}
+
+/// Configures optional client-side API rate limiting (`qps`, `burst`) on `config` (`qps == 0`
+/// disables throttling).
+pub fn OperatorConfig.with_rate_limit(
+    move config: OperatorConfig,
+    qps: u64,
+    burst: u64,
+) -> OperatorConfig {
+    config.api_qps = qps
+    config.api_burst = burst
+    config
+}
+
+/// Enables or disables read-through/write-through `RawCache` + `ApiCached` caching on `config`.
+pub fn OperatorConfig.with_cache(move config: OperatorConfig, enabled: bool) -> OperatorConfig {
+    config.enable_cache = enabled
+    config
+}
+
+/// Enables or disables OS `process_*` Prometheus gauges on `/metrics`.
+pub fn OperatorConfig.with_process_metrics(
+    move config: OperatorConfig,
+    enabled: bool,
+) -> OperatorConfig {
+    config.include_process_metrics = enabled
+    config
+}
+
+/// Enables `coordination.k8s.io/v1` `Lease` leader election on `config`.
+pub fn OperatorConfig.with_leader_elect(
+    move config: OperatorConfig,
+    lease_ns: str,
+    lease_name: str,
+    holder_id: str,
+) -> OperatorConfig {
+    config.leader_elect = true
+    config.lease_ns = lease_ns.clone()
+    config.lease_name = lease_name.clone()
+    config.holder_id = holder_id.clone()
+    config
+}
+
+/// Resolves the Kubernetes `ClusterConfig` for `config`:
+/// 1. Uses `config.server` when `.Some(url)` is non-empty after trimming.
+/// 2. Falls back to `marrow.kube.http.load_auto(.None)` (`KUBECONFIG`, `~/.kube/config`, or
+///    in-cluster service account).
+/// 3. Defaults to `"http://127.0.0.1:8001"` when no cluster configuration is present.
+pub fn resolve_cluster_config(
+    config: OperatorConfig,
+) -> marrow.kube.ClusterConfig needs { std.sys.Env, std.sys.Fs } {
+    if config.server is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return marrow.kube.ClusterConfig.new(trimmed)
+        }
+    }
+    let auto_res = try marrow.kube.http.load_auto(.None)
+    match auto_res {
+        .Ok(cluster_cfg) => cluster_cfg
+        .Err(_) => marrow.kube.ClusterConfig.new(DEFAULT_SERVER_URL)
+    }
+}
+
+/// Managed operator runtime handle owning shared probe, Prometheus metrics, API rate-limiter,
+/// and raw JSON cache handles for live operator binaries.
+///
+/// Must be explicitly closed via `OperatorRuntime.close(move runtime)`.
+pub struct OperatorRuntime {
+    priv cfg: OperatorConfig,
+    priv cluster_cfg: marrow.kube.ClusterConfig,
+    priv probes: marrow.ctrl.ProbeRegistry,
+    priv metrics: marrow.ctrl.MetricsRegistry,
+    priv limiter: marrow.ctrl.ApiRateLimiter,
+    priv raw_cache: marrow.ctrl.RawCache,
+}
+
+/// Constructs an `OperatorRuntime` from `config`, resolving cluster configuration and initializing
+/// shared liveness/readiness probes, Prometheus metrics, rate limiter, and raw JSON cache.
+pub fn OperatorRuntime.new(
+    config: OperatorConfig,
+) -> OperatorRuntime needs { std.sys.Env, std.sys.Fs } {
+    let cluster_cfg = resolve_cluster_config(config)
+    let probes = marrow.ctrl.ProbeRegistry.new()
+    probes.register_liveness("manager", true)
+    probes.register_readiness("informers", false)
+    let metrics = marrow.ctrl.MetricsRegistry.new()
+    let limiter = marrow.ctrl.ApiRateLimiter.new(
+        marrow.ctrl.ApiRateLimitConfig.new(config.api_qps, config.api_burst),
+    )
+    let raw_cache = marrow.ctrl.RawCache.new()
+    OperatorRuntime {
+        cfg: config.clone(),
+        cluster_cfg: move cluster_cfg,
+        probes: move probes,
+        metrics: move metrics,
+        limiter: move limiter,
+        raw_cache: move raw_cache,
+    }
+}
+
+/// Returns a clone of the `OperatorConfig` stored in `runtime`.
+pub fn OperatorRuntime.config(runtime: OperatorRuntime) -> OperatorConfig {
+    runtime.cfg.clone()
+}
+
+/// Returns a clone of the resolved `marrow.kube.ClusterConfig` stored in `runtime`.
+pub fn OperatorRuntime.cluster_config(runtime: OperatorRuntime) -> marrow.kube.ClusterConfig {
+    runtime.cluster_cfg.clone()
+}
+
+/// Returns a shared `marrow.ctrl.MetricsRegistry` handle owned by `runtime` (close via
+/// `marrow.ctrl.MetricsRegistry.close(move m)`).
+pub fn OperatorRuntime.metrics(runtime: OperatorRuntime) -> marrow.ctrl.MetricsRegistry {
+    runtime.metrics.share()
+}
+
+/// Returns a shared `marrow.ctrl.ApiRateLimiter` handle owned by `runtime` (close via
+/// `marrow.ctrl.ApiRateLimiter.close(move l)`).
+pub fn OperatorRuntime.limiter(runtime: OperatorRuntime) -> marrow.ctrl.ApiRateLimiter {
+    runtime.limiter.share()
+}
+
+/// Returns a shared `marrow.ctrl.RawCache` handle owned by `runtime` (close via
+/// `marrow.ctrl.RawCache.close(move c)`).
+pub fn OperatorRuntime.raw_cache(runtime: OperatorRuntime) -> marrow.ctrl.RawCache {
+    runtime.raw_cache.share()
+}
+
+/// Releases all linear probe, metrics, rate-limiter, and cache handles owned by `runtime`.
+pub fn OperatorRuntime.close(move runtime: OperatorRuntime) {
+    let OperatorRuntime { cfg: _, cluster_cfg: _, probes, metrics, limiter, raw_cache } = move runtime
+    marrow.ctrl.ProbeRegistry.close(move probes)
+    marrow.ctrl.MetricsRegistry.close(move metrics)
+    marrow.ctrl.ApiRateLimiter.close(move limiter)
+    marrow.ctrl.RawCache.close(move raw_cache)
+}
+
+priv fn resolve_holder_identity(config: OperatorConfig) -> str needs { std.sys.Env } {
+    let explicit = config.holder_id.trim()
+    if !explicit.is_empty() {
+        return explicit
+    }
+    if std.sys.Env.var("POD_NAME") is .Some(pod) {
+        let trimmed = pod.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("HOSTNAME") is .Some(host) {
+        let trimmed = host.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "${config.name}-${std.sync.next_unique_id()}"
+}
+
+priv fn build_manager_config(config: OperatorConfig) -> marrow.ctrl.ManagerConfig needs { std.sys.Env } {
+    let mgr_cfg = marrow.ctrl.ManagerConfig.new(config.name)
+    if config.leader_elect {
+        let lease_ns = if !config.lease_ns.trim().is_empty() {
+            config.lease_ns.trim()
+        } else if !config.ns.trim().is_empty() {
+            config.ns.trim()
+        } else {
+            "default"
+        }
+        let lease_name = if !config.lease_name.trim().is_empty() {
+            config.lease_name.trim()
+        } else {
+            "${config.name}-leader"
+        }
+        let holder = resolve_holder_identity(config)
+        let lease_cfg = marrow.ctrl.LeaseConfig.new(lease_ns, lease_name, holder)
+        mgr_cfg = mgr_cfg.with_leader_election(lease_cfg)
+    }
+    mgr_cfg
+}
+
+priv fn close_signal_watcher(
+    name: str,
+    move watcher: std.sys.SignalWatcher,
+) needs { std.sys.Signals, std.sys.Stdio } {
+    std.sys.Signals.close(move watcher) catch {
+        err => std.sys.Stdio.eprintln("${name}: warning: failed to close signal watcher: ${err.kind.message()}")
+    }
+}
+
+priv fn run_smart_resync_loop<
+    T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable,
+>(
+    reader: marrow.ctrl.StoreReader<T>,
+    queue: marrow.ctrl.WorkQueue<marrow.core.NamespacedName>,
+    resync_secs: u64,
+    should_resync: fn(T) -> bool,
+    cancel: std.tasks.CancelToken,
+) needs { std.tasks.Tasks } {
+    if resync_secs == 0u64 {
+        cancel.wait()
+        return
+    }
+    let resync_ns = resync_secs * NS_PER_SEC
+    while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+        if cancel.wait_timeout(resync_ns) {
+            break
+        }
+        if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+            break
+        }
+        let items = reader.list()
+        for i in 0..items.len() {
+            if should_resync(items[i]) {
+                queue.add(marrow.kube.Resource.meta(items[i]).key())
+            }
+        }
+    }
+}
+
+priv fn run_controller_single<
+    T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    mgr_cfg: marrow.ctrl.ManagerConfig,
+    runtime: OperatorRuntime,
+    should_resync: fn(T) -> bool,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+    cancel: std.tasks.CancelToken,
+) needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { marrow.ctrl.Error } {
+    let cfg = runtime.cfg
+    let server_url = runtime.cluster_cfg.server_url
+    let run_err: Option<marrow.ctrl.Error> = .None
+
+    let _outcome = marrow.ctrl.run_managed(mgr_cfg, probes, cancel) { workload_cancel =>
+        let inner_src = std.tasks.CancelSource.new()
+        defer inner_src.close()
+        let inner_tok = inner_src.token()
+
+        let ctrl_cfg = marrow.ctrl.ControllerConfig.new(cfg.name)
+            .with_concurrency(cfg.concurrency)
+            .with_reconcile_timeout(std.time.seconds(30))
+        let ctrl = marrow.ctrl.Controller.new<T>(ctrl_cfg)
+            .with_metrics(metrics)
+        defer marrow.ctrl.Controller.close(move ctrl)
+
+        let primary_reader = marrow.ctrl.StoreReader.new<T>()
+        defer marrow.ctrl.StoreReader.close(move primary_reader)
+        let primary_synced = std.sync.Atomic.new<bool>(false)
+        let primary_failed = std.sync.Atomic.new<bool>(false)
+        let watch_ns = cfg.ns.clone()
+        let enable_cache = cfg.enable_cache
+
+        let primary_err: Option<marrow.ctrl.Error> = scope {
+            let cancel_fwd = fork {
+                let s = inner_src.share()
+                defer s.close()
+                while !inner_tok.is_cancelled() && !std.tasks.scope_cancelled() {
+                    if workload_cancel.wait_timeout(CANCEL_POLL_NS) {
+                        s.cancel()
+                        break
+                    }
+                }
+            }
+
+            let primary_watch = fork {
+                let s = inner_src.share()
+                defer s.close()
+                let q_primary = ctrl.queue()
+                defer marrow.ctrl.WorkQueue.close(move q_primary)
+                let store = marrow.ctrl.Store.from_reader<T>(primary_reader)
+                let ref_cfg = marrow.ctrl.ReflectorConfig.new()
+                    .with_ns(watch_ns)
+                    .with_page_size(DEFAULT_LIST_PAGE_SIZE)
+                ref_cfg.watch_timeout_seconds = .Some(WATCH_TIMEOUT_SECS)
+                let pred = marrow.ctrl.Predicate.generation_changed<T>()
+                    .or(marrow.ctrl.Predicate.deleting<T>())
+                let inf = marrow.ctrl.Informer.new<T>(ref_cfg, move store)
+                    .with_queue(q_primary, move pred)
+                if enable_cache {
+                    inf = inf.with_raw_cache(runtime.raw_cache.share())
+                }
+                defer marrow.ctrl.Informer.close(move inf)
+
+                let sync_res = try inf.sync_once()
+                let out: Option<marrow.ctrl.Error> = match sync_res {
+                    .Ok(_) => {
+                        primary_synced.store(true, std.sync.Ordering.SeqCst)
+                        let run_res = try inf.run(inner_tok)
+                        match run_res {
+                            .Ok(_) => .None
+                            .Err(err) => {
+                                if !inner_tok.is_cancelled() {
+                                    primary_failed.store(true, std.sync.Ordering.SeqCst)
+                                    s.cancel()
+                                    .Some(move err)
+                                } else {
+                                    .None
+                                }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        primary_failed.store(true, std.sync.Ordering.SeqCst)
+                        s.cancel()
+                        .Some(move err)
+                    }
+                }
+                out
+            }
+
+            while !primary_synced.load(std.sync.Ordering.SeqCst)
+                && !primary_failed.load(std.sync.Ordering.SeqCst)
+                && !inner_tok.is_cancelled()
+            {
+                let _ = inner_tok.wait_timeout(SYNC_POLL_NS)
+            }
+
+            // Wait for every initial LIST before allowing reconciles to read the shared cache.
+            let workers = fork {
+                ctrl.run_workers(inner_tok)
+            }
+            if primary_synced.load(std.sync.Ordering.SeqCst) && !inner_tok.is_cancelled() {
+                probes.set_ready("informers", true)
+                std.sys.Stdio.eprintln("${cfg.name}: ready server=${server_url} probes=${cfg.probe_addr}")
+                let q_resync = ctrl.queue()
+                defer marrow.ctrl.WorkQueue.close(move q_resync)
+                run_smart_resync_loop<T>(primary_reader, q_resync, cfg.resync_secs, should_resync, inner_tok)
+            }
+
+            probes.set_ready("informers", false)
+            inner_src.cancel()
+            let p_err = primary_watch.join_ok()
+            workers.join_ok()
+            cancel_fwd.join_ok()
+            p_err
+        }
+
+        if primary_err is .Some(err) {
+            run_err = .Some(move err)
+        }
+    }?
+
+    if run_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn run_controller_with_child<
+    T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+    C: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    mgr_cfg: marrow.ctrl.ManagerConfig,
+    runtime: OperatorRuntime,
+    should_resync: fn(T) -> bool,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+    cancel: std.tasks.CancelToken,
+) needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { marrow.ctrl.Error } {
+    let cfg = runtime.cfg
+    let server_url = runtime.cluster_cfg.server_url
+    let run_err: Option<marrow.ctrl.Error> = .None
+    let child_failed = std.sync.Atomic.new<bool>(false)
+
+    let _outcome = marrow.ctrl.run_managed(mgr_cfg, probes, cancel) { workload_cancel =>
+        let inner_src = std.tasks.CancelSource.new()
+        defer inner_src.close()
+        let inner_tok = inner_src.token()
+
+        let ctrl_cfg = marrow.ctrl.ControllerConfig.new(cfg.name)
+            .with_concurrency(cfg.concurrency)
+            .with_reconcile_timeout(std.time.seconds(30))
+        let ctrl = marrow.ctrl.Controller.new<T>(ctrl_cfg)
+            .with_metrics(metrics)
+        defer marrow.ctrl.Controller.close(move ctrl)
+
+        let primary_reader = marrow.ctrl.StoreReader.new<T>()
+        defer marrow.ctrl.StoreReader.close(move primary_reader)
+        let primary_synced = std.sync.Atomic.new<bool>(false)
+        let primary_failed = std.sync.Atomic.new<bool>(false)
+        let child_synced = std.sync.Atomic.new<bool>(false)
+        let enable_cache = cfg.enable_cache
+        let watch_ns = cfg.ns.clone()
+        let op_name = cfg.name.clone()
+
+        let primary_err: Option<marrow.ctrl.Error> = scope {
+            let cancel_fwd = fork {
+                let s = inner_src.share()
+                defer s.close()
+                while !inner_tok.is_cancelled() && !std.tasks.scope_cancelled() {
+                    if workload_cancel.wait_timeout(CANCEL_POLL_NS) {
+                        s.cancel()
+                        break
+                    }
+                }
+            }
+
+            let primary_watch = fork {
+                let s = inner_src.share()
+                defer s.close()
+                let q_primary = ctrl.queue()
+                defer marrow.ctrl.WorkQueue.close(move q_primary)
+                let store = marrow.ctrl.Store.from_reader<T>(primary_reader)
+                let ref_cfg = marrow.ctrl.ReflectorConfig.new()
+                    .with_ns(watch_ns)
+                    .with_page_size(DEFAULT_LIST_PAGE_SIZE)
+                ref_cfg.watch_timeout_seconds = .Some(WATCH_TIMEOUT_SECS)
+                let pred = marrow.ctrl.Predicate.generation_changed<T>()
+                    .or(marrow.ctrl.Predicate.deleting<T>())
+                let inf = marrow.ctrl.Informer.new<T>(ref_cfg, move store)
+                    .with_queue(q_primary, move pred)
+                if enable_cache {
+                    inf = inf.with_raw_cache(runtime.raw_cache.share())
+                }
+                defer marrow.ctrl.Informer.close(move inf)
+
+                let sync_res = try inf.sync_once()
+                let out: Option<marrow.ctrl.Error> = match sync_res {
+                    .Ok(_) => {
+                        primary_synced.store(true, std.sync.Ordering.SeqCst)
+                        let run_res = try inf.run(inner_tok)
+                        match run_res {
+                            .Ok(_) => .None
+                            .Err(err) => {
+                                if !inner_tok.is_cancelled() {
+                                    primary_failed.store(true, std.sync.Ordering.SeqCst)
+                                    s.cancel()
+                                    .Some(move err)
+                                } else {
+                                    .None
+                                }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        primary_failed.store(true, std.sync.Ordering.SeqCst)
+                        s.cancel()
+                        .Some(move err)
+                    }
+                }
+                out
+            }
+
+            let child_watch = fork {
+                let s = inner_src.share()
+                defer s.close()
+                let q_child = ctrl.queue()
+                defer marrow.ctrl.WorkQueue.close(move q_child)
+                let child_store = marrow.ctrl.Store.new<C>()
+                let child_ref_cfg = marrow.ctrl.ReflectorConfig.new()
+                    .with_ns(watch_ns)
+                    .with_page_size(DEFAULT_LIST_PAGE_SIZE)
+                child_ref_cfg.watch_timeout_seconds = .Some(WATCH_TIMEOUT_SECS)
+                let child_inf = marrow.ctrl.Informer.new<C>(child_ref_cfg, move child_store)
+                    .with_owner_target(
+                        q_child,
+                        marrow.kube.Resource.gvk<T>(),
+                        true,
+                        marrow.ctrl.Predicate.always<C>(),
+                    )
+                if enable_cache {
+                    child_inf = child_inf.with_raw_cache(runtime.raw_cache.share())
+                }
+                defer marrow.ctrl.Informer.close(move child_inf)
+
+                let c_sync = try child_inf.sync_once()
+                match c_sync {
+                    .Ok(_) => {
+                        child_synced.store(true, std.sync.Ordering.SeqCst)
+                        let c_run = try child_inf.run(inner_tok)
+                        if c_run is .Err(err) {
+                            if !inner_tok.is_cancelled() {
+                                std.sys.Stdio.eprintln("${op_name}: child informer error: ${std.text.show(err)}")
+                                child_failed.store(true, std.sync.Ordering.SeqCst)
+                                s.cancel()
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("${op_name}: child informer sync failed: ${std.text.show(err)}")
+                        child_failed.store(true, std.sync.Ordering.SeqCst)
+                        s.cancel()
+                    }
+                }
+            }
+
+            while (!primary_synced.load(std.sync.Ordering.SeqCst)
+                || !child_synced.load(std.sync.Ordering.SeqCst))
+                && !primary_failed.load(std.sync.Ordering.SeqCst)
+                && !child_failed.load(std.sync.Ordering.SeqCst)
+                && !inner_tok.is_cancelled()
+            {
+                let _ = inner_tok.wait_timeout(SYNC_POLL_NS)
+            }
+
+            // Wait for every initial LIST before allowing reconciles to read the shared cache.
+            let workers = fork {
+                ctrl.run_workers(inner_tok)
+            }
+            if primary_synced.load(std.sync.Ordering.SeqCst)
+                && child_synced.load(std.sync.Ordering.SeqCst)
+                && !inner_tok.is_cancelled()
+            {
+                probes.set_ready("informers", true)
+                std.sys.Stdio.eprintln("${cfg.name}: ready server=${server_url} probes=${cfg.probe_addr}")
+                let q_resync = ctrl.queue()
+                defer marrow.ctrl.WorkQueue.close(move q_resync)
+                run_smart_resync_loop<T>(primary_reader, q_resync, cfg.resync_secs, should_resync, inner_tok)
+            }
+
+            probes.set_ready("informers", false)
+            inner_src.cancel()
+            let p_err = primary_watch.join_ok()
+            child_watch.join_ok()
+            workers.join_ok()
+            cancel_fwd.join_ok()
+            p_err
+        }
+
+        if primary_err is .Some(err) {
+            run_err = .Some(move err)
+        }
+    }?
+
+    if run_err is .Some(err) {
+        fail err
+    }
+    if child_failed.load(std.sync.Ordering.SeqCst) {
+        fail marrow.ctrl.Error.reconcile("child informer stopped with error")
+    }
+}
+
+priv fn run_probes_and_signals(
+    runtime: OperatorRuntime,
+    run_mgr: (
+        marrow.ctrl.ManagerConfig,
+        marrow.ctrl.ProbeRegistry,
+        marrow.ctrl.MetricsRegistry,
+        std.tasks.CancelToken,
+    ) -> Result<(), marrow.ctrl.Error>,
+) needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { marrow.ctrl.Error } {
+    let cfg = runtime.cfg
+    let root_src = std.tasks.CancelSource.new()
+    defer root_src.close()
+    let root_tok = root_src.token()
+
+    let mgr_done = std.sync.Atomic.new<bool>(false)
+    let sig_ready = std.sync.Atomic.new<bool>(false)
+    let mgr_err: Option<marrow.ctrl.Error> = .None
+
+    let probe_cfg = ProbeServerConfig.new(cfg.probe_addr)
+        .with_process_metrics(cfg.include_process_metrics)
+    let mgr_cfg = build_manager_config(cfg)
+
+    let (sig_err, probe_err): (Option<marrow.ctrl.Error>, Option<marrow.ctrl.Error>) = scope {
+        let probe_task = fork {
+            let p = runtime.probes.share()
+            defer marrow.ctrl.ProbeRegistry.close(move p)
+            let m = runtime.metrics.share()
+            defer marrow.ctrl.MetricsRegistry.close(move m)
+            let cs = root_src.share()
+            defer cs.close()
+            let res = try serve_probes_with_process_metrics(probe_cfg, p, m, root_tok)
+            let out: Option<marrow.ctrl.Error> = match res {
+                .Ok(_) => .None
+                .Err(err) => {
+                    if !root_tok.is_cancelled() {
+                        cs.cancel()
+                        .Some(move err)
+                    } else {
+                        .None
+                    }
+                }
+            }
+            out
+        }
+
+        let signal_task = fork {
+            let cs = root_src.share()
+            defer cs.close()
+            let watcher_res = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
+            let out: Option<marrow.ctrl.Error> = match move watcher_res {
+                .Ok(watcher) => {
+                    defer close_signal_watcher(cfg.name, move watcher)
+                    sig_ready.store(true, std.sync.Ordering.SeqCst)
+                    while !mgr_done.load(std.sync.Ordering.SeqCst) && !root_tok.is_cancelled() {
+                        let sig_opt = std.sys.Signals.wait(watcher, .Some(SIGNAL_POLL_NS)) catch {
+                            std.sys.IoError { kind, .. } => {
+                                std.sys.Stdio.eprintln("${cfg.name}: signal wait warning: ${kind.message()}")
+                                .None
+                            }
+                        }
+                        if sig_opt is .Some(_) {
+                            cs.cancel()
+                            break
+                        }
+                    }
+                    .None
+                }
+                .Err(err) => {
+                    sig_ready.store(true, std.sync.Ordering.SeqCst)
+                    cs.cancel()
+                    .Some(marrow.ctrl.Error.invalid_config(
+                        "signals",
+                        "failed to register signal watcher: ${err.kind.message()}",
+                        "ensure the runtime supports SIGINT and SIGTERM signal watchers",
+                    ))
+                }
+            }
+            out
+        }
+
+        while !sig_ready.load(std.sync.Ordering.SeqCst) && !root_tok.is_cancelled() {
+            let _ = root_tok.wait_timeout(SYNC_POLL_NS)
+        }
+
+        if !root_tok.is_cancelled() {
+            let p_mgr = runtime.probes.share()
+            defer marrow.ctrl.ProbeRegistry.close(move p_mgr)
+            let m_mgr = runtime.metrics.share()
+            defer marrow.ctrl.MetricsRegistry.close(move m_mgr)
+            let res = run_mgr(mgr_cfg, p_mgr, m_mgr, root_tok)
+            if res is .Err(err) {
+                mgr_err = .Some(move err)
+            }
+        }
+        mgr_done.store(true, std.sync.Ordering.SeqCst)
+        root_src.cancel()
+
+        let s_err = signal_task.join_ok()
+        let p_err = probe_task.join_ok()
+        (move s_err, move p_err)
+    }
+
+    if sig_err is .Some(err) {
+        fail err
+    }
+    if mgr_err is .Some(err) {
+        fail err
+    }
+    if probe_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Runs a production single-resource operator using an initialized `OperatorRuntime` and the
+/// caller's ambient `marrow.kube.Api` and `marrow.ctrl.ReconcileHandler` stack.
+///
+/// Use this alongside `OperatorRuntime.new(config)` when your `ReconcileHandler` layer depends on
+/// `marrow.kube.Api` and `marrow.ctrl.EventRecorder` so both the handler and runtime share the
+/// exact same `ApiCached` (`RawCache`), `ApiRateLimit`, and `ApiMetrics` instances.
+pub fn run_runtime<
+    T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    runtime: OperatorRuntime,
+    should_resync: fn(T) -> bool,
+) -> () needs {
+    marrow.kube.Api,
+    marrow.ctrl.ReconcileHandler,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { marrow.ctrl.Error } {
+    run_probes_and_signals(runtime) { mgr_cfg, p, m, cancel =>
+        try run_controller_single<T>(mgr_cfg, runtime, should_resync, p, m, cancel)
+    }?
+}
+
+/// Runs a production parent-and-owned-child operator using an initialized `OperatorRuntime` and
+/// the caller's ambient `marrow.kube.Api` and `marrow.ctrl.ReconcileHandler` stack.
+///
+/// Wires `Informer<T>`, child `Informer<C>` with `.with_owner_target(T.gvk(), true)` (both
+/// populating `runtime.raw_cache()` when `enable_cache` is `true`), `Controller<T>`, smart
+/// filtered resync via `should_resync`, `/healthz` + `/readyz` + `/metrics` with OS `process_*`
+/// gauges, optional `LeaseGuard` leader election, and graceful `SIGINT`/`SIGTERM` shutdown.
+pub fn run_runtime_with_child<
+    T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+    C: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    runtime: OperatorRuntime,
+    should_resync: fn(T) -> bool,
+) -> () needs {
+    marrow.kube.Api,
+    marrow.ctrl.ReconcileHandler,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { marrow.ctrl.Error } {
+    run_probes_and_signals(runtime) { mgr_cfg, p, m, cancel =>
+        try run_controller_with_child<T, C>(mgr_cfg, runtime, should_resync, p, m, cancel)
+    }?
+}
+
+/// Runs a complete production single-resource operator for `T`, wiring `BloodHttp`, `Api.Live`,
+/// `ApiMetrics`, optional `ApiRateLimit` (when `config.api_qps > 0`), optional `ApiCached`
+/// (when `config.enable_cache` is `true`), `EventRecorder.Live`, `Informer<T>`, `Controller<T>`,
+/// `/healthz` + `/readyz` + `/metrics` with `process_*` gauges, optional leader election, and
+/// graceful `SIGINT`/`SIGTERM` shutdown.
+pub fn run_operator<
+    T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    config: OperatorConfig,
+    should_resync: fn(T) -> bool,
+) -> () needs {
+    marrow.ctrl.ReconcileHandler,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { marrow.ctrl.Error } {
+    let runtime = OperatorRuntime.new(config)
+    defer OperatorRuntime.close(move runtime)
+    let api_metrics = runtime.metrics()
+    defer marrow.ctrl.MetricsRegistry.close(move api_metrics)
+    let api_limiter = runtime.limiter()
+    defer marrow.ctrl.ApiRateLimiter.close(move api_limiter)
+    let api_cache = runtime.raw_cache()
+    defer marrow.ctrl.RawCache.close(move api_cache)
+
+    let run_res: Result<(), marrow.ctrl.Error> = provide {
+        marrow.kube.http.BloodHttp(runtime.cluster_config()),
+    } {
+        try {
+            provide {
+                marrow.kube.Api.Live,
+                marrow.ctrl.ApiMetrics(api_metrics),
+            } {
+                if config.api_qps > 0u64 && config.enable_cache {
+                    provide {
+                        marrow.ctrl.ApiRateLimit(api_limiter),
+                        marrow.ctrl.ApiCached(api_cache),
+                        marrow.ctrl.EventRecorder.Live(config.name),
+                    } {
+                        run_runtime<T>(runtime, should_resync)?
+                    }
+                } else if config.api_qps > 0u64 {
+                    provide {
+                        marrow.ctrl.ApiRateLimit(api_limiter),
+                        marrow.ctrl.EventRecorder.Live(config.name),
+                    } {
+                        run_runtime<T>(runtime, should_resync)?
+                    }
+                } else if config.enable_cache {
+                    provide {
+                        marrow.ctrl.ApiCached(api_cache),
+                        marrow.ctrl.EventRecorder.Live(config.name),
+                    } {
+                        run_runtime<T>(runtime, should_resync)?
+                    }
+                } else {
+                    provide { marrow.ctrl.EventRecorder.Live(config.name) } {
+                        run_runtime<T>(runtime, should_resync)?
+                    }
+                }
+            }
+        }
+    } catch {
+        err => fail marrow.ctrl.Error.from_api(marrow.kube.Error.Transport(err))
+    }
+    run_res?
+}
+
+/// Runs a complete production parent (`T`) + owned child (`C`) operator, wiring `BloodHttp`,
+/// `Api.Live`, `ApiMetrics`, optional `ApiRateLimit` (when `config.api_qps > 0`), optional
+/// `ApiCached` (when `config.enable_cache` is `true`), `EventRecorder.Live`, `Informer<T>`,
+/// child `Informer<C>` with `.with_owner_target(T.gvk(), true)`, `Controller<T>`, smart filtered
+/// resync via `should_resync`, `/healthz` + `/readyz` + `/metrics` with `process_*` gauges,
+/// optional leader election, and graceful `SIGINT`/`SIGTERM` shutdown.
+pub fn run_operator_with_child<
+    T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+    C: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    config: OperatorConfig,
+    should_resync: fn(T) -> bool,
+) -> () needs {
+    marrow.ctrl.ReconcileHandler,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { marrow.ctrl.Error } {
+    let runtime = OperatorRuntime.new(config)
+    defer OperatorRuntime.close(move runtime)
+    let api_metrics = runtime.metrics()
+    defer marrow.ctrl.MetricsRegistry.close(move api_metrics)
+    let api_limiter = runtime.limiter()
+    defer marrow.ctrl.ApiRateLimiter.close(move api_limiter)
+    let api_cache = runtime.raw_cache()
+    defer marrow.ctrl.RawCache.close(move api_cache)
+
+    let run_res: Result<(), marrow.ctrl.Error> = provide {
+        marrow.kube.http.BloodHttp(runtime.cluster_config()),
+    } {
+        try {
+            provide {
+                marrow.kube.Api.Live,
+                marrow.ctrl.ApiMetrics(api_metrics),
+            } {
+                if config.api_qps > 0u64 && config.enable_cache {
+                    provide {
+                        marrow.ctrl.ApiRateLimit(api_limiter),
+                        marrow.ctrl.ApiCached(api_cache),
+                        marrow.ctrl.EventRecorder.Live(config.name),
+                    } {
+                        run_runtime_with_child<T, C>(runtime, should_resync)?
+                    }
+                } else if config.api_qps > 0u64 {
+                    provide {
+                        marrow.ctrl.ApiRateLimit(api_limiter),
+                        marrow.ctrl.EventRecorder.Live(config.name),
+                    } {
+                        run_runtime_with_child<T, C>(runtime, should_resync)?
+                    }
+                } else if config.enable_cache {
+                    provide {
+                        marrow.ctrl.ApiCached(api_cache),
+                        marrow.ctrl.EventRecorder.Live(config.name),
+                    } {
+                        run_runtime_with_child<T, C>(runtime, should_resync)?
+                    }
+                } else {
+                    provide { marrow.ctrl.EventRecorder.Live(config.name) } {
+                        run_runtime_with_child<T, C>(runtime, should_resync)?
+                    }
+                }
+            }
+        }
+    } catch {
+        err => fail marrow.ctrl.Error.from_api(marrow.kube.Error.Transport(err))
+    }
+    run_res?
+}

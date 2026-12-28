@@ -1,0 +1,212 @@
+namespace marrow.ctrl
+
+/// Primary structured error returned by `marrow.ctrl` controller runtime operations.
+@derive(std.Eq)
+pub enum Error {
+    /// Underlying Kubernetes API error from `marrow.kube`.
+    Api(marrow.kube.Error),
+    /// A reconcile invocation exceeded its configured `reconcile_timeout`.
+    Timeout {
+        /// Controller name whose reconcile timed out.
+        controller: str,
+        /// Object key being reconciled when the timeout fired.
+        key: marrow.core.NamespacedName,
+        /// Elapsed time in milliseconds before cancellation.
+        elapsed_ms: u64,
+    },
+    /// `run_until_quiescent` exceeded `max_steps` without draining the workqueue.
+    DidNotConverge {
+        /// Controller name that failed to converge.
+        controller: str,
+        /// Maximum number of steps allowed by the caller.
+        max_steps: u64,
+        /// Most recently reconciled key before aborting.
+        last_key: marrow.core.NamespacedName,
+    },
+    /// Leadership of a coordination `Lease` was lost or could not be renewed.
+    LeaseLost {
+        /// Lease object name.
+        name: str,
+        /// Identity of this controller instance.
+        holder: str,
+        /// Human-readable reason leadership was lost.
+        detail: str,
+    },
+    /// Invalid or malformed `Lease` configuration or wire payload.
+    LeaseInvalid {
+        /// Field name that failed validation.
+        field: str,
+        /// Human-readable validation detail.
+        detail: str,
+    },
+    /// Attempted an operation on a `WorkQueue` that has already shut down.
+    QueueShutDown,
+    /// Domain error returned by a user reconciler's `apply` or `cleanup` hook.
+    Reconcile {
+        /// Human-readable failure description.
+        message: str,
+        /// Whether the runtime should requeue with backoff (`true`) or treat as terminal (`false`).
+        retryable: bool,
+    },
+    /// JSON or payload decoding failure inside the controller runtime.
+    Decode {
+        /// Operation or field context where decoding failed.
+        context: str,
+        /// Underlying parser diagnostic detail.
+        detail: str,
+    },
+    /// Invalid controller, informer, or rate-limiter configuration.
+    InvalidConfig {
+        /// Name of the invalid configuration field.
+        field: str,
+        /// Description of what is invalid.
+        message: str,
+        /// Actionable remediation hint.
+        hint: str,
+    },
+}
+
+/// Wraps a `marrow.kube.Error` as a `marrow.ctrl.Error.Api`.
+pub fn Error.from_api(err: marrow.kube.Error) -> Error {
+    Error.Api(err.clone())
+}
+
+/// Constructs a retryable `Error.Reconcile` with `message`.
+pub fn Error.reconcile(message: str) -> Error {
+    Error.Reconcile { message: message.clone(), retryable: true }
+}
+
+/// Constructs a non-retryable (terminal) `Error.Reconcile` with `message`.
+pub fn Error.permanent(message: str) -> Error {
+    Error.Reconcile { message: message.clone(), retryable: false }
+}
+
+/// Constructs an `Error.Decode` with `context` and `detail`.
+pub fn Error.decode(context: str, detail: str) -> Error {
+    Error.Decode { context: context.clone(), detail: detail.clone() }
+}
+
+/// Constructs an `Error.InvalidConfig` with `field`, `message`, and remediation `hint`.
+pub fn Error.invalid_config(field: str, message: str, hint: str) -> Error {
+    Error.InvalidConfig {
+        field: field.clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+/// Returns `true` when `e` represents a transient failure safe to requeue with backoff.
+pub fn Error.is_retryable(e: Error) -> bool {
+    match e {
+        .Api(kerr) => kerr.is_retryable()
+        .Timeout { .. } => true
+        .Reconcile { retryable, .. } => retryable
+        .DidNotConverge { .. } => false
+        .LeaseLost { .. } => false
+        .LeaseInvalid { .. } => false
+        .QueueShutDown => false
+        .Decode { .. } => false
+        .InvalidConfig { .. } => false
+    }
+}
+
+/// Returns `true` when `e` wraps a Kubernetes `404 NotFound` API error.
+pub fn Error.is_not_found(e: Error) -> bool {
+    match e {
+        .Api(kerr) => kerr.is_not_found()
+        _ => false
+    }
+}
+
+/// Returns `true` when `e` wraps a Kubernetes `409 Conflict` API error.
+pub fn Error.is_conflict(e: Error) -> bool {
+    match e {
+        .Api(kerr) => kerr.is_conflict()
+        _ => false
+    }
+}
+
+/// Returns `true` when `e` wraps a Kubernetes `410 Gone` or `Expired` API error.
+pub fn Error.is_gone(e: Error) -> bool {
+    match e {
+        .Api(kerr) => kerr.is_gone()
+        _ => false
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .Api(kerr) => {
+                s.push("kube api error: ")
+                std.Show.show(kerr, mut s)
+            }
+            .Timeout { controller, key, elapsed_ms } => {
+                s.push("reconcile timeout in controller '")
+                s.push(controller)
+                s.push("' for key '")
+                s.push(key.to_key())
+                s.push("' after ")
+                std.text.push_u64(mut s, elapsed_ms)
+                s.push("ms — check for slow API calls or increase reconcile_timeout")
+            }
+            .DidNotConverge { controller, max_steps, last_key } => {
+                s.push("controller '")
+                s.push(controller)
+                s.push("' did not converge within ")
+                std.text.push_u64(mut s, max_steps)
+                s.push(" steps (last key: '")
+                s.push(last_key.to_key())
+                s.push("') — check for unconditional requeues or mutating status diffs")
+            }
+            .LeaseLost { name, holder, detail } => {
+                s.push("lease '")
+                s.push(name)
+                s.push("' lost by holder '")
+                s.push(holder)
+                s.push("'")
+                if !detail.is_empty() {
+                    s.push(": ")
+                    s.push(detail)
+                }
+            }
+            .LeaseInvalid { field, detail } => {
+                s.push("invalid lease field '")
+                s.push(field)
+                s.push("': ")
+                s.push(detail)
+            }
+            .QueueShutDown => {
+                s.push("workqueue has shut down")
+            }
+            .Reconcile { message, retryable } => {
+                if retryable {
+                    s.push("reconcile error (retryable): ")
+                } else {
+                    s.push("reconcile error (permanent): ")
+                }
+                s.push(message)
+            }
+            .Decode { context, detail } => {
+                s.push("controller decode error")
+                if !context.is_empty() {
+                    s.push(" (")
+                    s.push(context)
+                    s.push(")")
+                }
+                s.push(": ")
+                s.push(detail)
+            }
+            .InvalidConfig { field, message, hint } => {
+                s.push("invalid config field '")
+                s.push(field)
+                s.push("': ")
+                s.push(message)
+                if !hint.is_empty() {
+                    s.push(" — ")
+                    s.push(hint)
+                }
+            }
+        }
+    }
+}

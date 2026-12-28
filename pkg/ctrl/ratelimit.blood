@@ -1,0 +1,307 @@
+namespace marrow.ctrl
+
+priv const DEFAULT_API_QPS: u64 = 20u64
+priv const DEFAULT_API_BURST: u64 = 30u64
+priv const RATELIMIT_NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Configuration for opt-in client-side Kubernetes API rate limiting (`ApiRateLimit`).
+@derive(std.Eq, std.Show, Copy)
+pub struct ApiRateLimitConfig {
+    /// Sustained refill rate in queries per second (`0` disables rate limiting).
+    pub qps: u64 = DEFAULT_API_QPS,
+    /// Maximum burst tokens available in the token bucket (`0` disables rate limiting).
+    pub burst: u64 = DEFAULT_API_BURST,
+    /// When `false` (default), smoothly paces callers via `WaitFlag.wait_timeout` (matching
+    /// `client-go`). When `true`, fails fast with `429 TooManyRequests` and
+    /// `retry_after_seconds` once the burst is exhausted.
+    pub reject_on_limit: bool = false,
+}
+
+impl std.Default for ApiRateLimitConfig {
+    fn default() -> ApiRateLimitConfig {
+        ApiRateLimitConfig {
+            qps: DEFAULT_API_QPS,
+            burst: DEFAULT_API_BURST,
+            reject_on_limit: false,
+        }
+    }
+}
+
+/// Constructs an `ApiRateLimitConfig` with `qps` and `burst` (smooth pacing enabled by default).
+pub fn ApiRateLimitConfig.new(qps: u64, burst: u64) -> ApiRateLimitConfig {
+    ApiRateLimitConfig {
+        qps: qps,
+        burst: burst,
+        reject_on_limit: false,
+    }
+}
+
+/// Returns the default `ApiRateLimitConfig` (`qps: 20`, `burst: 30`, `reject_on_limit: false`).
+pub fn ApiRateLimitConfig.default() -> ApiRateLimitConfig {
+    ApiRateLimitConfig {
+        qps: DEFAULT_API_QPS,
+        burst: DEFAULT_API_BURST,
+        reject_on_limit: false,
+    }
+}
+
+/// Sets `reject_on_limit` on `config`.
+pub fn ApiRateLimitConfig.with_reject_on_limit(
+    move config: ApiRateLimitConfig,
+    reject: bool,
+) -> ApiRateLimitConfig {
+    config.reject_on_limit = reject
+    config
+}
+
+priv struct ApiRateLimiterState {
+    config: ApiRateLimitConfig,
+    bucket: TokenBucket,
+    allowed: u64,
+    throttled: u64,
+    wait_flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv enum AcquireAction {
+    AllowNow,
+    Sleep(u64, std.sync.Shared<std.sync.WaitFlag>),
+    Reject(u64),
+}
+
+priv fn ratelimit_now_ns() -> u64 {
+    if std.perf.steps() > 0u64 {
+        std.tasks.fiber_now()
+    } else {
+        std.perf.now_ns()
+    }
+}
+
+priv fn release_ratelimit_wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag) { move inner =>
+        std.sync.WaitFlag.close(move inner)
+    }
+}
+
+priv fn release_ratelimit_state(move st: ApiRateLimiterState) {
+    let ApiRateLimiterState {
+        config: _,
+        bucket: _,
+        allowed: _,
+        throttled: _,
+        wait_flag,
+    } = move st
+    release_ratelimit_wait_flag(move wait_flag)
+}
+
+/// Thread-safe, `Shareable` client-side token-bucket rate limiter (`caps: []`) backing
+/// `ApiRateLimit`.
+///
+/// Holds linear synchronization handles and must be explicitly released via
+/// `ApiRateLimiter.close(move r)`.
+pub struct ApiRateLimiter {
+    priv state: std.sync.Shared<std.sync.Mutex<ApiRateLimiterState>>,
+}
+
+/// Constructs an `ApiRateLimiter` configured with `config`.
+pub fn ApiRateLimiter.new(config: ApiRateLimitConfig) -> ApiRateLimiter {
+    let st = ApiRateLimiterState {
+        config: config,
+        bucket: TokenBucket.new(config.qps, config.burst),
+        allowed: 0,
+        throttled: 0,
+        wait_flag: std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+    ApiRateLimiter { state: std.sync.Shared.new_mutex<ApiRateLimiterState>(move st) }
+}
+
+/// Returns an independent shared handle referencing the same underlying `ApiRateLimiter`.
+pub fn ApiRateLimiter.share(r: ApiRateLimiter) -> ApiRateLimiter {
+    ApiRateLimiter { state: r.state.share() }
+}
+
+/// Returns the total number of requests permitted by `r` (including smoothly paced requests).
+pub fn ApiRateLimiter.allowed_count(r: ApiRateLimiter) -> u64 {
+    r.state.with_mutex { mut st =>
+        st.allowed
+    }
+}
+
+/// Returns the total number of requests that exceeded the available burst (either paced via
+/// `wait_timeout` or rejected with `429 TooManyRequests`).
+pub fn ApiRateLimiter.throttled_count(r: ApiRateLimiter) -> u64 {
+    r.state.with_mutex { mut st =>
+        st.throttled
+    }
+}
+
+/// Acquires one request token from `r`, smoothly pacing via `WaitFlag.wait_timeout` when
+/// `reject_on_limit == false` or failing immediately with `429 TooManyRequests` (including
+/// `retry_after_seconds`) when `reject_on_limit == true`.
+pub fn ApiRateLimiter.acquire(r: ApiRateLimiter) fails { marrow.kube.Error } {
+    let now_ns = ratelimit_now_ns()
+    let action: AcquireAction = r.state.with_mutex { mut st =>
+        if st.config.qps == 0u64 || st.config.burst == 0u64 {
+            st.allowed += 1
+            return .AllowNow
+        }
+        if st.config.reject_on_limit {
+            let probe = st.bucket
+            let wait = probe.reserve_at(now_ns)
+            if wait.ns <= 0 {
+                st.bucket = probe
+                st.allowed += 1
+                .AllowNow
+            } else {
+                st.throttled += 1
+                let wait_ns_u64 = wait.ns.to_u64()
+                let retry_secs = (wait_ns_u64 + RATELIMIT_NS_PER_SEC - 1u64) / RATELIMIT_NS_PER_SEC
+                let eff_secs = if retry_secs == 0u64 { 1u64 } else { retry_secs }
+                .Reject(eff_secs)
+            }
+        } else {
+            let wait = st.bucket.reserve_at(now_ns)
+            st.allowed += 1
+            if wait.ns <= 0 {
+                .AllowNow
+            } else {
+                st.throttled += 1
+                .Sleep(wait.ns.to_u64(), st.wait_flag.share())
+            }
+        }
+    }
+
+    match move action {
+        .AllowNow => {}
+        .Sleep(wait_ns, flag) => {
+            let _ = flag.with { f => f.wait_timeout(wait_ns) }
+            release_ratelimit_wait_flag(move flag)
+        }
+        .Reject(retry_secs) => {
+            fail marrow.kube.Error.Status(
+                marrow.core.StatusError.too_many_requests(
+                    "client-side API rate limit exceeded",
+                    .Some(retry_secs),
+                ),
+            )
+        }
+    }
+}
+
+/// Releases this `ApiRateLimiter` handle, freeing its token bucket and wait flag once the final
+/// handle closes.
+pub fn ApiRateLimiter.close(move r: ApiRateLimiter) {
+    let ApiRateLimiter { state } = move r
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        release_ratelimit_state(move st)
+    }
+}
+
+/// Composable opt-in client-side `marrow.kube.Api` rate-limiting middleware (`caps: []`).
+///
+/// Acquires one token from `limiter` before every REST call (`get`, `list`, `create`, `update`,
+/// `patch`, `patch_status`, `update_status`, `apply`, `delete`, `watch`) while passing streaming
+/// `watch_next`, `watch_try_next`, and `watch_close` straight through unthrottled.
+pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.get(gvr, ns, name)?
+    }
+
+    fn list(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.ListOptions,
+    ) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.list(gvr, ns, options)?
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.create(gvr, ns, body)?
+    }
+
+    fn update(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.update(gvr, ns, name, body)?
+    }
+
+    fn patch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.patch(gvr, ns, name, patch_type, body)?
+    }
+
+    fn patch_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)?
+    }
+
+    fn update_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.update_status(gvr, ns, name, body)?
+    }
+
+    fn apply(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.core.ApplyOptions,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.apply(gvr, ns, name, options, body)?
+    }
+
+    fn delete(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.kube.DeleteOptions,
+    ) -> () fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.delete(gvr, ns, name, options)?
+    }
+
+    fn watch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.WatchOptions,
+    ) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        limiter.acquire()?
+        marrow.kube.Api.watch(gvr, ns, options)?
+    }
+
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_next(id)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_try_next(id)?
+    }
+
+    fn watch_close(id: u64) {
+        marrow.kube.Api.watch_close(id)
+    }
+}

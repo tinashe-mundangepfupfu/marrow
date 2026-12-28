@@ -1,0 +1,11 @@
+# Blood local store, build caches, and profiling artifacts
+.blood/
+*.profdata
+*.profraw
+
+# OS and editor artifacts
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

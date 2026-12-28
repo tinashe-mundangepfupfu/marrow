@@ -1,0 +1,4 @@
+namespace marrow.ctrl.http
+
+/// Returns the Marrow controller HTTP probes/metrics server version.
+pub fn version() -> str { marrow.ctrl.version() }

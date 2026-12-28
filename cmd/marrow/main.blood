@@ -1,0 +1,438 @@
+namespace marrow.cli
+
+/// Subcommands under `marrow create`.
+@derive(std.Eq, std.Show, cli.Command)
+priv enum CreateCommand {
+    /// Scaffold a new CRD API, hermetic reconciler, and formal verification suite.
+    Api {
+        /// API group label (for example 'batch') or full DNS subdomain.
+        group: str,
+        /// API version (for example 'v1' or 'v1alpha1').
+        version: str,
+        /// Resource kind in PascalCase (for example 'CronJob').
+        kind: str,
+        /// Plural resource name (defaults to lowercased `<kind>s`).
+        plural: Option<str> = .None,
+        /// Resource scope: 'namespaced' or 'cluster'.
+        scope: str = "namespaced",
+        /// Target workspace directory.
+        dir: str = ".",
+    },
+    /// Scaffold admission webhooks and tests for an API.
+    Webhook {
+        /// API group label or full DNS subdomain.
+        group: str,
+        /// API version (for example 'v1').
+        version: str,
+        /// Resource kind in PascalCase (for example 'CronJob').
+        kind: str,
+        /// Generate a defaulting (mutating) webhook handler.
+        defaulting: bool = false,
+        /// Generate a validating webhook handler.
+        validating: bool = false,
+        /// Target workspace directory.
+        dir: str = ".",
+    },
+}
+
+/// Top-level CLI commands for `marrow`.
+@derive(std.Eq, std.Show, cli.Command)
+@cli.Command(name: "marrow", about: "Kubernetes operator toolkit for Blood")
+priv enum Command {
+    /// Initialize a new Blood Kubernetes operator workspace.
+    Init {
+        /// Base API domain (for example 'example.io').
+        domain: str,
+        /// Operator project name (DNS-1123 label, for example 'my-operator').
+        name: str,
+        /// Target workspace directory.
+        dir: str = ".",
+        /// Blood toolchain version pinned in workspace.blood.
+        toolchain: str = DEFAULT_TOOLCHAIN,
+    },
+    /// Scaffold new APIs or admission webhooks.
+    Create(CreateCommand),
+    /// Generate CRD, RBAC, and webhook YAML manifests or check for CI drift.
+    Gen {
+        /// Optional manifest target (manifests, crds, rbac, webhooks).
+        @cli.Command(positional: true)
+        target: Option<str> = .None,
+        /// Manifest subset to generate (manifests, crds, rbac, webhooks).
+        kind: Option<str> = .None,
+        /// Workspace directory containing marrow.json.
+        dir: str = ".",
+        /// Output directory for generated YAML manifests.
+        out: str = "config",
+        /// Verify on-disk manifests match generated output without writing.
+        check: bool = false,
+    },
+    /// Run formal reconciler invariant proofs (`--engine vm`) or native tests (`--engine native [--release]`).
+    Verify {
+        /// Workspace directory to verify.
+        dir: str = ".",
+        /// Execution engine: 'vm' (deterministic fiber/SimClock proofs) or 'native' (compiled binary tests).
+        engine: str = "vm",
+        /// Pass --release to `blood test` (supported only with --engine native).
+        release: bool = false,
+        /// Optional package or path target forwarded to `blood test` (for example 'examples/cronjob').
+        target: Option<str> = .None,
+        /// Deterministic PRNG seed passed to `blood test --seed`.
+        seed: Option<u64> = .None,
+        /// Print the verification command without executing it.
+        dry_run: bool = false,
+    },
+    /// Audit workspace toolchain pinning, capability isolation, and local tooling.
+    Doctor {
+        /// Workspace directory to audit.
+        dir: str = ".",
+    },
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${line}\n") catch {
+        err => std.sys.Stdio.eprintln("warning: failed to write stdout: ${err.kind.message()}")
+    }
+}
+
+priv fn write_text_out(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        err => std.sys.Stdio.eprintln("warning: failed to write stdout: ${err.kind.message()}")
+    }
+}
+
+priv fn resolve_gen_kind(target: Option<str>, kind: Option<str>) -> GenKind fails { CliError } {
+    match (target, kind) {
+        (.Some(t), .Some(k)) => {
+            let kt = parse_gen_kind(t)?
+            let kk = parse_gen_kind(k)?
+            if kt != kk {
+                fail cli_error(
+                    "conflicting manifest targets '${t}' and --kind '${k}'",
+                    "specify either positional target or --kind, not conflicting values",
+                )
+            }
+            kt
+        }
+        (.Some(t), .None) => parse_gen_kind(t)?
+        (.None, .Some(k)) => parse_gen_kind(k)?
+        (.None, .None) => .Manifests
+    }
+}
+
+priv fn handle_init(opts: InitOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let files = scaffold_init_workspace(opts) catch {
+        err => {
+            std.sys.Stdio.eprintln(render_cli_error(err))
+            return 1
+        }
+    }
+    write_line("Initialized Marrow operator '${opts.name}' (domain: ${opts.domain}, toolchain: ${opts.toolchain})")
+    for i in 0..files.len() {
+        write_line("  created ${files[i]}")
+    }
+    write_line("Next: run 'marrow create api --group <group> --version v1 --kind <Kind>'")
+    0
+}
+
+priv fn handle_create_api(opts: CreateApiOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (entry, files) = scaffold_create_api(opts) catch {
+        err => {
+            std.sys.Stdio.eprintln(render_cli_error(err))
+            return 1
+        }
+    }
+    write_line("Scaffolded API ${entry.group}/${entry.version} ${entry.kind} (plural: ${entry.plural}, scope: ${entry.scope})")
+    for i in 0..files.len() {
+        write_line("  wrote ${files[i]}")
+    }
+    write_line("Next: run 'marrow gen manifests' and 'marrow verify'")
+    0
+}
+
+priv fn handle_create_webhook(opts: CreateWebhookOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (entry, files) = scaffold_create_webhook(opts) catch {
+        err => {
+            std.sys.Stdio.eprintln(render_cli_error(err))
+            return 1
+        }
+    }
+    let modes: Vec<str> = []
+    if entry.defaulting {
+        modes.push("defaulting")
+    }
+    if entry.validating {
+        modes.push("validating")
+    }
+    let mode_text = std.text.join(modes, "+")
+    write_line("Scaffolded ${mode_text} webhook for ${entry.group}/${entry.version} ${entry.kind}")
+    for i in 0..files.len() {
+        write_line("  wrote ${files[i]}")
+    }
+    write_line("Next: run 'marrow gen manifests'")
+    0
+}
+
+priv fn handle_gen(
+    target: Option<str>,
+    kind_opt: Option<str>,
+    dir: str,
+    out_dir: str,
+    check_only: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let gen_kind = resolve_gen_kind(target, kind_opt) catch {
+        err => {
+            std.sys.Stdio.eprintln(render_cli_error(err))
+            return 1
+        }
+    }
+    let report = generate_or_check_manifests(dir, out_dir, gen_kind, check_only) catch {
+        err => {
+            std.sys.Stdio.eprintln(render_cli_error(err))
+            return 1
+        }
+    }
+
+    if check_only {
+        if gen_report_has_drift(report) {
+            std.sys.Stdio.eprintln("manifest drift detected:")
+            for i in 0..report.missing.len() {
+                std.sys.Stdio.eprintln("  missing: ${report.missing[i]}")
+            }
+            for i in 0..report.drifted.len() {
+                std.sys.Stdio.eprintln("  drifted: ${report.drifted[i]}")
+            }
+            std.sys.Stdio.eprintln("hint: run 'marrow gen manifests' to update on-disk YAML manifests")
+            return 1
+        }
+        write_line("Manifests up to date (${report.unchanged.len()} files checked)")
+        return 0
+    }
+
+    if gen_report_total_files(report) == 0 {
+        write_line("No manifests to generate (add an API with 'marrow create api' first)")
+        return 0
+    }
+    for i in 0..report.written.len() {
+        write_line("  wrote ${report.written[i]}")
+    }
+    for i in 0..report.unchanged.len() {
+        write_line("  unchanged ${report.unchanged[i]}")
+    }
+    write_line("Generated manifests: ${report.written.len()} updated, ${report.unchanged.len()} unchanged")
+    0
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum VerifyEngine {
+    Vm,
+    Native,
+}
+
+priv fn verify_engine_name(e: VerifyEngine) -> str {
+    match e {
+        .Vm => "vm"
+        .Native => "native"
+    }
+}
+
+priv fn parse_verify_engine(raw: str) -> VerifyEngine fails { CliError } {
+    let trimmed = raw.trim()
+    if trimmed == "vm" {
+        return .Vm
+    }
+    if trimmed == "native" {
+        return .Native
+    }
+    fail cli_error(
+        "invalid --engine '${raw}' (expected 'vm' or 'native')",
+        "use '--engine vm' for deterministic SimClock/fiber invariant proofs, or '--engine native' for compiled native tests",
+    )
+}
+
+priv fn validate_verify_options(
+    engine_raw: str,
+    release: bool,
+    target: Option<str>,
+) -> (VerifyEngine, Option<str>) fails { CliError } {
+    let engine = parse_verify_engine(engine_raw)?
+    if engine == .Vm && release {
+        fail cli_error(
+            "'--release' cannot be combined with '--engine vm'",
+            "Blood 0.0.23 VM-fiber/SimClock tests run under '--engine vm' without '--release'; use 'marrow verify --engine native --release' for optimized native tests",
+        )
+    }
+    let clean_target: Option<str> = match target {
+        .Some(t) => {
+            let trimmed = t.trim()
+            if trimmed.is_empty() {
+                fail cli_error(
+                    "--target cannot be empty",
+                    "pass a package or file path (for example '--target examples/cronjob') or omit --target",
+                )
+            }
+            if trimmed.starts_with("-") {
+                fail cli_error(
+                    "--target must be a path, not a Blood option",
+                    "prefix a relative path starting with '-' with './'",
+                )
+            }
+            .Some(trimmed)
+        }
+        .None => .None
+    }
+    (engine, clean_target)
+}
+
+priv fn build_verify_args(
+    engine: VerifyEngine,
+    release: bool,
+    seed: Option<u64>,
+    move target: Option<str>,
+) -> Vec<str> {
+    let args: Vec<str> = ["test", "--engine", verify_engine_name(engine)]
+    if release {
+        args.push("--release")
+    }
+    if seed is .Some(s) {
+        args.push("--seed")
+        args.push("${s}")
+    }
+    match target {
+        .Some(t) => args.push(t)
+        .None => {}
+    }
+    args
+}
+
+priv fn format_verify_command(args: Vec<str>) -> str {
+    "blood ${std.text.join(args, " ")}"
+}
+
+priv fn handle_verify(
+    dir: str,
+    engine_raw: str,
+    release: bool,
+    target: Option<str>,
+    seed: Option<u64>,
+    dry_run: bool,
+) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let (engine, clean_target) = validate_verify_options(engine_raw, release, target) catch {
+        err => {
+            std.sys.Stdio.eprintln(render_cli_error(err))
+            return 1
+        }
+    }
+
+    let args = build_verify_args(engine, release, seed, move clean_target)
+    let cmd_text = format_verify_command(args)
+    if dry_run {
+        write_line("dry-run (cwd: ${dir}): ${cmd_text}")
+        return 0
+    }
+
+    let cmd = std.sys.command("blood")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if !dir.is_empty() && dir != "." {
+        std.sys.in_dir(mut cmd, dir)
+    }
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to execute '${cmd_text}': ${err.kind.message()}")
+            std.sys.Stdio.eprintln("hint: ensure 'blood' is installed and on PATH")
+            return 1
+        }
+    }
+
+    if !out.stdout.is_empty() {
+        write_text_out(out.stdout)
+    }
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.eprintln(out.stderr.trim())
+    }
+
+    let mode_desc = if release {
+        "--engine ${verify_engine_name(engine)} --release"
+    } else {
+        "--engine ${verify_engine_name(engine)}"
+    }
+
+    match out.status {
+        .Code { code } => {
+            if code == 0 {
+                match seed {
+                    .Some(s) => write_line("verify: PASS — tests passed under ${mode_desc} (seed ${s})")
+                    .None => write_line("verify: PASS — tests passed under ${mode_desc}")
+                }
+                return 0
+            }
+            std.sys.Stdio.eprintln("verify: FAIL (exit ${code}) — see verification trace above")
+            code
+        }
+        .Signal { number } => {
+            std.sys.Stdio.eprintln("verify: FAIL (terminated by signal ${number})")
+            1
+        }
+        .Unknown => {
+            std.sys.Stdio.eprintln("verify: FAIL (unknown child process exit status)")
+            1
+        }
+    }
+}
+
+priv fn handle_doctor(dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let report = run_doctor(dir)
+    write_text_out(render_doctor_report(report))
+    if doctor_passed(report) {
+        0
+    } else {
+        1
+    }
+}
+
+priv fn dispatch(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match cmd {
+        .Init { domain, name, dir, toolchain } => handle_init(InitOptions {
+            dir: dir.clone(),
+            name: name.clone(),
+            domain: domain.clone(),
+            toolchain: toolchain.clone(),
+        })
+        .Create(sub) => match sub {
+            .Api { group, version, kind, plural, scope, dir } => handle_create_api(CreateApiOptions {
+                dir: dir.clone(),
+                group: group.clone(),
+                version: version.clone(),
+                kind: kind.clone(),
+                plural: plural.clone(),
+                scope: scope.clone(),
+            })
+            .Webhook { group, version, kind, defaulting, validating, dir } => handle_create_webhook(CreateWebhookOptions {
+                dir: dir.clone(),
+                group: group.clone(),
+                version: version.clone(),
+                kind: kind.clone(),
+                defaulting: defaulting,
+                validating: validating,
+            })
+        }
+        .Gen { target, kind, dir, out, check } => handle_gen(target, kind, dir, out, check)
+        .Verify { dir, engine, release, target, seed, dry_run } => handle_verify(dir, engine, release, target, seed, dry_run)
+        .Doctor { dir } => handle_doctor(dir)
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    cli.run_as<Command>("marrow", marrow.core.version()) { cmd =>
+        dispatch(cmd)
+    }
+}
+
+/// CLI entrypoint for `marrow`.
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        run_cli()
+    }
+}

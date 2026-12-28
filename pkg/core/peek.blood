@@ -1,0 +1,283 @@
+namespace marrow.core
+
+/// Half-open byte range `[start, end)` into a source JSON buffer.
+@derive(std.Eq, std.Show, Copy)
+pub struct ByteSpan {
+    /// Inclusive start byte offset.
+    pub start: u64 = 0,
+    /// Exclusive end byte offset.
+    pub end: u64 = 0,
+}
+
+/// Returns an empty `ByteSpan` (`0..0`).
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0, end: 0 }
+}
+
+/// Returns `true` when the span contains zero bytes.
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.start >= s.end
+}
+
+/// Returns the byte length of `s`.
+pub fn ByteSpan.len(s: ByteSpan) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0 }
+}
+
+/// Borrows the underlying bytes of `s` from `raw` with zero heap allocations.
+pub fn ByteSpan.as_bytes(s: ByteSpan, raw: [u8]) -> [u8] from { raw } {
+    if s.start <= s.end && s.end <= raw.len {
+        raw[s.start..s.end]
+    } else {
+        raw[0..0]
+    }
+}
+
+/// Borrows the UTF-8 string slice of `s` from `raw` with zero heap allocations.
+pub fn ByteSpan.as_str(s: ByteSpan, raw: str) -> view str from { raw } {
+    if s.start < s.end && s.end <= raw.len() {
+        std.text.get_view(raw, s.start, s.end) ?? ""
+    } else {
+        ""
+    }
+}
+
+/// Zero-allocation index of core Kubernetes routing metadata scanned from raw JSON bytes via
+/// `std.json.Cursor`.
+@derive(std.Eq, std.Show)
+pub struct MetaPeek {
+    /// Byte span of top-level `apiVersion`.
+    pub api_version: ByteSpan = ByteSpan {},
+    /// Byte span of top-level `kind`.
+    pub kind: ByteSpan = ByteSpan {},
+    /// Byte span of `metadata.name`.
+    pub name: ByteSpan = ByteSpan {},
+    /// Byte span of `metadata.namespace`.
+    pub ns: ByteSpan = ByteSpan {},
+    /// Byte span of `metadata.uid`.
+    pub uid: ByteSpan = ByteSpan {},
+    /// Byte span of `metadata.resourceVersion`.
+    pub resource_version: ByteSpan = ByteSpan {},
+    /// Parsed `metadata.generation` (`0` if absent or null).
+    pub generation: u64 = 0,
+    /// `true` when `metadata.deletionTimestamp` is a non-empty string.
+    pub has_deletion_timestamp: bool = false,
+}
+
+/// Borrows `apiVersion` from `raw` with zero heap allocations.
+pub fn MetaPeek.api_version_view(m: MetaPeek, raw: str) -> view str from { raw } {
+    m.api_version.as_str(raw)
+}
+
+/// Borrows `kind` from `raw` with zero heap allocations.
+pub fn MetaPeek.kind_view(m: MetaPeek, raw: str) -> view str from { raw } {
+    m.kind.as_str(raw)
+}
+
+/// Borrows `metadata.name` from `raw` with zero heap allocations.
+pub fn MetaPeek.name_view(m: MetaPeek, raw: str) -> view str from { raw } {
+    m.name.as_str(raw)
+}
+
+/// Borrows `metadata.namespace` from `raw` with zero heap allocations.
+pub fn MetaPeek.ns_view(m: MetaPeek, raw: str) -> view str from { raw } {
+    m.ns.as_str(raw)
+}
+
+/// Borrows `metadata.uid` from `raw` with zero heap allocations.
+pub fn MetaPeek.uid_view(m: MetaPeek, raw: str) -> view str from { raw } {
+    m.uid.as_str(raw)
+}
+
+/// Borrows `metadata.resourceVersion` from `raw` with zero heap allocations.
+pub fn MetaPeek.resource_version_view(m: MetaPeek, raw: str) -> view str from { raw } {
+    m.resource_version.as_str(raw)
+}
+
+/// Writes the canonical workqueue key (`"$ns/$name"` or `"$name"`) directly from `raw` into
+/// `out` with zero heap allocations when `out` has sufficient capacity.
+pub fn MetaPeek.write_key_into(m: MetaPeek, raw: [u8], mut out: std.bytes.Bytes) {
+    if !m.ns.is_empty() {
+        out.push_bytes(m.ns.as_bytes(raw))
+        out.push_byte('/')
+    }
+    out.push_bytes(m.name.as_bytes(raw))
+}
+
+priv fn peek_err_bad(path: str, bad: std.json.Bad) -> MetaParseError {
+    MetaParseError {
+        path: path.clone(),
+        message: bad.format(),
+        hint: "provide a valid Kubernetes JSON object",
+    }
+}
+
+priv fn read_opt_str_span(mut p: std.json.Pull, raw: [u8], path: str) -> ByteSpan fails { MetaParseError } {
+    let k = p.peek_kind() catch { err => fail peek_err_bad(path, err) }
+    if k is .Null {
+        p.read_null() catch { err => fail peek_err_bad(path, err) }
+        return ByteSpan.empty()
+    }
+    if !(k is .Str) {
+        fail MetaParseError {
+            path: path.clone(),
+            message: "expected JSON string or null",
+            hint: "check Kubernetes metadata field type",
+        }
+    }
+    let start = std.json.skip_ws(raw, p.offset())
+    let slice = p.read_str_raw() catch { err => fail peek_err_bad(path, err) }
+    ByteSpan { start: start + 1, end: start + 1 + slice.len }
+}
+
+/// Scans raw Kubernetes object JSON bytes using `std.json.Cursor` and extracts routing metadata
+/// spans (`apiVersion`, `kind`, `metadata.*`) with zero heap allocations on valid input.
+pub fn peek_meta(raw: [u8]) -> MetaPeek fails { MetaParseError } {
+    let c = std.json.Cursor.new(raw)
+    let p = c.to_pull() catch { err => fail peek_err_bad("$", err) }
+    p.enter_object() catch { err => fail peek_err_bad("$", err) }
+
+    let out = MetaPeek {}
+
+    while true {
+        let key_opt = p.next_field_key() catch { err => fail peek_err_bad("$", err) }
+        let .Some(key) = key_opt else { break }
+
+        if std.json.key_eq(key, "apiVersion") {
+            out.api_version = read_opt_str_span(mut p, raw, "$.apiVersion")?
+        } else if std.json.key_eq(key, "kind") {
+            out.kind = read_opt_str_span(mut p, raw, "$.kind")?
+        } else if std.json.key_eq(key, "metadata") {
+            let mk = p.peek_kind() catch { err => fail peek_err_bad("$.metadata", err) }
+            if mk is .Null {
+                p.read_null() catch { err => fail peek_err_bad("$.metadata", err) }
+            } else if mk is .Object {
+                p.enter_object() catch { err => fail peek_err_bad("$.metadata", err) }
+                while true {
+                    let fk_opt = p.next_field_key() catch { err => fail peek_err_bad("$.metadata", err) }
+                    let .Some(fk) = fk_opt else { break }
+                    if std.json.key_eq(fk, "name") {
+                        out.name = read_opt_str_span(mut p, raw, "$.metadata.name")?
+                    } else if std.json.key_eq(fk, "namespace") {
+                        out.ns = read_opt_str_span(mut p, raw, "$.metadata.namespace")?
+                    } else if std.json.key_eq(fk, "uid") {
+                        out.uid = read_opt_str_span(mut p, raw, "$.metadata.uid")?
+                    } else if std.json.key_eq(fk, "resourceVersion") {
+                        out.resource_version = read_opt_str_span(mut p, raw, "$.metadata.resourceVersion")?
+                    } else if std.json.key_eq(fk, "generation") {
+                        let gk = p.peek_kind() catch { err => fail peek_err_bad("$.metadata.generation", err) }
+                        if gk is .Null {
+                            p.read_null() catch { err => fail peek_err_bad("$.metadata.generation", err) }
+                        } else if gk is .Number {
+                            out.generation = p.read_u64() catch { err => fail peek_err_bad("$.metadata.generation", err) }
+                        } else {
+                            fail MetaParseError {
+                                path: "$.metadata.generation",
+                                message: "expected non-negative integer or null",
+                                hint: "metadata.generation must be a non-negative integer",
+                            }
+                        }
+                    } else if std.json.key_eq(fk, "deletionTimestamp") {
+                        let dk = p.peek_kind() catch { err => fail peek_err_bad("$.metadata.deletionTimestamp", err) }
+                        if dk is .Null {
+                            p.read_null() catch { err => fail peek_err_bad("$.metadata.deletionTimestamp", err) }
+                            out.has_deletion_timestamp = false
+                        } else if dk is .Str {
+                            let slice = p.read_str_raw() catch { err => fail peek_err_bad("$.metadata.deletionTimestamp", err) }
+                            out.has_deletion_timestamp = slice.len > 0
+                        } else {
+                            fail MetaParseError {
+                                path: "$.metadata.deletionTimestamp",
+                                message: "expected RFC 3339 string or null",
+                                hint: "metadata.deletionTimestamp must be a string or null",
+                            }
+                        }
+                    } else {
+                        p.skip_value() catch { err => fail peek_err_bad("$.metadata", err) }
+                    }
+                }
+            } else {
+                fail MetaParseError {
+                    path: "$.metadata",
+                    message: "expected JSON object or null",
+                    hint: "metadata must be a Kubernetes ObjectMeta JSON object",
+                }
+            }
+        } else {
+            p.skip_value() catch { err => fail peek_err_bad("$", err) }
+        }
+    }
+
+    if !p.at_end() {
+        fail MetaParseError {
+            path: "$",
+            message: "unexpected trailing data after JSON object",
+            hint: "provide a single valid Kubernetes JSON object",
+        }
+    }
+
+    out
+}
+
+/// Owned summary of core Kubernetes routing metadata extracted from raw JSON bytes.
+@derive(std.Eq, std.Show)
+pub struct ObjectMetaSummary {
+    /// Top-level `apiVersion`.
+    pub api_version: str = "",
+    /// Top-level `kind`.
+    pub kind: str = "",
+    /// `metadata.name`.
+    pub name: str = "",
+    /// `metadata.namespace`.
+    pub ns: str = "",
+    /// `metadata.uid`.
+    pub uid: str = "",
+    /// `metadata.resourceVersion`.
+    pub resource_version: str = "",
+    /// `metadata.generation`.
+    pub generation: u64 = 0,
+    /// `true` when `metadata.deletionTimestamp` is present and non-empty.
+    pub is_deleting: bool = false,
+}
+
+priv fn decode_span_str(raw: [u8], span: ByteSpan, path: str) -> str fails { MetaParseError } {
+    if span.is_empty() {
+        return ""
+    }
+    let slice = span.as_bytes(raw)
+    let has_escape = for i in 0..slice.len {
+        if slice[i] == '\\' {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_escape && span.start > 0 {
+        let at: u64 = span.start - 1
+        std.json.get_str(raw, mut at) catch { err => fail peek_err_bad(path, err) }
+    } else {
+        std.text.from_utf8_slice(slice) catch {
+            std.Malformed { .. } => fail MetaParseError {
+                path: path.clone(),
+                message: "invalid UTF-8 in JSON string",
+                hint: "ensure input JSON is valid UTF-8",
+            }
+        }
+    }
+}
+
+/// Extracts an owned `ObjectMetaSummary` from raw Kubernetes JSON bytes without building a full
+/// JSON DOM.
+pub fn extract_meta_summary(raw: [u8]) -> ObjectMetaSummary fails { MetaParseError } {
+    let m = peek_meta(raw)?
+    ObjectMetaSummary {
+        api_version: decode_span_str(raw, m.api_version, "$.apiVersion")?,
+        kind: decode_span_str(raw, m.kind, "$.kind")?,
+        name: decode_span_str(raw, m.name, "$.metadata.name")?,
+        ns: decode_span_str(raw, m.ns, "$.metadata.namespace")?,
+        uid: decode_span_str(raw, m.uid, "$.metadata.uid")?,
+        resource_version: decode_span_str(raw, m.resource_version, "$.metadata.resourceVersion")?,
+        generation: m.generation,
+        is_deleting: m.has_deletion_timestamp,
+    }
+}

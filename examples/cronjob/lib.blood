@@ -1,0 +1,4 @@
+namespace examples.cronjob
+
+/// Returns the CronJob example operator version.
+pub fn version() -> str { marrow.core.version() }

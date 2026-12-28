@@ -1,0 +1,4 @@
+namespace marrow.webhook.http
+
+/// Returns the Marrow webhook HTTP server package version.
+pub fn version() -> str { marrow.webhook.version() }

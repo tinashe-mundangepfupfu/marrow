@@ -1,0 +1,898 @@
+namespace marrow.ctrl
+
+/// Pure resource contract exposing a resource's `.status` subresource as JSON so
+/// `handle_apply_json<T, S>` works without generic traits.
+pub trait StatusResource {
+    /// Encodes the resource's current `.status` field as JSON.
+    fn get_status_json(obj: Self) -> str;
+    /// Returns a copy of `obj` with its `.status` replaced from `status_json`.
+    fn with_status_json(obj: Self, status_json: str) -> Self fails { Error };
+}
+
+/// Pure status contract stamping `.status.observedGeneration` to `.metadata.generation`.
+pub trait ObservedGeneration {
+    /// Returns `status` with its `observedGeneration` stamped to `generation`.
+    fn stamp_observed_generation(status: Self, generation: u64) -> Self;
+}
+
+/// Optional pure status trait enabling ergonomic `StatusPatch.set_condition` and `set_ready`
+/// helpers.
+pub trait HasConditions {
+    /// Returns a cloned list of the status's current `metav1.Condition` entries.
+    fn get_conditions(status: Self) -> Vec<marrow.core.Condition>;
+    /// Returns `status` with its `conditions` list replaced by `conds`.
+    fn with_conditions(status: Self, move conds: Vec<marrow.core.Condition>) -> Self;
+}
+
+/// Scoped, `.status`-only mutation buffer passed by `mut` to `apply` hooks.
+///
+/// Tracks the original status snapshot so the controller runtime skips `/status` API writes
+/// whenever the resulting status (including stamped `observedGeneration`) is unchanged.
+@derive(Copy)
+pub struct StatusPatch<S> {
+    priv original: S,
+    priv working: S,
+    priv observed_gen: u64,
+}
+
+/// Constructs a `StatusPatch<S>` from `initial` and the object's current `observed_generation`.
+pub fn StatusPatch.new<S: std.Json + std.Eq + std.Clone>(
+    initial: S,
+    observed_generation: u64,
+) -> StatusPatch<S> {
+    StatusPatch {
+        original: initial.clone(),
+        working: initial.clone(),
+        observed_gen: observed_generation,
+    }
+}
+
+/// Returns the `.metadata.generation` associated with this reconcile pass.
+pub fn StatusPatch.observed_generation<S>(p: StatusPatch<S>) -> u64 {
+    p.observed_gen
+}
+
+/// Borrows the current working status snapshot without cloning.
+pub fn StatusPatch.current<S>(p: StatusPatch<S>) -> view S from { p } {
+    p.working
+}
+
+/// Replaces the working status value with `next`.
+pub fn StatusPatch.set<S: std.Json + std.Eq + std.Clone>(mut p: StatusPatch<S>, next: S) {
+    p.working = next.clone()
+}
+
+/// Transforms the working status value in place via `f`.
+pub fn StatusPatch.update<S: std.Json + std.Eq + std.Clone>(
+    mut p: StatusPatch<S>,
+    f: (S) -> S,
+) {
+    let next = f(p.working)
+    p.working = move next
+}
+
+/// Returns `true` iff the working status currently differs from the original status snapshot.
+pub fn StatusPatch.is_dirty<S: std.Json + std.Eq + std.Clone>(p: StatusPatch<S>) -> bool {
+    p.working != p.original
+}
+
+/// Consumes `p` and returns the final working status value.
+pub fn StatusPatch.into_status<S>(move p: StatusPatch<S>) -> S {
+    let StatusPatch { original: _, working, observed_gen: _ } = move p
+    move working
+}
+
+/// Upserts `cond` into the working status's conditions list via `marrow.core.upsert_condition`,
+/// automatically filling `observed_generation` when `cond.observed_generation == 0`.
+/// Returns `true` iff any condition field changed.
+pub fn StatusPatch.set_condition<S: HasConditions + std.Json + std.Eq + std.Clone>(
+    mut p: StatusPatch<S>,
+    cond: marrow.core.Condition,
+) -> bool {
+    let eff = if cond.observed_generation == 0 {
+        marrow.core.Condition {
+            condition_type: cond.condition_type.clone(),
+            status: cond.status,
+            observed_generation: p.observed_gen,
+            last_transition_time: cond.last_transition_time.clone(),
+            reason: cond.reason.clone(),
+            message: cond.message.clone(),
+        }
+    } else {
+        cond.clone()
+    }
+    let conds = HasConditions.get_conditions(p.working)
+    let changed = marrow.core.upsert_condition(mut conds, eff)
+    if changed {
+        let updated = HasConditions.with_conditions(p.working, move conds)
+        p.working = move updated
+    }
+    changed
+}
+
+/// Convenience helper setting the `"Ready"` condition (`True` or `False`) with automatic
+/// `observed_generation` stamping. Returns `true` iff any condition field changed.
+pub fn StatusPatch.set_ready<S: HasConditions + std.Json + std.Eq + std.Clone>(
+    mut p: StatusPatch<S>,
+    ready: bool,
+    reason: str,
+    message: str,
+    now_rfc3339: str,
+) -> bool {
+    let cond = if ready {
+        marrow.core.Condition.ready(p.observed_gen, reason, message, now_rfc3339)
+    } else {
+        marrow.core.Condition.not_ready(p.observed_gen, reason, message, now_rfc3339)
+    }
+    p.set_condition(cond)
+}
+
+/// Output of a `ReconcileHandler.apply_raw` invocation carrying the requested requeue outcome and
+/// an optional serialized object JSON when `.status` changed.
+@derive(std.Eq, std.Show)
+pub struct RawApplyResult {
+    /// Requested workqueue requeue behavior.
+    pub outcome: marrow.core.ReconcileOutcome,
+    /// Serialized updated object JSON iff `.status` changed; `.None` skips `/status` API writes.
+    pub updated_status_json: Option<str> = .None,
+}
+
+/// Shareable effect service representing a controller's typestate `apply` / `cleanup` handler.
+///
+/// Because Blood traits are strictly pure (cannot declare `needs`), operator authors implement a
+/// `layer` for `ReconcileHandler` using the typed `handle_apply_json<T, S>` and
+/// `handle_cleanup_json<T>` helpers so `apply` and `cleanup` compose cleanly across `fork`,
+/// `scope`, `race`, `with_timeout`, and `Manager`.
+pub shareable service ReconcileHandler {
+    /// Optional finalizer automatically attached before first `apply` and removed only on `.Cleaned`.
+    fn finalizer_name() -> Option<str>;
+    /// Reconciles an active (non-deleting) object passed as raw JSON together with `now_rfc3339`.
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> RawApplyResult fails { Error };
+    /// Cleans up a deleting object passed as raw JSON together with `now_rfc3339`.
+    fn cleanup_raw(obj_json: str, now_rfc3339: str) -> marrow.core.CleanupOutcome fails { Error };
+}
+
+/// Typed helper for implementing `ReconcileHandler.apply_raw`: decodes `obj_json` into `T`,
+/// constructs `StatusPatch<S>`, invokes `apply_fn(obj, mut status)`, stamps `observedGeneration`,
+/// and produces `updated_status_json: .Some(...)` only when the status actually changed.
+pub fn handle_apply_json<
+    T: marrow.kube.Resource + std.Json + StatusResource + std.Clone,
+    S: std.Json + std.Eq + std.Clone + std.Storable + ObservedGeneration,
+>(
+    obj_json: str,
+    apply_fn: (T, mut StatusPatch<S>) -> marrow.core.ReconcileOutcome fails E,
+) -> RawApplyResult fails { Error, E } {
+    let obj = std.json.decode<T>(obj_json) catch {
+        err => fail Error.decode("handle_apply_json(object)", err.format())
+    }
+    let generation = marrow.kube.Resource.meta(obj).generation
+    let initial_status_json = StatusResource.get_status_json(obj)
+    let initial_status = std.json.decode<S>(initial_status_json) catch {
+        err => fail Error.decode("handle_apply_json(status)", err.format())
+    }
+    let patch = StatusPatch.new<S>(initial_status, generation)
+    let outcome = apply_fn(obj, mut patch)?
+    let candidate = ObservedGeneration.stamp_observed_generation(patch.working, generation)
+    if candidate != initial_status {
+        let next_status_json = std.json.encode(candidate)
+        let next_obj = StatusResource.with_status_json(obj, next_status_json)?
+        let encoded = std.json.encode(next_obj)
+        RawApplyResult {
+            outcome: outcome,
+            updated_status_json: .Some(move encoded),
+        }
+    } else {
+        RawApplyResult {
+            outcome: outcome,
+            updated_status_json: .None,
+        }
+    }
+}
+
+/// Typed helper for implementing `ReconcileHandler.cleanup_raw`: decodes `obj_json` into `T` and
+/// invokes `cleanup_fn(obj)`.
+pub fn handle_cleanup_json<T: marrow.kube.Resource + std.Json>(
+    obj_json: str,
+    cleanup_fn: (T) -> marrow.core.CleanupOutcome fails E,
+) -> marrow.core.CleanupOutcome fails { Error, E } {
+    let obj = std.json.decode<T>(obj_json) catch {
+        err => fail Error.decode("handle_cleanup_json", err.format())
+    }
+    cleanup_fn(obj)?
+}
+
+/// Configuration for a `Controller<T>`.
+@derive(std.Eq, std.Show)
+pub struct ControllerConfig {
+    /// Controller identifier used in metrics, logs, and error diagnostics.
+    pub name: str = "controller",
+    /// Number of concurrent worker tasks spawned by `run_workers`.
+    pub concurrency: u64 = 1,
+    /// Optional per-reconcile timeout enforced by `reconcile_one_timed` and `run_workers`.
+    pub reconcile_timeout: Option<std.time.Duration> = .None,
+    /// Workqueue backoff and token-bucket rate-limiter configuration.
+    pub queue_config: RateLimiterConfig = RateLimiterConfig {},
+}
+
+impl std.Default for ControllerConfig {
+    fn default() -> ControllerConfig {
+        ControllerConfig {
+            name: "controller",
+            concurrency: 1,
+            reconcile_timeout: .None,
+            queue_config: RateLimiterConfig {},
+        }
+    }
+}
+
+/// Constructs a `ControllerConfig` named `name` with default concurrency (`1`) and queue settings.
+pub fn ControllerConfig.new(name: str) -> ControllerConfig {
+    ControllerConfig {
+        name: name.clone(),
+        concurrency: 1,
+        reconcile_timeout: .None,
+        queue_config: RateLimiterConfig {},
+    }
+}
+
+/// Sets `concurrency` (minimum `1`) on `config`.
+pub fn ControllerConfig.with_concurrency(
+    move config: ControllerConfig,
+    concurrency: u64,
+) -> ControllerConfig {
+    config.concurrency = if concurrency == 0 { 1 } else { concurrency }
+    config
+}
+
+/// Sets `reconcile_timeout` on `config`.
+pub fn ControllerConfig.with_reconcile_timeout(
+    move config: ControllerConfig,
+    timeout: std.time.Duration,
+) -> ControllerConfig {
+    config.reconcile_timeout = .Some(timeout)
+    config
+}
+
+/// Sets `queue_config` on `config`.
+pub fn ControllerConfig.with_queue_config(
+    move config: ControllerConfig,
+    queue_config: RateLimiterConfig,
+) -> ControllerConfig {
+    config.queue_config = queue_config
+    config
+}
+
+/// Lifecycle phase executed during a single reconcile pass.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum ReconcileAction {
+    /// Queued object was not found (`404 NotFound`); acknowledged without error.
+    NotFound,
+    /// Attached the configured finalizer before running `apply`.
+    FinalizerAdded,
+    /// Invoked `ReconcileHandler.apply_raw` on an active object.
+    Applied,
+    /// Invoked `ReconcileHandler.cleanup_raw`, received `.Cleaned`, and removed the finalizer.
+    Cleaned,
+    /// Invoked `ReconcileHandler.cleanup_raw`, received `.RetryAfter`, and preserved the finalizer.
+    CleanupPending,
+    /// Object is deleting and no longer carries the configured finalizer (short-circuited).
+    DeletingNoFinalizer,
+}
+
+/// Structured summary returned by `reconcile_one`, `reconcile_key`, and `step_once`.
+@derive(std.Eq, std.Show)
+pub struct ReconcileReport {
+    /// Key of the reconciled object.
+    pub key: marrow.core.NamespacedName,
+    /// Lifecycle action performed.
+    pub action: ReconcileAction,
+    /// Requested requeue outcome.
+    pub outcome: marrow.core.ReconcileOutcome,
+    /// `true` iff a `/status` subresource write was issued.
+    pub status_written: bool,
+    /// Elapsed reconcile duration in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Aggregated report returned by `Controller.run_until_quiescent`.
+@derive(std.Eq, std.Show)
+pub struct QuiescentReport {
+    /// Total number of reconcile steps executed before the queue drained.
+    pub steps: u64,
+    /// Individual `ReconcileReport`s in execution order.
+    pub reports: Vec<ReconcileReport>,
+}
+
+priv fn build_finalizers_merge_patch(finalizers: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("metadata")
+    w.begin_object()
+    w.key("finalizers")
+    w.begin_array()
+    for i in 0..finalizers.len() {
+        w.str(finalizers[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn elapsed_ms_since(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0u64 } else { (end_ns - start_ns) / 1_000_000u64 }
+}
+
+priv fn effective_ns_for<T: marrow.kube.Resource>(ns: str) -> str {
+    if marrow.kube.Resource.is_namespaced<T>() { ns.clone() } else { "" }
+}
+
+priv fn reconcile_one_in_arena<T: marrow.kube.Resource + std.Json>(
+    key: marrow.core.NamespacedName,
+    now_rfc3339: str,
+) -> (ReconcileAction, marrow.core.ReconcileOutcome, bool) needs { marrow.kube.Api, ReconcileHandler, std.mem.Arena } fails { Error } {
+    let action: ReconcileAction = .NotFound
+    let outcome: marrow.core.ReconcileOutcome = .Done
+    let status_written = false
+
+    let gvr = marrow.kube.Resource.gvr<T>()
+    let eff_ns = effective_ns_for<T>(key.ns)
+    let raw_opt: Option<str> = try {
+        let s = marrow.kube.Api.get(gvr, eff_ns, key.name)?
+        Option.Some(move s)
+    } catch {
+        err => {
+            if err.is_not_found() {
+                .None
+            } else {
+                fail Error.from_api(err)
+            }
+        }
+    }
+
+    if raw_opt is .Some(raw_json) {
+        let obj = std.json.decode<T>(raw_json) catch {
+            err => fail Error.decode("reconcile_one", err.format())
+        }
+        let fin_opt = ReconcileHandler.finalizer_name()
+        let meta = marrow.kube.Resource.meta(obj)
+        let is_del = meta.is_deleting()
+
+        if is_del {
+            match fin_opt {
+                .Some(fin) => {
+                    if !meta.has_finalizer(fin) {
+                        action = .DeletingNoFinalizer
+                        outcome = .Done
+                    } else {
+                        let clean = ReconcileHandler.cleanup_raw(raw_json, now_rfc3339)?
+                        match clean {
+                            .Cleaned => {
+                                let next_fins: Vec<str> = []
+                                for i in 0..meta.finalizers.len() {
+                                    if meta.finalizers[i] != fin {
+                                        next_fins.push(meta.finalizers[i].clone())
+                                    }
+                                }
+                                let patch_body = build_finalizers_merge_patch(next_fins)
+                                let _ = marrow.kube.Api.patch(
+                                    gvr,
+                                    eff_ns,
+                                    key.name,
+                                    .Merge,
+                                    patch_body,
+                                ) catch { err => fail Error.from_api(err) }
+                                action = .Cleaned
+                                outcome = .Done
+                            }
+                            .RetryAfter(delay) => {
+                                action = .CleanupPending
+                                outcome = .RequeueAfter(delay)
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    action = .DeletingNoFinalizer
+                    outcome = .Done
+                }
+            }
+        } else {
+            let needs_finalizer = match fin_opt {
+                .Some(fin) => !meta.has_finalizer(fin)
+                .None => false
+            }
+            if needs_finalizer {
+                let .Some(fin) = fin_opt else {
+                    fail Error.reconcile("internal finalizer state error")
+                }
+                let next_fins: Vec<str> = []
+                for i in 0..meta.finalizers.len() {
+                    next_fins.push(meta.finalizers[i].clone())
+                }
+                next_fins.push(fin.clone())
+                let patch_body = build_finalizers_merge_patch(next_fins)
+                let _ = marrow.kube.Api.patch(
+                    gvr,
+                    eff_ns,
+                    key.name,
+                    .Merge,
+                    patch_body,
+                ) catch { err => fail Error.from_api(err) }
+                action = .FinalizerAdded
+                outcome = .Requeue
+            } else {
+                let apply_res = ReconcileHandler.apply_raw(raw_json, now_rfc3339)?
+                if apply_res.updated_status_json is .Some(next_json) {
+                    let _ = marrow.kube.Api.update_status(
+                        gvr,
+                        eff_ns,
+                        key.name,
+                        next_json,
+                    ) catch { err => fail Error.from_api(err) }
+                    status_written = true
+                }
+                action = .Applied
+                outcome = apply_res.outcome
+            }
+        }
+    }
+
+    (action, outcome, status_written)
+}
+
+/// Runs one complete typestate reconciliation pass for `key` inside `provide { std.mem.Arena }`.
+///
+/// Handles `404 NotFound` tolerance, automatic finalizer attachment before `apply`, finalizer
+/// fencing on `is_deleting()`, `ObservedGeneration` stamping, and no-op `/status` diff skipping.
+pub fn reconcile_one<T: marrow.kube.Resource + std.Json>(
+    key: marrow.core.NamespacedName,
+) -> ReconcileReport needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock } fails { Error } {
+    let start_ns = std.sys.Clock.now()
+    let now_rfc3339 = std.time.format_rfc3339(std.sys.Clock.wall())
+
+    let (action, outcome, status_written) = provide { std.mem.Arena } {
+        reconcile_one_in_arena<T>(key, now_rfc3339)?
+    }
+
+    let elapsed_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
+    ReconcileReport {
+        key: key.clone(),
+        action: action,
+        outcome: outcome,
+        status_written: status_written,
+        elapsed_ms: elapsed_ms,
+    }
+}
+
+/// Runs `reconcile_one`, enforcing `timeout` via `with_timeout` when provided and converting
+/// timeout expiry into `Error.Timeout`.
+pub fn reconcile_one_timed<T: marrow.kube.Resource + std.Json>(
+    controller_name: str,
+    key: marrow.core.NamespacedName,
+    timeout: Option<std.time.Duration>,
+) -> ReconcileReport needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let .Some(limit) = timeout else {
+        return reconcile_one<T>(key)?
+    }
+    let start_ns = std.sys.Clock.now()
+    let res: Result<ReconcileReport, Error> = with_timeout(limit) {
+        try reconcile_one<T>(key)
+    } catch {
+        std.tasks.Timeout {} => {
+            let elapsed_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
+            fail Error.Timeout {
+                controller: controller_name.clone(),
+                key: key.clone(),
+                elapsed_ms: elapsed_ms,
+            }
+        }
+    }
+    res?
+}
+
+/// Controller coordinating a `WorkQueue<NamespacedName>`, typestate `ReconcileHandler`, and
+/// `MetricsRegistry` with both synchronous test drivers (`step_once`, `run_until_quiescent`) and
+/// concurrent worker pools (`run_workers`).
+///
+/// Holds linear `WorkQueue` and `MetricsRegistry` handles and must be explicitly closed via
+/// `Controller.close(move ctrl)`, while remaining `Shareable` across `fork` tasks.
+pub struct Controller<T> {
+    priv cfg: ControllerConfig,
+    priv workqueue: WorkQueue<marrow.core.NamespacedName>,
+    priv metrics: MetricsRegistry,
+    priv marker_count: u64,
+}
+
+/// Constructs a `Controller<T>` configured with `config`.
+pub fn Controller.new<T: marrow.kube.Resource + std.Json>(
+    config: ControllerConfig,
+) -> Controller<T> {
+    let q = WorkQueue.new<marrow.core.NamespacedName>(config.queue_config)
+    Controller {
+        cfg: config.clone(),
+        workqueue: move q,
+        metrics: MetricsRegistry.new(),
+        marker_count: 0,
+    }
+}
+
+/// Attaches a shared `MetricsRegistry` to `ctrl`, replacing its internal default registry.
+pub fn Controller.with_metrics<T: marrow.kube.Resource + std.Json>(
+    move ctrl: Controller<T>,
+    metrics: MetricsRegistry,
+) -> Controller<T> {
+    let Controller { cfg, workqueue, metrics: old_metrics, marker_count } = move ctrl
+    MetricsRegistry.close(move old_metrics)
+    Controller {
+        cfg: move cfg,
+        workqueue: move workqueue,
+        metrics: metrics.share(),
+        marker_count: marker_count,
+    }
+}
+
+/// Borrows `ctrl`'s configured controller name.
+pub fn Controller.name<T: marrow.kube.Resource + std.Json>(
+    ctrl: Controller<T>,
+) -> view str from { ctrl } {
+    ctrl.cfg.name
+}
+
+/// Returns a shared handle to `ctrl`'s underlying `WorkQueue<NamespacedName>`.
+pub fn Controller.queue<T: marrow.kube.Resource + std.Json>(
+    ctrl: Controller<T>,
+) -> WorkQueue<marrow.core.NamespacedName> {
+    ctrl.workqueue.share()
+}
+
+/// Enqueues `key` for reconciliation on `ctrl`.
+pub fn Controller.enqueue<T: marrow.kube.Resource + std.Json>(
+    ctrl: Controller<T>,
+    key: marrow.core.NamespacedName,
+) {
+    ctrl.workqueue.add(key)
+    ctrl.metrics.set_workqueue_depth(ctrl.cfg.name, ctrl.workqueue.len())
+}
+
+/// Executes one typestate reconcile cycle directly for `key` without popping from the queue.
+pub fn Controller.reconcile_key<T: marrow.kube.Resource + std.Json>(
+    ctrl: Controller<T>,
+    key: marrow.core.NamespacedName,
+) -> ReconcileReport needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock } fails { Error } {
+    let res = try reconcile_one<T>(key)
+    match res {
+        .Ok(report) => {
+            let label = match report.outcome {
+                .Done => "ok"
+                .Requeue => "requeue"
+                .RequeueAfter(_) => "requeue_after"
+            }
+            ctrl.metrics.inc_reconcile(ctrl.cfg.name, label)
+            ctrl.metrics.observe_reconcile_duration_ms(ctrl.cfg.name, report.elapsed_ms)
+            report
+        }
+        .Err(err) => {
+            ctrl.metrics.inc_reconcile(ctrl.cfg.name, "error")
+            fail err
+        }
+    }
+}
+
+priv fn resolve_ticket_from_report(
+    move ticket: WorkTicket<marrow.core.NamespacedName>,
+    report: ReconcileReport,
+    metrics: MetricsRegistry,
+    controller_name: str,
+    queue: WorkQueue<marrow.core.NamespacedName>,
+) needs { std.sys.Clock } {
+    if report.action is .FinalizerAdded {
+        WorkTicket.requeue_after(move ticket, std.time.nanos(0))
+    } else {
+        match report.outcome {
+            .Done => WorkTicket.ack(move ticket)
+            .Requeue => WorkTicket.requeue(move ticket)
+            .RequeueAfter(delay) => WorkTicket.requeue_after(move ticket, delay)
+        }
+    }
+    metrics.set_workqueue_depth(controller_name, queue.len())
+}
+
+/// Pops one immediately ready `WorkTicket` via `try_pop()`, runs the typestate lifecycle,
+/// resolves the ticket accurately (requeuing on retryable errors), and returns the report.
+pub fn Controller.step_once<T: marrow.kube.Resource + std.Json>(
+    ctrl: Controller<T>,
+) -> Option<ReconcileReport> needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock } fails { Error } {
+    let ticket_opt = ctrl.workqueue.try_pop()
+    let .Some(ticket) = move ticket_opt else {
+        ctrl.metrics.set_workqueue_depth(ctrl.cfg.name, ctrl.workqueue.len())
+        return .None
+    }
+    let key = ticket.key().clone()
+    let res = try ctrl.reconcile_key(key)
+    match res {
+        .Ok(report) => {
+            resolve_ticket_from_report(move ticket, report, ctrl.metrics, ctrl.cfg.name, ctrl.workqueue)
+            .Some(move report)
+        }
+        .Err(err) => {
+            if err.is_retryable() {
+                WorkTicket.requeue(move ticket)
+            } else {
+                WorkTicket.ack(move ticket)
+            }
+            ctrl.metrics.set_workqueue_depth(ctrl.cfg.name, ctrl.workqueue.len())
+            fail err
+        }
+    }
+}
+
+/// Drains `ctrl`'s workqueue until quiescent, advancing virtual clocks (`Clock.Test` / `SimClock`)
+/// across pending delayed items, and failing loudly with `Error.DidNotConverge` if `max_steps` is
+/// exceeded.
+pub fn Controller.run_until_quiescent<T: marrow.kube.Resource + std.Json>(
+    ctrl: Controller<T>,
+    max_steps: u64,
+) -> QuiescentReport needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock } fails { Error } {
+    let reports: Vec<ReconcileReport> = []
+    let steps = 0u64
+    let last_key = marrow.core.NamespacedName.new("", "")
+
+    while true {
+        if ctrl.workqueue.len() == 0 {
+            break
+        }
+        if steps >= max_steps {
+            fail Error.DidNotConverge {
+                controller: ctrl.cfg.name.clone(),
+                max_steps: max_steps,
+                last_key: last_key.clone(),
+            }
+        }
+        let stepped = ctrl.step_once()?
+        match stepped {
+            .Some(rep) => {
+                last_key = rep.key.clone()
+                reports.push(move rep)
+                steps += 1
+            }
+            .None => {
+                let .Some(wait_d) = ctrl.workqueue.next_delayed_wait() else {
+                    break
+                }
+                let before_ns = std.sys.Clock.now()
+                if wait_d.ns > 0 {
+                    std.sys.Clock.sleep(wait_d)
+                }
+                let after_ns = std.sys.Clock.now()
+                if after_ns <= before_ns && wait_d.ns > 0 {
+                    break
+                }
+            }
+        }
+    }
+
+    QuiescentReport {
+        steps: steps,
+        reports: move reports,
+    }
+}
+
+priv fn worker_loop<T: marrow.kube.Resource + std.Json>(
+    cfg: ControllerConfig,
+    queue: WorkQueue<marrow.core.NamespacedName>,
+    metrics: MetricsRegistry,
+    cancel: std.tasks.CancelToken,
+) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks } {
+    while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+        let ticket_opt = queue.pop()
+        let .Some(ticket) = move ticket_opt else {
+            return
+        }
+        let key = ticket.key().clone()
+        let res = try reconcile_one_timed<T>(
+            cfg.name,
+            key,
+            cfg.reconcile_timeout,
+        )
+        match res {
+            .Ok(report) => {
+                let label = match report.outcome {
+                    .Done => "ok"
+                    .Requeue => "requeue"
+                    .RequeueAfter(_) => "requeue_after"
+                }
+                metrics.inc_reconcile(cfg.name, label)
+                metrics.observe_reconcile_duration_ms(cfg.name, report.elapsed_ms)
+                resolve_ticket_from_report(move ticket, report, metrics, cfg.name, queue)
+            }
+            .Err(err) => {
+                let err_label = match err {
+                    .Timeout { .. } => "timeout"
+                    _ => "error"
+                }
+                metrics.inc_reconcile(cfg.name, err_label)
+                if err.is_retryable() {
+                    WorkTicket.requeue(move ticket)
+                } else {
+                    WorkTicket.ack(move ticket)
+                }
+                metrics.set_workqueue_depth(cfg.name, queue.len())
+            }
+        }
+    }
+}
+
+/// Runs `ctrl.cfg.concurrency` concurrent workers inside a structured `scope`, shutting down the
+/// workqueue and joining every in-flight worker cleanly when `cancel` fires.
+pub fn Controller.run_workers<T: marrow.kube.Resource + std.Json>(
+    ctrl: Controller<T>,
+    cancel: std.tasks.CancelToken,
+) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks } {
+    let workers = if ctrl.cfg.concurrency == 0 { 1u64 } else { ctrl.cfg.concurrency }
+    scope {
+        let cancel_watcher = fork {
+            let q_stop = ctrl.workqueue.share()
+            defer WorkQueue.close(move q_stop)
+            cancel.wait()
+            q_stop.shut_down()
+        }
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let h = fork {
+                let q_w = ctrl.workqueue.share()
+                defer WorkQueue.close(move q_w)
+                let m_w = ctrl.metrics.share()
+                defer MetricsRegistry.close(move m_w)
+                worker_loop<T>(ctrl.cfg, q_w, m_w, cancel)
+            }
+            handles.push_linear(move h)
+        }
+        handles.drain_with { move h =>
+            h.join_ok()
+        }
+        cancel_watcher.cancel()
+    }
+}
+
+/// Closes `ctrl`, shutting down and releasing its `WorkQueue` and `MetricsRegistry`.
+pub fn Controller.close<T: marrow.kube.Resource + std.Json>(
+    move ctrl: Controller<T>,
+) {
+    let Controller { cfg: _, workqueue, metrics, marker_count: _ } = move ctrl
+    workqueue.shut_down()
+    WorkQueue.close(move workqueue)
+    MetricsRegistry.close(move metrics)
+}
+
+priv fn json_num_eq(a: std.json.Number, b: std.json.Number) -> bool {
+    if a.text == b.text {
+        return true
+    }
+    let ia: Option<i64> = try std.num.parse_i64(a.text)
+    let ib: Option<i64> = try std.num.parse_i64(b.text)
+    if ia is .Some(va) {
+        if ib is .Some(vb) {
+            return va == vb
+        }
+    }
+    let fa: Option<f64> = try std.num.parse_f64(a.text)
+    let fb: Option<f64> = try std.num.parse_f64(b.text)
+    if fa is .Some(va) {
+        if fb is .Some(vb) {
+            return va == vb
+        }
+    }
+    false
+}
+
+priv fn json_val_semantic_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: va } => {
+            match b {
+                .Bool { value: vb } => va == vb
+                _ => false
+            }
+        }
+        .Number { value: va } => {
+            match b {
+                .Number { value: vb } => json_num_eq(va, vb)
+                _ => false
+            }
+        }
+        .Str { value: va } => {
+            match b {
+                .Str { value: vb } => va == vb
+                _ => false
+            }
+        }
+        .List { items: ia } => {
+            match b {
+                .List { items: ib } => {
+                    if ia.len() != ib.len() {
+                        return false
+                    }
+                    for i in 0..ia.len() {
+                        if !json_val_semantic_eq(ia[i], ib[i]) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .Object { keys: ka, values: va } => {
+            match b {
+                .Object { keys: kb, values: vb } => {
+                    let map_a = Map.new<str, u64>()
+                    for i in 0..ka.len() {
+                        map_a.insert(ka[i].clone(), i)
+                    }
+                    let map_b = Map.new<str, u64>()
+                    for i in 0..kb.len() {
+                        map_b.insert(kb[i].clone(), i)
+                    }
+                    if map_a.len() != map_b.len() {
+                        return false
+                    }
+                    let keys_a = map_a.keys_view()
+                    for i in 0..keys_a.len {
+                        let k = keys_a[i]
+                        let .Some(idx_a) = map_a.lookup(k) else { return false }
+                        let .Some(idx_b) = map_b.lookup(k) else { return false }
+                        if !json_val_semantic_eq(va[idx_a], vb[idx_b]) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `a` and `b` parse as semantically equivalent JSON values, ignoring
+/// insignificant whitespace and object key ordering.
+pub fn json_semantic_eq(a: str, b: str) -> bool fails { Error } {
+    let va = std.json.Value.parse(a) catch {
+        err => fail Error.decode("json_semantic_eq(a)", err.format())
+    }
+    let vb = std.json.Value.parse(b) catch {
+        err => fail Error.decode("json_semantic_eq(b)", err.format())
+    }
+    json_val_semantic_eq(va, vb)
+}
+
+/// Result returned by `apply_if_changed<T>`.
+@derive(std.Eq, std.Show, Copy)
+pub enum ApplyResult<T> {
+    /// Desired object matched the current cached snapshot semantically; `0` API calls issued.
+    Unchanged,
+    /// Server-Side Apply was issued and returned the server-updated object.
+    Applied(T),
+}
+
+/// Applies `desired` via Server-Side Apply only when `current` is `.None` or semantically differs
+/// from `desired` according to `json_semantic_eq`.
+pub fn apply_if_changed<T: marrow.kube.Resource + std.Json>(
+    ns: str,
+    name: str,
+    options: marrow.core.ApplyOptions,
+    desired: T,
+    current: Option<T>,
+) -> ApplyResult<T> needs { marrow.kube.Api } fails { Error } {
+    if current is .Some(cur) {
+        let cur_json = std.json.encode(cur)
+        let des_json = std.json.encode(desired)
+        if json_semantic_eq(cur_json, des_json)? {
+            return ApplyResult.Unchanged
+        }
+    }
+    let applied = marrow.kube.apply<T>(ns, name, options, desired) catch {
+        err => fail Error.from_api(err)
+    }
+    ApplyResult.Applied(move applied)
+}

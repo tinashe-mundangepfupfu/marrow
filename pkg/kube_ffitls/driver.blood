@@ -1,0 +1,603 @@
+namespace marrow.kube.ffitls
+
+priv const FLAG_INSECURE_SKIP_VERIFY: u32 = 1u32
+priv const FLAG_VERIFY_HOSTNAME: u32 = 2u32
+priv const FLAG_MIN_TLS_13: u32 = 4u32
+priv const FLAG_ALLOW_H2: u32 = 8u32
+
+priv const DEFAULT_REQUEST_TIMEOUT_MS: i64 = 30_000
+priv const DEFAULT_STREAM_OPEN_TIMEOUT_MS: i64 = 30_000
+priv const STREAM_POLL_MS: i64 = 1_000
+priv const STREAM_READ_BUF_BYTES: u64 = 16_384
+
+priv shareable extern service CurlTls {
+    fn copy_version(mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_copy_version";
+    fn request(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        ca_pem: [u8],
+        cert_pem: [u8],
+        key_pem: [u8],
+        flags: u32,
+        timeout_ms: i64,
+    ) -> u64 = "marrow_tls_request";
+    fn resp_status(handle: u64) -> i32 = "marrow_tls_resp_status";
+    fn resp_curl_code(handle: u64) -> i32 = "marrow_tls_resp_curl_code";
+    fn resp_copy_err(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_resp_copy_err";
+    fn resp_copy_headers(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_resp_copy_headers";
+    fn resp_copy_body(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_resp_copy_body";
+    fn resp_free(handle: u64) = "marrow_tls_resp_free";
+    fn stream_open(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        ca_pem: [u8],
+        cert_pem: [u8],
+        key_pem: [u8],
+        flags: u32,
+        timeout_ms: i64,
+    ) -> u64 = "marrow_tls_stream_open";
+    fn stream_status(handle: u64) -> i32 = "marrow_tls_stream_status";
+    fn stream_curl_code(handle: u64) -> i32 = "marrow_tls_stream_curl_code";
+    fn stream_copy_err(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_stream_copy_err";
+    fn stream_copy_headers(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_stream_copy_headers";
+    fn stream_read(handle: u64, mut dst: [u8], timeout_ms: i64) -> i64 = "marrow_tls_stream_read";
+    fn stream_close(handle: u64) = "marrow_tls_stream_close";
+}
+
+priv fn join_server_url(server_url: str, path_and_query: str) -> str {
+    let end = server_url.len()
+    while end > 0 && server_url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let base: view str = server_url[0..end]
+    let out = std.bytes.Bytes.with_capacity(base.len() + path_and_query.len() + 1)
+    out.push_str(base)
+    if !path_and_query.is_empty() {
+        if !path_and_query.starts_with("/") {
+            out.push_byte('/')
+        }
+        out.push_str(path_and_query)
+    }
+    out.to_str() catch { std.Malformed { .. } => server_url.clone() }
+}
+
+priv fn extract_url_host(url: str) -> str {
+    let rest: str = if url.starts_with("https://") {
+        let s: view str = url[8..url.len()]
+        s.to_owned()
+    } else if url.starts_with("http://") {
+        let s: view str = url[7..url.len()]
+        s.to_owned()
+    } else {
+        url.clone()
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let authority: view str = rest[0..end]
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch { std.NotFound { .. } => authority.len() }
+        if close < authority.len() {
+            let host: view str = authority[0..(close + 1)]
+            return host.to_owned()
+        }
+        return authority.to_owned()
+    }
+    let colon = authority.find(":") catch { std.NotFound { .. } => authority.len() }
+    let host: view str = authority[0..colon]
+    host.to_owned()
+}
+
+priv fn valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            continue
+        }
+        // Remaining RFC 9110 tchar punctuation (39 is apostrophe).
+        if c != '!' && c != '#' && c != '$' && c != '%' && c != '&' && c != 39
+            && c != '*' && c != '+' && c != '-' && c != '.' && c != '^' && c != '_'
+            && c != 96 && c != '|' && c != '~' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn encode_headers_crlf(headers: Vec<marrow.kube.HttpHeader>) -> Vec<u8> fails { marrow.kube.TransportError } {
+    if headers.is_empty() {
+        return []
+    }
+    let out = std.bytes.Bytes.with_capacity(headers.len() * 32)
+    for i in 0..headers.len() {
+        if !valid_header_name(headers[i].name) {
+            fail marrow.kube.TransportError.ProtocolError { detail: "invalid HTTP header name" }
+        }
+        for j in 0..headers[i].value.len() {
+            let c = headers[i].value.byte(j)
+            if (c < 32 && c != 9) || c == 127 {
+                fail marrow.kube.TransportError.ProtocolError { detail: "invalid HTTP header value" }
+            }
+        }
+        out.push_str(headers[i].name)
+        out.push_str(": ")
+        out.push_str(headers[i].value)
+        out.push_str("\r\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_headers_crlf(raw: str) -> Vec<marrow.kube.HttpHeader> {
+    if raw.is_empty() {
+        return []
+    }
+    let lines = raw.lines()
+    let out: Vec<marrow.kube.HttpHeader> = Vec.with_capacity<marrow.kube.HttpHeader>(lines.len())
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") catch { std.NotFound { .. } => continue }
+        let name_part: view str = line[0..colon]
+        let name = name_part.trim()
+        let val: str = if (colon + 1) < line.len() {
+            let val_part: view str = line[(colon + 1)..line.len()]
+            val_part.trim()
+        } else {
+            ""
+        }
+        if !name.is_empty() {
+            out.push(marrow.kube.HttpHeader.new(name, val))
+        }
+    }
+    out
+}
+
+priv fn compute_flags(config: marrow.kube.http.FfiTlsConfig) -> u32 {
+    let flags: u32 = 0u32
+    if config.cluster.insecure_skip_tls_verify {
+        flags = flags | FLAG_INSECURE_SKIP_VERIFY
+    }
+    if config.verify_hostname {
+        flags = flags | FLAG_VERIFY_HOSTNAME
+    }
+    if config.min_tls_version == "1.3" {
+        flags = flags | FLAG_MIN_TLS_13
+    }
+    for i in 0..config.alpn_protocols.len() {
+        if config.alpn_protocols[i] == "h2" {
+            flags = flags | FLAG_ALLOW_H2
+            break
+        }
+    }
+    flags
+}
+
+priv fn copy_resp_err(handle: u64) -> str needs { CurlTls } {
+    let probe: Vec<u8> = []
+    let total = CurlTls.resp_copy_err(handle, mut probe).to_u64()
+    if total == 0 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(total, 0)
+    let copied = CurlTls.resp_copy_err(handle, mut buf).to_u64()
+    if copied < buf.len() {
+        buf.truncate(copied)
+    }
+    std.text.from_utf8(buf) catch { std.Malformed { .. } => "libcurl error" }
+}
+
+priv fn copy_resp_headers(handle: u64) -> Vec<marrow.kube.HttpHeader> needs { CurlTls } {
+    let probe: Vec<u8> = []
+    let total = CurlTls.resp_copy_headers(handle, mut probe).to_u64()
+    if total == 0 {
+        return []
+    }
+    let buf = Vec.filled<u8>(total, 0)
+    let copied = CurlTls.resp_copy_headers(handle, mut buf).to_u64()
+    if copied < buf.len() {
+        buf.truncate(copied)
+    }
+    let .Ok(text) = try std.text.from_utf8(buf) else { return [] }
+    parse_headers_crlf(text)
+}
+
+priv fn copy_resp_body(handle: u64) -> str needs { CurlTls } fails { marrow.kube.TransportError } {
+    let probe: Vec<u8> = []
+    let total = CurlTls.resp_copy_body(handle, mut probe).to_u64()
+    if total == 0 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(total, 0)
+    let copied = CurlTls.resp_copy_body(handle, mut buf).to_u64()
+    if copied < buf.len() {
+        buf.truncate(copied)
+    }
+    std.text.from_utf8(buf) catch {
+        std.Malformed { .. } => fail marrow.kube.TransportError.ProtocolError {
+            detail: "HTTP response body is not valid UTF-8",
+        }
+    }
+}
+
+priv fn copy_stream_err(handle: u64) -> str needs { CurlTls } {
+    let probe: Vec<u8> = []
+    let total = CurlTls.stream_copy_err(handle, mut probe).to_u64()
+    if total == 0 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(total, 0)
+    let copied = CurlTls.stream_copy_err(handle, mut buf).to_u64()
+    if copied < buf.len() {
+        buf.truncate(copied)
+    }
+    std.text.from_utf8(buf) catch { std.Malformed { .. } => "libcurl stream error" }
+}
+
+priv fn copy_stream_headers(handle: u64) -> Vec<marrow.kube.HttpHeader> needs { CurlTls } {
+    let probe: Vec<u8> = []
+    let total = CurlTls.stream_copy_headers(handle, mut probe).to_u64()
+    if total == 0 {
+        return []
+    }
+    let buf = Vec.filled<u8>(total, 0)
+    let copied = CurlTls.stream_copy_headers(handle, mut buf).to_u64()
+    if copied < buf.len() {
+        buf.truncate(copied)
+    }
+    let .Ok(text) = try std.text.from_utf8(buf) else { return [] }
+    parse_headers_crlf(text)
+}
+
+priv fn is_curl_tls_error(code: i32) -> bool {
+    code == 4
+        || code == 35
+        || code == 53
+        || code == 54
+        || code == 58
+        || code == 59
+        || code == 60
+        || code == 64
+        || code == 66
+        || code == 77
+        || code == 80
+        || code == 82
+        || code == 83
+        || code == 90
+        || code == 91
+        || code == 98
+}
+
+priv fn map_curl_error(
+    code: i32,
+    err_msg: str,
+    url: str,
+    in_stream_read: bool,
+) -> marrow.kube.TransportError {
+    let detail = if err_msg.is_empty() {
+        "libcurl error code $code"
+    } else {
+        "libcurl($code): $err_msg"
+    }
+    if code == 1 || code == 3 {
+        return marrow.kube.TransportError.InvalidUrl {
+            url: url.clone(),
+            detail: move detail,
+        }
+    }
+    if code == 5 || code == 6 {
+        return marrow.kube.TransportError.DnsFailed {
+            host: extract_url_host(url),
+            detail: move detail,
+        }
+    }
+    if code == 7 {
+        return marrow.kube.TransportError.ConnectionFailed {
+            detail: move detail,
+        }
+    }
+    if code == 28 {
+        return marrow.kube.TransportError.Timeout {
+            detail: move detail,
+        }
+    }
+    if is_curl_tls_error(code) {
+        return marrow.kube.TransportError.TlsError {
+            detail: move detail,
+        }
+    }
+    if code == 8 || code == 16 || code == 92 {
+        return marrow.kube.TransportError.ProtocolError {
+            detail: move detail,
+        }
+    }
+    if in_stream_read || code == 18 || code == 52 {
+        return marrow.kube.TransportError.StreamClosed {
+            detail: move detail,
+        }
+    }
+    marrow.kube.TransportError.IoFailed {
+        detail: move detail,
+    }
+}
+
+priv fn free_resp_handle(handle: u64) needs { CurlTls } {
+    CurlTls.resp_free(handle)
+}
+
+priv fn make_stream_table() -> std.sync.Shared<std.sync.Mutex<Map<u64, u64>>> {
+    std.sync.Shared.new_mutex<Map<u64, u64>>(Map.new<u64, u64>())
+}
+
+priv fn close_all_streams_and_release(
+    move table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
+) needs { CurlTls } {
+    let handles: Vec<u64> = table.with_mutex { mut slots =>
+        let out: Vec<u64> = []
+        slots.for_each { _id, handle => out.push(handle) }
+        slots = Map.new<u64, u64>()
+        out
+    }
+    for i in 0..handles.len() {
+        if handles[i] != 0 {
+            CurlTls.stream_close(handles[i])
+        }
+    }
+    std.sync.Shared.release_mutex(move table)
+}
+
+priv fn execute_oneshot(
+    config: marrow.kube.http.FfiTlsConfig,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.HttpResponse needs { CurlTls } fails { marrow.kube.TransportError } {
+    marrow.kube.http.validate_ffitls_config(config)?
+    let full_url = join_server_url(config.cluster.server_url, req.path_and_query)
+    let method_bytes = std.bytes.of_str(req.method.as_str())
+    let url_bytes = std.bytes.of_str(full_url)
+    let header_bytes = encode_headers_crlf(req.headers)?
+    let body_bytes = std.bytes.of_str(req.body)
+    let ca_bytes: Vec<u8> = match config.cluster.ca_pem {
+        .Some(pem) => std.bytes.of_str(pem)
+        .None => []
+    }
+    let cert_bytes: Vec<u8> = match config.cluster.auth {
+        .ClientCert { cert_pem, .. } => std.bytes.of_str(cert_pem)
+        _ => []
+    }
+    let key_bytes: Vec<u8> = match config.cluster.auth {
+        .ClientCert { key_pem, .. } => std.bytes.of_str(key_pem)
+        _ => []
+    }
+    let flags = compute_flags(config)
+
+    let handle = CurlTls.request(
+        method_bytes,
+        url_bytes,
+        header_bytes,
+        body_bytes,
+        ca_bytes,
+        cert_bytes,
+        key_bytes,
+        flags,
+        DEFAULT_REQUEST_TIMEOUT_MS,
+    )
+    if handle == 0 {
+        fail marrow.kube.TransportError.IoFailed {
+            detail: "libcurl failed to allocate response handle",
+        }
+    }
+    defer free_resp_handle(handle)
+
+    let code = CurlTls.resp_curl_code(handle)
+    if code != 0 {
+        let err_msg = copy_resp_err(handle)
+        fail map_curl_error(code, err_msg, full_url, false)
+    }
+    let raw_status = CurlTls.resp_status(handle)
+    if raw_status < 100 || raw_status > 599 {
+        fail marrow.kube.TransportError.ProtocolError {
+            detail: "invalid HTTP response status code $raw_status",
+        }
+    }
+    let headers = copy_resp_headers(handle)
+    let body = copy_resp_body(handle)?
+    marrow.kube.HttpResponse {
+        status: raw_status.to_u16(),
+        headers: move headers,
+        body: move body,
+    }
+}
+
+priv fn open_native_stream(
+    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
+    config: marrow.kube.http.FfiTlsConfig,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.OpenedStream needs { CurlTls } fails { marrow.kube.TransportError } {
+    marrow.kube.http.validate_ffitls_config(config)?
+    let full_url = join_server_url(config.cluster.server_url, req.path_and_query)
+    let method_bytes = std.bytes.of_str(req.method.as_str())
+    let url_bytes = std.bytes.of_str(full_url)
+    let header_bytes = encode_headers_crlf(req.headers)?
+    let body_bytes = std.bytes.of_str(req.body)
+    let ca_bytes: Vec<u8> = match config.cluster.ca_pem {
+        .Some(pem) => std.bytes.of_str(pem)
+        .None => []
+    }
+    let cert_bytes: Vec<u8> = match config.cluster.auth {
+        .ClientCert { cert_pem, .. } => std.bytes.of_str(cert_pem)
+        _ => []
+    }
+    let key_bytes: Vec<u8> = match config.cluster.auth {
+        .ClientCert { key_pem, .. } => std.bytes.of_str(key_pem)
+        _ => []
+    }
+    let flags = compute_flags(config)
+
+    let handle = CurlTls.stream_open(
+        method_bytes,
+        url_bytes,
+        header_bytes,
+        body_bytes,
+        ca_bytes,
+        cert_bytes,
+        key_bytes,
+        flags,
+        DEFAULT_STREAM_OPEN_TIMEOUT_MS,
+    )
+    if handle == 0 {
+        fail marrow.kube.TransportError.IoFailed {
+            detail: "libcurl failed to allocate stream handle",
+        }
+    }
+    let code = CurlTls.stream_curl_code(handle)
+    if code != 0 {
+        let err_msg = copy_stream_err(handle)
+        CurlTls.stream_close(handle)
+        fail map_curl_error(code, err_msg, full_url, false)
+    }
+    let raw_status = CurlTls.stream_status(handle)
+    if raw_status < 100 || raw_status > 599 {
+        CurlTls.stream_close(handle)
+        fail marrow.kube.TransportError.ProtocolError {
+            detail: "invalid HTTP streaming response status code $raw_status",
+        }
+    }
+    let headers = copy_stream_headers(handle)
+    let stream_id = std.sync.next_unique_id()
+    table.with_mutex { mut slots => slots.insert(stream_id, handle) }
+    marrow.kube.OpenedStream.new(
+        raw_status.to_u16(),
+        headers,
+        marrow.kube.ByteStream.from_raw_id(stream_id),
+    )
+}
+
+// A zero slot is reserved by one reader. A concurrent close removes the reservation,
+// leaving the reader responsible for freeing its handle once the C call has returned.
+priv fn claim_stream(
+    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
+    id: u64,
+) -> Option<u64> {
+    table.with_mutex { mut slots =>
+        let handle = slots.lookup(id)
+        if handle is .Some(h) {
+            if h != 0 { slots.insert(id, 0) }
+        }
+        handle
+    }
+}
+
+priv fn return_stream(
+    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
+    id: u64,
+    handle: u64,
+) needs { CurlTls } {
+    let closed = table.with_mutex { mut slots =>
+        if !slots.contains(id) { return true }
+        slots.insert(id, handle)
+        false
+    }
+    if closed { CurlTls.stream_close(handle) }
+}
+
+priv fn read_native_stream(
+    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
+    id: u64,
+) -> marrow.kube.StreamChunk needs { CurlTls } fails { marrow.kube.TransportError } {
+    let .Some(raw_handle) = claim_stream(table, id) else {
+        return marrow.kube.StreamChunk.Eof
+    }
+    if raw_handle == 0 {
+        fail marrow.kube.TransportError.ProtocolError { detail: "concurrent read on the same watch stream" }
+    }
+    defer return_stream(table, id, raw_handle)
+    let buf = Vec.filled<u8>(STREAM_READ_BUF_BYTES, 0)
+    let n = CurlTls.stream_read(raw_handle, mut buf, STREAM_POLL_MS)
+    if n == -2 { fail marrow.kube.TransportError.ReadPending }
+    if n > 0 {
+        let count = n.to_u64()
+        if count < buf.len() {
+            buf.truncate(count)
+        }
+        return marrow.kube.StreamChunk.Data(move buf)
+    }
+    if n == 0 {
+        return marrow.kube.StreamChunk.Eof
+    }
+    let code = CurlTls.stream_curl_code(raw_handle)
+    let err_msg = copy_stream_err(raw_handle)
+    fail map_curl_error(code, err_msg, "", true)
+}
+
+priv fn close_native_stream(
+    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
+    id: u64,
+) needs { CurlTls } {
+    let raw_handle = table.with_mutex { mut slots => slots.remove(id) ?? 0u64 }
+    if raw_handle != 0 {
+        CurlTls.stream_close(raw_handle)
+    }
+}
+
+priv layer LibcurlInfoImpl: NativeTlsInfo needs { CurlTls } {
+    fn backend_version() -> str {
+        let probe: Vec<u8> = []
+        let total = CurlTls.copy_version(mut probe).to_u64()
+        if total == 0 {
+            return ""
+        }
+        let buf = Vec.filled<u8>(total, 0)
+        let copied = CurlTls.copy_version(mut buf).to_u64()
+        if copied < buf.len() {
+            buf.truncate(copied)
+        }
+        std.text.from_utf8(buf) catch { std.Malformed { .. } => "libcurl/unknown" }
+    }
+}
+
+priv layer LibcurlDriverImpl: marrow.kube.http.FfiTlsDriver needs { CurlTls } {
+    let streams: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>> = make_stream_table()
+    defer close_all_streams_and_release(move streams)
+
+    fn execute(
+        config: marrow.kube.http.FfiTlsConfig,
+        req: marrow.kube.HttpRequest,
+    ) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
+        execute_oneshot(config, req)?
+    }
+
+    fn open_stream(
+        config: marrow.kube.http.FfiTlsConfig,
+        req: marrow.kube.HttpRequest,
+    ) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
+        open_native_stream(streams, config, req)?
+    }
+
+    fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
+        read_native_stream(streams, id)?
+    }
+
+    fn close_stream(id: u64) {
+        close_native_stream(streams, id)
+    }
+}
+
+/// Audited native-TLS `FfiTlsDriver` layer backed by system `libcurl` (`OpenSSL`/`LibreSSL`
+/// SSL backend with in-memory `CURLOPT_CAINFO_BLOB`, `CURLOPT_SSLCERT_BLOB`, and
+/// `CURLOPT_SSLKEY_BLOB` mTLS support, plus `curl_multi` streaming watches).
+///
+/// Encapsulates the private `CurlTls` C-FFI service so callers provide `LibcurlDriver`
+/// directly alongside `marrow.kube.http.FfiTls(config)` and `marrow.kube.Api.Live` with zero
+/// `std.ffi.*`, `http.*`, or `tls.*` types in any public signature (`AC-UPG-01`).
+pub layer LibcurlDriver = { CurlTls, LibcurlDriverImpl, LibcurlInfoImpl }

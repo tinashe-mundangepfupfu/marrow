@@ -1,0 +1,503 @@
+namespace examples.cronjob
+
+priv fn make_test_cluster(initial_clock: str) -> marrow.kube.MemoryCluster {
+    marrow.kube.MemoryCluster.new()
+        .with_clock_rfc3339(initial_clock)
+        .with_resource(
+            marrow.kube.Resource.gvr<CronJob>(),
+            marrow.kube.ResourceOptions.namespaced_with_status(),
+        )
+        .with_resource(
+            marrow.kube.Resource.gvr<Job>(),
+            marrow.kube.ResourceOptions.namespaced(),
+        )
+}
+
+priv fn make_admission_review_json(uid: str, op: str, obj_json: str) -> str {
+    "{\"apiVersion\":\"admission.k8s.io/v1\",\"kind\":\"AdmissionReview\",\"request\":{\"uid\":\"${uid}\",\"kind\":{\"group\":\"batch.example.io\",\"version\":\"v1\",\"kind\":\"CronJob\"},\"resource\":{\"group\":\"batch.example.io\",\"version\":\"v1\",\"resource\":\"cronjobs\"},\"name\":\"nightly\",\"namespace\":\"default\",\"operation\":\"${op}\",\"object\":${obj_json}}}"
+}
+
+priv fn reconcile_twice(
+    key: marrow.core.NamespacedName,
+) needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.sys.Clock } fails { marrow.ctrl.Error } {
+    // First pass attaches finalizer (Requeue), second pass runs apply_raw.
+    let _ = marrow.ctrl.reconcile_one<CronJob>(key)?
+    let _ = marrow.ctrl.reconcile_one<CronJob>(key)?
+}
+
+// ---------------------------------------------------------------------------
+// AC-604: CRD, RBAC, and Webhook YAML generation + yaml.parse round-trip
+// ---------------------------------------------------------------------------
+
+test "AC-604: CRD, RBAC, and webhook specs emit valid Kubernetes YAML parsed cleanly by yaml.parse" {
+    assert version() == marrow.core.version()
+    assert marrow.cron.version() == version()
+
+    let crd = crd_spec()
+    crd.validate()?
+    let crd_yaml = crd.to_yaml()?
+    assert crd_yaml.contains("apiVersion: apiextensions.k8s.io/v1")
+    assert crd_yaml.contains("kind: CustomResourceDefinition")
+    assert crd_yaml.contains("name: cronjobs.batch.example.io")
+    assert crd_yaml.contains("concurrencyPolicy")
+    assert crd_yaml.contains("successfulJobsHistoryLimit")
+    assert crd_yaml.contains("failedJobsHistoryLimit")
+    assert crd_yaml.contains("Schedule")
+    assert crd_yaml.contains("Suspend")
+    assert crd_yaml.contains("Active")
+    assert crd_yaml.contains("status: {}")
+    let _parsed_crd = yaml.parse(crd_yaml)?
+
+    let rbac = rbac_spec()
+    rbac.validate()?
+    let rbac_yaml = rbac.to_yaml()?
+    assert rbac_yaml.contains("apiVersion: rbac.authorization.k8s.io/v1")
+    assert rbac_yaml.contains("kind: ClusterRole")
+    assert rbac_yaml.contains("cronjobs/status")
+    assert rbac_yaml.contains("cronjobs/finalizers")
+    assert rbac_yaml.contains("jobs")
+    let _parsed_rbac = yaml.parse(rbac_yaml)?
+
+    let svc = marrow.core.NamespacedName.new("cronjob-system", "cronjob-webhook-service")
+    let mwh = mutating_webhook_spec(svc)
+    mwh.validate()?
+    let mwh_yaml = mwh.to_yaml()?
+    assert mwh_yaml.contains("kind: MutatingWebhookConfiguration")
+    let _parsed_mwh = yaml.parse(mwh_yaml)?
+
+    let vwh = validating_webhook_spec(svc)
+    vwh.validate()?
+    let vwh_yaml = vwh.to_yaml()?
+    assert vwh_yaml.contains("kind: ValidatingWebhookConfiguration")
+    let _parsed_vwh = yaml.parse(vwh_yaml)?
+}
+
+// ---------------------------------------------------------------------------
+// Single-Source-of-Truth Defaulting & Validating Webhooks
+// ---------------------------------------------------------------------------
+
+test "Webhook defaulting emits RFC 6902 JSON Patch and validating enforces schema + cron syntax" {
+    // 1. Defaulting webhook fills missing concurrencyPolicy, history limits, suspend, and jobImage.
+    let sparse_obj = "{\"apiVersion\":\"batch.example.io/v1\",\"kind\":\"CronJob\",\"metadata\":{\"name\":\"nightly\",\"namespace\":\"default\"},\"spec\":{\"schedule\":\"*/5 * * * *\"}}"
+    let def_req = make_admission_review_json("uid-def-1", "CREATE", sparse_obj)
+    let def_resp_json = handle_defaulting(def_req)?
+    let def_review = marrow.webhook.parse_admission_review(def_resp_json)?
+    let .Some(def_resp) = def_review.response else { assert false; return }
+    assert def_resp.uid == "uid-def-1"
+    assert def_resp.allowed
+    assert def_resp.patch_type == .Some("JSONPatch")
+    let .Some(b64) = def_resp.patch_base64 else { assert false; return }
+    let patch_json = marrow.webhook.decode_base64(b64)?
+    assert patch_json.contains("/spec/concurrencyPolicy")
+    assert patch_json.contains("\"Allow\"")
+    assert patch_json.contains("/spec/successfulJobsHistoryLimit")
+    assert patch_json.contains("/spec/jobImage")
+    assert patch_json.contains("busybox:latest")
+
+    // 2. Validating webhook allows a valid CronJob.
+    let valid_obj = std.json.encode(CronJob.new("default", "nightly", "*/5 * * * *"))
+    let val_ok_req = make_admission_review_json("uid-val-ok", "CREATE", valid_obj)
+    let val_ok_resp = marrow.webhook.parse_admission_review(handle_validating(val_ok_req)?)?
+    let .Some(r_ok) = val_ok_resp.response else { assert false; return }
+    assert r_ok.uid == "uid-val-ok"
+    assert r_ok.allowed
+
+    // 3. Validating webhook rejects invalid cron expression ("not a cron").
+    let bad_cron_obj = std.json.encode(CronJob.new("default", "nightly", "not a cron"))
+    let val_bad_cron_req = make_admission_review_json("uid-val-cron", "CREATE", bad_cron_obj)
+    let val_bad_cron_resp = marrow.webhook.parse_admission_review(handle_validating(val_bad_cron_req)?)?
+    let .Some(r_cron) = val_bad_cron_resp.response else { assert false; return }
+    assert r_cron.uid == "uid-val-cron"
+    assert !r_cron.allowed
+    let .Some(st_cron) = r_cron.status else { assert false; return }
+    assert st_cron.code == 422u16
+    assert st_cron.message.contains("invalid cron expression")
+
+    // 4. Validating webhook rejects schema violation (history limit > max 100).
+    let bad_schema_obj = "{\"apiVersion\":\"batch.example.io/v1\",\"kind\":\"CronJob\",\"metadata\":{\"name\":\"nightly\",\"namespace\":\"default\"},\"spec\":{\"schedule\":\"@hourly\",\"successfulJobsHistoryLimit\":500}}"
+    let val_bad_schema_req = make_admission_review_json("uid-val-schema", "CREATE", bad_schema_obj)
+    let val_bad_schema_resp = marrow.webhook.parse_admission_review(handle_validating(val_bad_schema_req)?)?
+    let .Some(r_schema) = val_bad_schema_resp.response else { assert false; return }
+    assert !r_schema.allowed
+    let .Some(st_schema) = r_schema.status else { assert false; return }
+    assert st_schema.code == 422u16
+    assert st_schema.message.contains("successfulJobsHistoryLimit")
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Virtual-Time Scheduling & ConcurrencyPolicy (Allow/Forbid/Replace)
+// ---------------------------------------------------------------------------
+
+test "AC-604: Virtual-time Allow policy spawns concurrent owned Jobs at exact cron ticks" {
+    let cluster = make_test_cluster("1970-01-01T00:00:00Z")
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let events = marrow.ctrl.MemoryEvents.new()
+    defer marrow.ctrl.MemoryEvents.close(move events)
+
+    let cj = CronJob.new("default", "every5", "*/5 * * * *")
+    cj.spec.concurrency_policy = .Allow
+    cj.spec.job_image = "alpine:3.20"
+    cj.spec.job_command = ["echo", "tick"]
+    let _ = cluster.seed<CronJob>("default", cj)?
+
+    let key = marrow.core.NamespacedName.new("default", "every5")
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            provide {
+                marrow.kube.Api.Memory(cluster),
+                marrow.ctrl.EventRecorder.Memory(events),
+                CronJobReconciler,
+            } {
+                std.sys.Clock.TestControl.reset()
+                // Tick 0 (t = 0s): attaches finalizer then spawns every5-0.
+                let ctrl = marrow.ctrl.Controller.new<CronJob>(marrow.ctrl.ControllerConfig.new("ticks"))
+                defer marrow.ctrl.Controller.close(move ctrl)
+                ctrl.enqueue(key)
+                let _ = ctrl.step_once()?
+                let .Some(first) = ctrl.step_once()? else { assert false; return }
+                assert first.outcome == .RequeueAfter(std.time.seconds(300))
+                let queue = ctrl.queue()
+                defer marrow.ctrl.WorkQueue.close(move queue)
+                assert queue.delayed_len() == 1u64
+
+                let after_t0 = marrow.kube.get<CronJob>("default", "every5")?
+                assert after_t0.metadata.has_finalizer(FINALIZER)
+                assert after_t0.status.active_jobs == ["every5-0"]
+                assert after_t0.status.last_schedule_time == .Some("1970-01-01T00:00:00Z")
+                assert marrow.core.is_condition_true(after_t0.status.conditions.view_of(), "Ready")
+                assert next_requeue_delay(after_t0.spec, 0u64) == .Some(std.time.seconds(300))
+
+                // Verify spawned Job carries controller OwnerReference, label, scheduled-at annotation, and batch/v1 wire spec.
+                let job0 = marrow.kube.get<Job>("default", "every5-0")?
+                assert job0.metadata.is_owned_by(after_t0.metadata.uid)
+                assert job0.metadata.label("cronjob") == .Some("every5")
+                assert job0.metadata.annotation(SCHEDULED_AT_ANNOTATION) == .Some("1970-01-01T00:00:00Z")
+                assert job0.scheduled_at_epoch_secs() == 0u64
+                assert job0.phase() == .Running
+                assert job0.spec.template.spec.restart_policy == "OnFailure"
+                assert job0.spec.template.spec.containers.len() == 1u64
+                assert job0.spec.template.spec.containers[0].name == "worker"
+                assert job0.spec.template.spec.containers[0].image == "alpine:3.20"
+                assert job0.spec.template.spec.containers[0].command == ["echo", "tick"]
+
+                let wire_json = std.json.encode(job0)
+                assert wire_json.contains("\"restartPolicy\":\"OnFailure\"")
+                assert wire_json.contains("\"containers\":[{\"name\":\"worker\",\"image\":\"alpine:3.20\",\"command\":[\"echo\",\"tick\"]}]")
+                assert wire_json.contains("\"batch.example.io/scheduled-at\":\"1970-01-01T00:00:00Z\"")
+
+                // Verify real Kubernetes batch/v1 Job JSON with extra server fields decodes cleanly.
+                let k8s_job_json = "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"metadata\":{\"name\":\"every5-0\",\"namespace\":\"default\",\"annotations\":{\"batch.example.io/scheduled-at\":\"1970-01-01T00:00:00Z\"}},\"spec\":{\"backoffLimit\":6,\"completions\":1,\"parallelism\":1,\"selector\":{\"matchLabels\":{\"batch.kubernetes.io/job-name\":\"every5-0\"}},\"template\":{\"metadata\":{\"creationTimestamp\":null},\"spec\":{\"dnsPolicy\":\"ClusterFirst\",\"restartPolicy\":\"OnFailure\",\"containers\":[{\"name\":\"worker\",\"image\":\"alpine:3.20\",\"command\":[\"echo\",\"tick\"],\"imagePullPolicy\":\"IfNotPresent\",\"resources\":{}}]}}},\"status\":{\"startTime\":\"1970-01-01T00:00:01Z\",\"completionTime\":\"1970-01-01T00:00:05Z\",\"succeeded\":1,\"conditions\":[{\"type\":\"Complete\",\"status\":\"True\",\"lastProbeTime\":\"1970-01-01T00:00:05Z\"}],\"uncountedTerminatedPods\":{}}}"
+                let decoded_k8s = std.json.decode<Job>(k8s_job_json)?
+                assert decoded_k8s.phase() == .Succeeded
+                assert decoded_k8s.scheduled_at_epoch_secs() == 0u64
+                assert decoded_k8s.status.completion_time == .Some("1970-01-01T00:00:05Z")
+
+                // Re-reconcile at t = 120s (between ticks): 0 writes, no new Job.
+                std.sys.Clock.TestControl.advance(std.time.seconds(120))
+                cluster.reset_counters()
+                assert ctrl.step_once()?.is_none()
+                assert queue.next_delayed_wait() == .Some(std.time.seconds(180))
+                let interim = marrow.ctrl.reconcile_one<CronJob>(key)?
+                assert interim.outcome == .RequeueAfter(std.time.seconds(180))
+                assert cluster.write_count() == 0u64
+
+                // Advance to Tick 1 (t = 300s): Allow policy spawns second concurrent Job every5-300!
+                std.sys.Clock.TestControl.advance(std.time.seconds(180))
+                let .Some(next) = ctrl.step_once()? else { assert false; return }
+                assert next.outcome == .RequeueAfter(std.time.seconds(300))
+                assert queue.delayed_len() == 1u64
+                let after_t300 = marrow.kube.get<CronJob>("default", "every5")?
+                assert after_t300.status.active_jobs == ["every5-0", "every5-300"]
+                assert after_t300.status.last_schedule_time == .Some("1970-01-01T00:05:00Z")
+            }
+        }
+    }
+}
+
+test "AC-604: Forbid policy skips concurrent runs while active Job exists and resumes once finished" {
+    let cluster = make_test_cluster("1970-01-01T00:00:00Z")
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let events = marrow.ctrl.MemoryEvents.new()
+    defer marrow.ctrl.MemoryEvents.close(move events)
+
+    let cj = CronJob.new("default", "serial", "*/5 * * * *")
+    cj.spec.concurrency_policy = .Forbid
+    let _ = cluster.seed<CronJob>("default", cj)?
+
+    let key = marrow.core.NamespacedName.new("default", "serial")
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            provide {
+                marrow.kube.Api.Memory(cluster),
+                marrow.ctrl.EventRecorder.Memory(events),
+                CronJobReconciler,
+            } {
+                std.sys.Clock.TestControl.reset()
+                reconcile_twice(key)?
+
+                // Tick 1 at t = 300s while serial-0 is still Running -> skipped with ForbidConcurrent!
+                std.sys.Clock.TestControl.advance(std.time.seconds(300))
+                let _ = marrow.ctrl.reconcile_one<CronJob>(key)?
+                let after_forbid = marrow.kube.get<CronJob>("default", "serial")?
+                assert after_forbid.status.active_jobs == ["serial-0"]
+                assert after_forbid.status.last_schedule_time == .Some("1970-01-01T00:05:00Z")
+                assert marrow.kube.get_opt<Job>("default", "serial-300")?.is_none()
+
+                let evs = events.events()
+                let saw_forbid = false
+                for i in 0..evs.len() {
+                    if evs[i].reason == "ForbidConcurrent" {
+                        saw_forbid = true
+                    }
+                }
+                assert saw_forbid
+
+                // Mark serial-0 as Succeeded via batch/v1 JobStatus, then advance to Tick 2 (t = 600s) -> serial-600 spawns!
+                let job0 = marrow.kube.get<Job>("default", "serial-0")?
+                job0.status.succeeded = .Some(1u32)
+                job0.status.completion_time = .Some("1970-01-01T00:06:00Z")
+                job0.status.conditions.push(JobCondition { cond_type: "Complete", status: "True" })
+                assert job0.phase() == .Succeeded
+                let _ = marrow.kube.update<Job>(job0)?
+
+                std.sys.Clock.TestControl.advance(std.time.seconds(300))
+                let _ = marrow.ctrl.reconcile_one<CronJob>(key)?
+                let after_resume = marrow.kube.get<CronJob>("default", "serial")?
+                assert after_resume.status.active_jobs == ["serial-600"]
+                assert after_resume.status.last_successful_time == .Some("1970-01-01T00:06:00Z")
+                assert marrow.kube.get_opt<Job>("default", "serial-600")?.is_some()
+            }
+        }
+    }
+}
+
+test "AC-604: Replace policy deletes active Job and spawns replacement Job on next tick" {
+    let cluster = make_test_cluster("1970-01-01T00:00:00Z")
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let events = marrow.ctrl.MemoryEvents.new()
+    defer marrow.ctrl.MemoryEvents.close(move events)
+
+    let cj = CronJob.new("default", "repl", "*/5 * * * *")
+    cj.spec.concurrency_policy = .Replace
+    let _ = cluster.seed<CronJob>("default", cj)?
+
+    let key = marrow.core.NamespacedName.new("default", "repl")
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            provide {
+                marrow.kube.Api.Memory(cluster),
+                marrow.ctrl.EventRecorder.Memory(events),
+                CronJobReconciler,
+            } {
+                std.sys.Clock.TestControl.reset()
+                reconcile_twice(key)?
+                assert marrow.kube.get_opt<Job>("default", "repl-0")?.is_some()
+
+                // Advance to Tick 1 (t = 300s): repl-0 must be deleted and replaced by repl-300.
+                std.sys.Clock.TestControl.advance(std.time.seconds(300))
+                let _ = marrow.ctrl.reconcile_one<CronJob>(key)?
+                assert marrow.kube.get_opt<Job>("default", "repl-0")?.is_none()
+                assert marrow.kube.get_opt<Job>("default", "repl-300")?.is_some()
+
+                let updated = marrow.kube.get<CronJob>("default", "repl")?
+                assert updated.status.active_jobs == ["repl-300"]
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History Limits, Suspend, Invalid Schedule, and Finalizer Cleanup
+// ---------------------------------------------------------------------------
+
+test "AC-604: History limits prune oldest succeeded and failed Jobs while keeping newest" {
+    let cluster = make_test_cluster("1970-01-01T00:00:00Z")
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let events = marrow.ctrl.MemoryEvents.new()
+    defer marrow.ctrl.MemoryEvents.close(move events)
+
+    let cj = CronJob.new("default", "hist", "@hourly")
+    cj.spec.successful_jobs_history_limit = 2u32
+    cj.spec.failed_jobs_history_limit = 1u32
+    cj.spec.suspend = true
+    let seeded_cj = cluster.seed<CronJob>("default", cj)?
+    let owner_uid = seeded_cj.metadata.uid.clone()
+
+    // Seed 4 succeeded Jobs (ticks 60, 120, 180, 240) and 3 failed Jobs (ticks 300, 360, 420).
+    let succ_ticks: [u64; 4] = [60u64, 120u64, 180u64, 240u64]
+    for i in 0..4 {
+        let t = succ_ticks[i]
+        let meta = marrow.core.ObjectMeta.named("default", "hist-${t}")
+            .with_label("cronjob", "hist")
+            .with_annotation(SCHEDULED_AT_ANNOTATION, format_epoch_rfc3339(t))
+        meta.owner_references.push(marrow.core.OwnerReference.controller_of(
+            marrow.kube.Resource.gvk<CronJob>(),
+            "hist",
+            owner_uid,
+        ))
+        let _ = cluster.seed<Job>("default", Job {
+            type_meta: marrow.core.TypeMeta.new("batch/v1", "Job"),
+            metadata: move meta,
+            spec: JobSpec {},
+            status: JobStatus {
+                succeeded: .Some(1u32),
+                completion_time: .Some(format_epoch_rfc3339(t + 10u64)),
+                conditions: [JobCondition { cond_type: "Complete", status: "True" }],
+            },
+        })?
+    }
+
+    let fail_ticks: [u64; 3] = [300u64, 360u64, 420u64]
+    for i in 0..3 {
+        let t = fail_ticks[i]
+        let meta = marrow.core.ObjectMeta.named("default", "hist-f-${t}")
+            .with_label("cronjob", "hist")
+            .with_annotation(SCHEDULED_AT_ANNOTATION, format_epoch_rfc3339(t))
+        meta.owner_references.push(marrow.core.OwnerReference.controller_of(
+            marrow.kube.Resource.gvk<CronJob>(),
+            "hist",
+            owner_uid,
+        ))
+        let _ = cluster.seed<Job>("default", Job {
+            type_meta: marrow.core.TypeMeta.new("batch/v1", "Job"),
+            metadata: move meta,
+            spec: JobSpec {},
+            status: JobStatus {
+                failed: .Some(1u32),
+                conditions: [JobCondition { cond_type: "Failed", status: "True" }],
+            },
+        })?
+    }
+
+    let key = marrow.core.NamespacedName.new("default", "hist")
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            provide {
+                marrow.kube.Api.Memory(cluster),
+                marrow.ctrl.EventRecorder.Memory(events),
+                CronJobReconciler,
+            } {
+                std.sys.Clock.TestControl.reset()
+                reconcile_twice(key)?
+
+                // Oldest 2 succeeded pruned (60, 120); newest 2 retained (180, 240).
+                assert marrow.kube.get_opt<Job>("default", "hist-60")?.is_none()
+                assert marrow.kube.get_opt<Job>("default", "hist-120")?.is_none()
+                assert marrow.kube.get_opt<Job>("default", "hist-180")?.is_some()
+                assert marrow.kube.get_opt<Job>("default", "hist-240")?.is_some()
+
+                // Oldest 2 failed pruned (300, 360); newest 1 retained (420).
+                assert marrow.kube.get_opt<Job>("default", "hist-f-300")?.is_none()
+                assert marrow.kube.get_opt<Job>("default", "hist-f-360")?.is_none()
+                assert marrow.kube.get_opt<Job>("default", "hist-f-420")?.is_some()
+
+                // Suspended CronJob reports Ready=True with reason "Suspended" and latest successful time.
+                let updated = marrow.kube.get<CronJob>("default", "hist")?
+                assert updated.status.last_successful_time == .Some(format_epoch_rfc3339(250u64))
+                let .Some(ready_cond) = marrow.core.find_condition(updated.status.conditions.view_of(), "Ready") else {
+                    assert false
+                    return
+                }
+                assert ready_cond.status == .True
+                assert ready_cond.reason == "Suspended"
+            }
+        }
+    }
+}
+
+test "AC-604: Suspend suppresses spawning, invalid schedule marks Ready=False, delete cleans all Jobs" {
+    let cluster = make_test_cluster("1970-01-01T00:00:00Z")
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let events = marrow.ctrl.MemoryEvents.new()
+    defer marrow.ctrl.MemoryEvents.close(move events)
+
+    // 1. Suspended CronJob spawns zero Jobs even across ticks.
+    let susp = CronJob.new("default", "paused", "* * * * *")
+    susp.spec.suspend = true
+    let _ = cluster.seed<CronJob>("default", susp)?
+
+    // 2. Invalid schedule CronJob marks Ready=False + Warning event.
+    let bad = CronJob.new("default", "broken", "invalid expr")
+    let _ = cluster.seed<CronJob>("default", bad)?
+
+    // 3. Active CronJob deleted cleanly with finalizer removing owned Jobs.
+    let active_cj = CronJob.new("default", "cleanup-me", "*/5 * * * *")
+    let _ = cluster.seed<CronJob>("default", active_cj)?
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            provide {
+                marrow.kube.Api.Memory(cluster),
+                marrow.ctrl.EventRecorder.Memory(events),
+                CronJobReconciler,
+            } {
+                std.sys.Clock.TestControl.reset()
+
+                let paused_key = marrow.core.NamespacedName.new("default", "paused")
+                reconcile_twice(paused_key)?
+                std.sys.Clock.TestControl.advance(std.time.seconds(300))
+                assert marrow.ctrl.reconcile_one<CronJob>(paused_key)?.outcome is .Done
+                let paused_after = marrow.kube.get<CronJob>("default", "paused")?
+                assert paused_after.status.active_jobs.is_empty()
+                assert paused_after.status.last_schedule_time.is_none()
+
+                let broken_key = marrow.core.NamespacedName.new("default", "broken")
+                reconcile_twice(broken_key)?
+                let broken_after = marrow.kube.get<CronJob>("default", "broken")?
+                assert !marrow.core.is_condition_true(broken_after.status.conditions.view_of(), "Ready")
+
+                let clean_key = marrow.core.NamespacedName.new("default", "cleanup-me")
+                reconcile_twice(clean_key)?
+                assert marrow.kube.get_opt<Job>("default", "cleanup-me-300")?.is_some()
+
+                // Delete CronJob -> finalizer blocks immediate removal until cleanup deletes owned Jobs.
+                marrow.kube.delete<CronJob>("default", "cleanup-me", marrow.kube.DeleteOptions.new())?
+                let deleting = marrow.kube.get<CronJob>("default", "cleanup-me")?
+                assert deleting.metadata.is_deleting()
+
+                let _ = marrow.ctrl.reconcile_one<CronJob>(clean_key)?
+                assert marrow.kube.get_opt<CronJob>("default", "cleanup-me")?.is_none()
+                assert marrow.kube.get_opt<Job>("default", "cleanup-me-300")?.is_none()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AC-605: Formal marrow.verify Proof (All 5 Universal Invariants, Native + VM)
+// ---------------------------------------------------------------------------
+
+test "AC-605: CronJobReconciler formally proves all 5 universal invariants under marrow.verify" {
+    let initial = std.json.encode(CronJob.new("default", "demo", "*/5 * * * *"))
+    let v2 = "{\"schedule\":\"*/10 * * * *\",\"concurrencyPolicy\":\"Forbid\",\"suspend\":false,\"successfulJobsHistoryLimit\":2,\"failedJobsHistoryLimit\":1,\"jobImage\":\"alpine:3.20\",\"jobCommand\":[\"echo\",\"v2\"]}"
+    let v3 = "{\"schedule\":\"@hourly\",\"concurrencyPolicy\":\"Replace\",\"suspend\":true,\"successfulJobsHistoryLimit\":3,\"failedJobsHistoryLimit\":1,\"jobImage\":\"busybox:latest\",\"jobCommand\":[]}"
+
+    let spec = marrow.verify.ModelSpec.new(
+        "cronjob-controller",
+        marrow.kube.Resource.gvr<CronJob>(),
+        marrow.core.NamespacedName.new("default", "demo"),
+        initial,
+    )
+        .with_child_gvr(marrow.kube.Resource.gvr<Job>())
+        .with_spec_variants([v2, v3])
+
+    let cfg = marrow.verify.Config.quick()
+        .with_trials(10u64)
+        .with_max_steps(8u64)
+        .with_seed(0x0c0ffee0u64)
+        // Include one full five-minute cycle, then check all five invariants at rest.
+        .with_periodic_horizon(std.time.seconds(300))
+        .with_invariants(marrow.verify.InvariantSuite.all())
+
+    provide { marrow.verify.Runtime, CronJobReconciler } {
+        let verdict = marrow.verify.verify_model<CronJob>(spec, cfg)
+        verdict.assert_proved()
+        assert verdict.is_proved()
+        assert verdict.counterexample().is_none()
+    }
+}

@@ -1,0 +1,78 @@
+namespace examples.cronjob.manager
+
+priv const NAME: str = "marrow-cronjob"
+
+priv fn is_active_cronjob(cj: examples.cronjob.CronJob) -> bool { !cj.spec.suspend }
+
+priv fn run_controller(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
+    marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+} {
+    provide { marrow.ctrl.EventRecorder.Live(NAME), examples.cronjob.CronJobReconciler } {
+        try marrow.ctrl.http.run_runtime_with_child<examples.cronjob.CronJob, examples.cronjob.Job>(rt, is_active_cronjob)
+    }
+}
+
+priv fn run_operator(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
+    marrow.kube.Transport, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+} {
+    let metrics = rt.metrics()
+    defer marrow.ctrl.MetricsRegistry.close(move metrics)
+    let limiter = rt.limiter()
+    defer marrow.ctrl.ApiRateLimiter.close(move limiter)
+    provide { marrow.kube.Api.Live, marrow.ctrl.ApiMetrics(metrics), marrow.ctrl.ApiRateLimit(limiter) } {
+        if rt.config().enable_cache {
+            let cache = rt.raw_cache()
+            defer marrow.ctrl.RawCache.close(move cache)
+            provide { marrow.ctrl.ApiCached(cache) } {
+                run_controller(rt)
+            }
+        } else {
+            run_controller(rt)
+        }
+    }
+}
+
+priv fn dispatch(args: marrow.ctrl.http.OperatorArgs) -> u8 needs {
+    marrow.kube.http.FfiTlsDriver,
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    if args.print_crd {
+        return marrow.ctrl.http.print_manifest(NAME, try examples.cronjob.crd_spec().to_yaml())
+    }
+    if args.print_rbac {
+        return marrow.ctrl.http.print_manifest(NAME, try examples.cronjob.rbac_spec().to_yaml())
+    }
+
+    let rt = marrow.ctrl.http.OperatorRuntime.new(args.config(NAME))
+    defer marrow.ctrl.http.OperatorRuntime.close(move rt)
+    let cluster = rt.cluster_config()
+    let run_res: Result<(), marrow.ctrl.Error> = if args.ffi_tls {
+        if !cluster.server_url.starts_with("https://") {
+            std.sys.Stdio.eprintln("marrow-cronjob: --ffi-tls requires an HTTPS server. Check KUBECONFIG or --server.")
+            return 1u8
+        }
+        let config = marrow.kube.ffitls.build_ffitls_config(cluster)
+        provide { marrow.kube.http.FfiTls(config) } {
+            run_operator(rt)
+        } catch { err => .Err(marrow.ctrl.Error.from_api(marrow.kube.Error.Transport(err))) }
+    } else {
+        provide { marrow.kube.http.BloodHttp(cluster) } {
+            run_operator(rt)
+        } catch { err => .Err(marrow.ctrl.Error.from_api(marrow.kube.Error.Transport(err))) }
+    }
+    if run_res is .Err(err) { std.sys.Stdio.eprintln("marrow-cronjob: ${std.text.show(err)}"); return 1u8 }
+    0u8
+}
+
+/// Entrypoint for the live Marrow `CronJob` operator manager binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.kube.ffitls.LibcurlDriver } {
+        cli.run_as<marrow.ctrl.http.OperatorArgs>("marrow-cronjob-manager", examples.cronjob.version()) { args =>
+            dispatch(args)
+        }
+    }
+}

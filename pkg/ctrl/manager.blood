@@ -1,0 +1,319 @@
+namespace marrow.ctrl
+
+priv const CANCEL_POLL_NS: u64 = 10_000_000u64
+
+/// Configuration for `run_managed` and `run_controller`.
+@derive(std.Eq, std.Show)
+pub struct ManagerConfig {
+    /// Manager name used in logs and diagnostics.
+    pub name: str = "manager",
+    /// Optional `coordination.k8s.io/v1` `Lease` configuration enabling leader election.
+    pub leader_election: Option<LeaseConfig> = .None,
+    /// Graceful shutdown window reserved for draining in-flight tasks.
+    pub shutdown_grace: std.time.Duration = std.time.seconds(30),
+}
+
+impl std.Default for ManagerConfig {
+    fn default() -> ManagerConfig {
+        ManagerConfig {
+            name: "manager",
+            leader_election: .None,
+            shutdown_grace: std.time.seconds(30),
+        }
+    }
+}
+
+/// Constructs a `ManagerConfig` named `name` with leader election disabled.
+pub fn ManagerConfig.new(name: str) -> ManagerConfig {
+    ManagerConfig {
+        name: name.clone(),
+        leader_election: .None,
+        shutdown_grace: std.time.seconds(30),
+    }
+}
+
+/// Enables leader election using `lease` on `config`.
+pub fn ManagerConfig.with_leader_election(
+    move config: ManagerConfig,
+    lease: LeaseConfig,
+) -> ManagerConfig {
+    config.leader_election = .Some(lease.clone())
+    config
+}
+
+/// Configures the graceful shutdown duration on `config`.
+pub fn ManagerConfig.with_shutdown_grace(
+    move config: ManagerConfig,
+    grace: std.time.Duration,
+) -> ManagerConfig {
+    config.shutdown_grace = grace
+    config
+}
+
+/// Terminal outcome returned by `run_managed` and `run_controller`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum ManagerOutcome {
+    /// Workload stopped cleanly via external cancellation or natural completion.
+    Stopped,
+    /// Leadership of the coordination `Lease` was lost; all workload tasks were cancelled and
+    /// joined before releasing the lease and returning.
+    LeaseLost,
+}
+
+priv fn wall_clock_secs() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    if wall.ns <= 0 { 0u64 } else { (wall.ns / 1_000_000_000i64).to_u64() }
+}
+
+priv fn run_lease_renew_loop(
+    lease_cfg: LeaseConfig,
+    retry_ns: u64,
+    cancel: std.tasks.CancelToken,
+    renew_stop_tok: std.tasks.CancelToken,
+    workload_src: std.tasks.CancelSource,
+    lease_lost: std.sync.Atomic<bool>,
+    guard_ch: std.sync.Channel<LeaseGuard>,
+) -> Option<LeaseGuard> needs { marrow.kube.Api, std.tasks.Tasks, std.sys.Clock } {
+    let recv_res = guard_ch.try_recv()
+    let .Ok(g) = move recv_res else {
+        return Option.None
+    }
+    let last_ok_secs = wall_clock_secs()
+    while !cancel.is_cancelled() && !renew_stop_tok.is_cancelled() && !std.tasks.scope_cancelled() {
+        let stopped = renew_stop_tok.wait_timeout(retry_ns)
+        if stopped || cancel.is_cancelled() || renew_stop_tok.is_cancelled() || std.tasks.scope_cancelled() {
+            break
+        }
+        let now_s = wall_clock_secs()
+        let r = try g.renew(now_s)
+        match r {
+            .Ok(true) => {
+                last_ok_secs = now_s
+            }
+            .Ok(false) => {
+                lease_lost.store(true, std.sync.Ordering.SeqCst)
+                workload_src.cancel()
+                break
+            }
+            .Err(_) => {
+                let elapsed = if now_s >= last_ok_secs { now_s - last_ok_secs } else { 0u64 }
+                if elapsed >= lease_cfg.renew_deadline_seconds {
+                    lease_lost.store(true, std.sync.Ordering.SeqCst)
+                    workload_src.cancel()
+                    break
+                }
+            }
+        }
+    }
+    Option.Some(move g)
+}
+
+priv fn release_opt_guard(move opt: Option<LeaseGuard>) needs { marrow.kube.Api } {
+    let .Some(g) = move opt else { return }
+    LeaseGuard.release(move g)
+}
+
+priv fn acquire_lease_loop(
+    lease_cfg: LeaseConfig,
+    retry_ns: u64,
+    cancel: std.tasks.CancelToken,
+) -> Option<LeaseGuard> needs { marrow.kube.Api, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+        let got = LeaseGuard.try_acquire(lease_cfg, wall_clock_secs())?
+        if got is .Some(_) {
+            return move got
+        }
+        release_opt_guard(move got)
+        if cancel.wait_timeout(retry_ns) {
+            break
+        }
+    }
+    Option.None
+}
+
+priv fn close_guard_channel(move ch: std.sync.Channel<LeaseGuard>) needs { marrow.kube.Api } {
+    let items = std.sync.Channel.into_vec(move ch)
+    items.drain_with { move g =>
+        LeaseGuard.release(move g)
+    }
+}
+
+priv fn drop_send_guard(move res: std.Result<(), std.sync.SendError<LeaseGuard>>) needs { marrow.kube.Api } {
+    let .Err(se) = move res else { return }
+    match move se {
+        .Full { item } => LeaseGuard.release(move item)
+        .Closed { item } => LeaseGuard.release(move item)
+    }
+}
+
+/// Runs `run_workload` under Marrow's structured-concurrency manager with liveness/readiness
+/// probe registration and optional `LeaseGuard` leader election.
+///
+/// When `config.leader_election` is `.Some(lease_cfg)`, acquires the lease before invoking
+/// `run_workload`, renews it periodically in a concurrent scoped task, and guarantees that every
+/// workload task is cancelled and joined **before** `LeaseGuard.release` executes and before
+/// returning `.LeaseLost` or `.Stopped`.
+pub fn run_managed(
+    config: ManagerConfig,
+    probes: ProbeRegistry,
+    cancel: std.tasks.CancelToken,
+    run_workload: (std.tasks.CancelToken) -> () fails E,
+) -> ManagerOutcome needs { marrow.kube.Api, std.tasks.Tasks, std.sys.Clock } fails { Error, E } {
+    probes.register_liveness("manager", true)
+
+    let .Some(lease_cfg) = config.leader_election else {
+        scope {
+            run_workload(cancel)?
+        }
+        return ManagerOutcome.Stopped
+    }
+
+    lease_cfg.validate()?
+    probes.register_readiness("leader", false)
+
+    let retry_ns = lease_cfg.retry_period_seconds * 1_000_000_000u64
+    let acquired = acquire_lease_loop(lease_cfg, retry_ns, cancel)?
+    let .Some(guard) = move acquired else {
+        return ManagerOutcome.Stopped
+    }
+
+    probes.set_ready("leader", true)
+
+    let workload_src = std.tasks.CancelSource.new()
+    defer workload_src.close()
+    let renew_stop_src = std.tasks.CancelSource.new()
+    defer renew_stop_src.close()
+
+    let workload_tok = workload_src.token()
+    let renew_stop_tok = renew_stop_src.token()
+    let lease_lost = std.sync.Atomic.new<bool>(false)
+
+    // Transfer linear `LeaseGuard` into the renewal task via a bounded Channel so `fork`
+    // obeys Blood's worker-isolation law without dropping linearity.
+    let guard_ch = std.sync.Channel.new<LeaseGuard>(1)
+    let send_res = guard_ch.try_send(move guard)
+    drop_send_guard(move send_res)
+    defer close_guard_channel(move guard_ch)
+
+    // Structured fencing: the inner workload MUST exit and join completely inside `scope`
+    // BEFORE `LeaseGuard.release` executes and BEFORE `run_managed` returns.
+    let returned_guard: Option<LeaseGuard> = scope {
+        let cancel_fwd = fork {
+            let ws = workload_src.share()
+            defer ws.close()
+            let rs = renew_stop_src.share()
+            defer rs.close()
+            while !renew_stop_tok.is_cancelled() && !std.tasks.scope_cancelled() {
+                if cancel.wait_timeout(CANCEL_POLL_NS) {
+                    ws.cancel()
+                    rs.cancel()
+                    break
+                }
+            }
+        }
+
+        let renew_task = fork {
+            let ws = workload_src.share()
+            defer ws.close()
+            run_lease_renew_loop(
+                lease_cfg,
+                retry_ns,
+                cancel,
+                renew_stop_tok,
+                ws,
+                lease_lost,
+                guard_ch,
+            )
+        }
+
+        errdefer {
+            renew_stop_src.cancel()
+            cancel_fwd.cancel()
+            let g_err = renew_task.join_ok()
+            probes.set_ready("leader", false)
+            release_opt_guard(move g_err)
+        }
+
+        // Run workload directly on this fiber so callers can pass arbitrary capturing closures.
+        run_workload(workload_tok)?
+
+        // Workload has completely exited; stop renew & cancel forwarder and recover LeaseGuard.
+        renew_stop_src.cancel()
+        cancel_fwd.cancel()
+        let g_back = renew_task.join_ok()
+        move g_back
+    }
+
+    probes.set_ready("leader", false)
+    release_opt_guard(move returned_guard)
+
+    if lease_lost.load(std.sync.Ordering.SeqCst) {
+        ManagerOutcome.LeaseLost
+    } else {
+        ManagerOutcome.Stopped
+    }
+}
+
+/// Convenience runner coordinating an `Informer<T>` and `Controller<T>` worker pool inside
+/// `run_managed`, updating `"informer"` readiness probes and draining/joining all workers and
+/// watch streams on cancellation or lease loss.
+pub fn run_controller<
+    T: marrow.kube.Resource + StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    config: ManagerConfig,
+    probes: ProbeRegistry,
+    cancel: std.tasks.CancelToken,
+    informer: Informer<T>,
+    controller: Controller<T>,
+) -> ManagerOutcome needs { marrow.kube.Api, ReconcileHandler, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    probes.register_readiness("informer", informer.has_synced())
+
+    let inf_err: Option<Error> = .None
+    let outcome = run_managed(config, probes, cancel) { workload_cancel =>
+        let inner_src = std.tasks.CancelSource.new()
+        defer inner_src.close()
+        let inner_tok = inner_src.token()
+
+        scope {
+            let scope_tok = std.tasks.scope_token()
+            let fwd = fork {
+                let s = inner_src.share()
+                defer s.close()
+                while !inner_tok.is_cancelled() && !std.tasks.scope_cancelled() {
+                    if workload_cancel.wait_timeout(CANCEL_POLL_NS) {
+                        s.cancel()
+                        scope_tok.cancel()
+                        break
+                    }
+                }
+            }
+            let workers = fork {
+                controller.run_workers(inner_tok)
+            }
+
+            let sync_res = try informer.sync_once()
+            match sync_res {
+                .Ok(_) => {
+                    probes.set_ready("informer", true)
+                    let run_res = try informer.run(inner_tok)
+                    if run_res is .Err(e) {
+                        inf_err = .Some(move e)
+                    }
+                }
+                .Err(e) => {
+                    inf_err = .Some(move e)
+                }
+            }
+
+            probes.set_ready("informer", false)
+            inner_src.cancel()
+            workers.join_ok()
+            fwd.join_ok()
+        }
+    }?
+
+    if inf_err is .Some(e) {
+        fail e
+    }
+    outcome
+}

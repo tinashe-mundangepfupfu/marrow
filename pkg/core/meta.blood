@@ -1,0 +1,485 @@
+namespace marrow.core
+
+/// Kubernetes `metav1.ObjectMeta` carrying identity, resource version, lifecycle timestamps,
+/// HashDoS-safe `labels`/`annotations`, finalizers, and owner references.
+@derive(std.Eq, std.Show)
+pub struct ObjectMeta {
+    /// Name of the object within its namespace (or cluster).
+    pub name: str = "",
+    /// Namespace of the object (`""` for cluster-scoped objects; JSON `"namespace"`).
+    pub ns: str = "",
+    /// Server-assigned unique identifier.
+    pub uid: str = "",
+    /// Opaque optimistic-concurrency version token (`resourceVersion`).
+    pub resource_version: str = "",
+    /// Monotonic counter incremented by the apiserver on spec changes (`0` omitted in JSON).
+    pub generation: u64 = 0,
+    /// Server-assigned RFC 3339 creation timestamp (`creationTimestamp`).
+    pub creation_timestamp: Option<str> = .None,
+    /// Server-assigned RFC 3339 deletion timestamp (`deletionTimestamp`), present when deleting.
+    pub deletion_timestamp: Option<str> = .None,
+    /// HashDoS-safe map of Kubernetes labels.
+    pub labels: StringMap = StringMap.new(),
+    /// HashDoS-safe map of Kubernetes annotations.
+    pub annotations: StringMap = StringMap.new(),
+    /// Finalizer identifiers blocking deletion until removed by their owning controllers.
+    pub finalizers: Vec<str> = [],
+    /// Dependent owner references (`ownerReferences`).
+    pub owner_references: Vec<OwnerReference> = [],
+}
+
+impl std.Default for ObjectMeta {
+    fn default() -> ObjectMeta {
+        ObjectMeta {
+            name: "",
+            ns: "",
+            uid: "",
+            resource_version: "",
+            generation: 0,
+            creation_timestamp: .None,
+            deletion_timestamp: .None,
+            labels: StringMap.new(),
+            annotations: StringMap.new(),
+            finalizers: [],
+            owner_references: [],
+        }
+    }
+}
+
+/// Constructs an `ObjectMeta` for a namespaced object.
+pub fn ObjectMeta.named(ns: str, name: str) -> ObjectMeta {
+    ObjectMeta {
+        name: name.clone(),
+        ns: ns.clone(),
+        uid: "",
+        resource_version: "",
+        generation: 0,
+        creation_timestamp: .None,
+        deletion_timestamp: .None,
+        labels: StringMap.new(),
+        annotations: StringMap.new(),
+        finalizers: [],
+        owner_references: [],
+    }
+}
+
+/// Constructs an `ObjectMeta` for a cluster-scoped object (`ns: ""`).
+pub fn ObjectMeta.cluster_scoped(name: str) -> ObjectMeta {
+    ObjectMeta.named("", name)
+}
+
+/// Returns the object's `NamespacedName`.
+pub fn ObjectMeta.key(m: ObjectMeta) -> NamespacedName {
+    NamespacedName { ns: m.ns.clone(), name: m.name.clone() }
+}
+
+/// Returns `true` when the object has a `deletion_timestamp` set.
+pub fn ObjectMeta.is_deleting(m: ObjectMeta) -> bool {
+    m.deletion_timestamp is .Some(_)
+}
+
+/// Borrows the value of label `key` without cloning.
+pub fn ObjectMeta.label(m: ObjectMeta, key: str) -> Option<view str> from { m } {
+    m.labels.get_view(key)
+}
+
+/// Borrows the value of annotation `key` without cloning.
+pub fn ObjectMeta.annotation(m: ObjectMeta, key: str) -> Option<view str> from { m } {
+    m.annotations.get_view(key)
+}
+
+/// Inserts or updates label `key` to `val`.
+pub fn ObjectMeta.set_label(mut m: ObjectMeta, key: str, val: str) {
+    m.labels.set(key, val)
+}
+
+/// Inserts or updates annotation `key` to `val`.
+pub fn ObjectMeta.set_annotation(mut m: ObjectMeta, key: str, val: str) {
+    m.annotations.set(key, val)
+}
+
+/// Fluent builder adding or updating label `key` to `val`.
+pub fn ObjectMeta.with_label(move m: ObjectMeta, key: str, val: str) -> ObjectMeta {
+    m.labels.set(key, val)
+    m
+}
+
+/// Fluent builder adding or updating annotation `key` to `val`.
+pub fn ObjectMeta.with_annotation(move m: ObjectMeta, key: str, val: str) -> ObjectMeta {
+    m.annotations.set(key, val)
+    m
+}
+
+/// Returns `true` when `name` is present in `m.finalizers`.
+pub fn ObjectMeta.has_finalizer(m: ObjectMeta, name: str) -> bool {
+    for i in 0..m.finalizers.len() {
+        if m.finalizers[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Idempotently adds `name` to `m.finalizers`, returning `true` iff it was inserted.
+pub fn ObjectMeta.add_finalizer(mut m: ObjectMeta, name: str) -> bool {
+    if m.has_finalizer(name) {
+        return false
+    }
+    let f: str = name.clone()
+    m.finalizers.push(move f)
+    true
+}
+
+/// Removes `name` from `m.finalizers` preserving order, returning `true` iff it was present.
+pub fn ObjectMeta.remove_finalizer(mut m: ObjectMeta, name: str) -> bool {
+    let idx: Option<u64> = .None
+    for i in 0..m.finalizers.len() {
+        if m.finalizers[i] == name {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(remove_at) = idx else { return false }
+    let prev = std.mem.take(mut m.finalizers)
+    for i in 0..prev.len() {
+        if i != remove_at {
+            let item = prev[i].clone()
+            m.finalizers.push(move item)
+        }
+    }
+    true
+}
+
+/// Fluent builder idempotently adding finalizer `name`.
+pub fn ObjectMeta.with_finalizer(move m: ObjectMeta, name: str) -> ObjectMeta {
+    let _ = m.add_finalizer(name)
+    m
+}
+
+/// Borrows the managing controller `OwnerReference` (`controller == Some(true)`), if any.
+pub fn ObjectMeta.controller_ref(m: ObjectMeta) -> Option<view OwnerReference> from { m } {
+    for i in 0..m.owner_references.len() {
+        if m.owner_references[i].is_controller() {
+            return m.owner_references.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `m.owner_references` contains an entry with `uid == owner_uid`.
+pub fn ObjectMeta.is_owned_by(m: ObjectMeta, owner_uid: str) -> bool {
+    for i in 0..m.owner_references.len() {
+        if m.owner_references[i].uid == owner_uid {
+            return true
+        }
+    }
+    false
+}
+
+/// Sets `owner` as the managing controller reference on `m`.
+///
+/// Fails with `OwnerRefError.AlreadyControlled` if `m` already has a controller reference with a
+/// different UID. Updates the existing entry in place when `owner.uid` is already present.
+pub fn ObjectMeta.set_controller_ref(mut m: ObjectMeta, owner: OwnerReference) fails { OwnerRefError } {
+    for i in 0..m.owner_references.len() {
+        if m.owner_references[i].is_controller() && m.owner_references[i].uid != owner.uid {
+            fail .AlreadyControlled {
+                existing_name: m.owner_references[i].name.clone(),
+                existing_uid: m.owner_references[i].uid.clone(),
+            }
+        }
+    }
+    let next = OwnerReference {
+        api_version: owner.api_version.clone(),
+        kind: owner.kind.clone(),
+        name: owner.name.clone(),
+        uid: owner.uid.clone(),
+        controller: .Some(true),
+        block_owner_deletion: owner.block_owner_deletion,
+    }
+    for i in 0..m.owner_references.len() {
+        if m.owner_references[i].uid == next.uid {
+            m.owner_references[i] = move next
+            return
+        }
+    }
+    m.owner_references.push(move next)
+}
+
+/// Fluent builder appending `owner` to `m.owner_references` (deduplicating by `uid`).
+pub fn ObjectMeta.with_owner(move m: ObjectMeta, owner: OwnerReference) -> ObjectMeta {
+    for i in 0..m.owner_references.len() {
+        if m.owner_references[i].uid == owner.uid {
+            let copy = owner.clone()
+            m.owner_references[i] = move copy
+            return m
+        }
+    }
+    let copy = owner.clone()
+    m.owner_references.push(move copy)
+    m
+}
+
+priv fn put_comma_if(mut out: [u8], mut at: u64, mut wrote: bool) {
+    if wrote {
+        std.json.put(mut out, mut at, ",")
+    }
+    wrote = true
+}
+
+impl std.Json for ObjectMeta {
+    fn to_json(x: ObjectMeta, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let wrote: bool = false
+        if !x.name.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"name\":")
+            std.json.put_str(mut out, mut at, x.name)
+        }
+        if !x.ns.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"namespace\":")
+            std.json.put_str(mut out, mut at, x.ns)
+        }
+        if !x.uid.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"uid\":")
+            std.json.put_str(mut out, mut at, x.uid)
+        }
+        if !x.resource_version.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"resourceVersion\":")
+            std.json.put_str(mut out, mut at, x.resource_version)
+        }
+        if x.generation != 0 {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"generation\":")
+            std.Json.to_json(x.generation, mut out, mut at)
+        }
+        if x.creation_timestamp is .Some(ts) {
+            if !ts.is_empty() {
+                put_comma_if(mut out, mut at, mut wrote)
+                std.json.put(mut out, mut at, "\"creationTimestamp\":")
+                std.json.put_str(mut out, mut at, ts)
+            }
+        }
+        if x.deletion_timestamp is .Some(ts) {
+            if !ts.is_empty() {
+                put_comma_if(mut out, mut at, mut wrote)
+                std.json.put(mut out, mut at, "\"deletionTimestamp\":")
+                std.json.put_str(mut out, mut at, ts)
+            }
+        }
+        if !x.labels.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"labels\":")
+            std.Json.to_json(x.labels, mut out, mut at)
+        }
+        if !x.annotations.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"annotations\":")
+            std.Json.to_json(x.annotations, mut out, mut at)
+        }
+        if !x.finalizers.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"finalizers\":")
+            std.Json.to_json(x.finalizers, mut out, mut at)
+        }
+        if !x.owner_references.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"ownerReferences\":")
+            std.Json.to_json(x.owner_references, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ObjectMeta fails { std.json.Bad } {
+        ObjectMeta.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ObjectMeta fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at: start, field: .None, expected: "nesting within MAX_DEPTH", found: .Other }
+        }
+        let tok = std.json.lex(bytes, mut at)
+        if !(tok is .Open) {
+            fail std.json.Bad { at: start, field: .None, expected: "{", found: tok }
+        }
+        let meta: ObjectMeta = std.Default.default()
+        let seen: u32 = 0
+
+        let p0 = std.json.skip_ws(bytes, at)
+        if p0 < bytes.len && bytes[p0] == '}' {
+            at = p0 + 1
+            return meta
+        }
+
+        while true {
+            let k_pos = std.json.skip_ws(bytes, at)
+            if k_pos >= bytes.len || bytes[k_pos] != '"' {
+                let bad_tok = std.json.lex(bytes, mut at)
+                fail std.json.Bad { at: k_pos, field: .None, expected: "str", found: bad_tok }
+            }
+            let key = std.json.get_str(bytes, mut at)?
+            let c_pos = std.json.skip_ws(bytes, at)
+            let c_tok = std.json.lex(bytes, mut at)
+            if !(c_tok is .Colon) {
+                fail std.json.Bad { at: c_pos, field: .Some(key), expected: ":", found: c_tok }
+            }
+            if key == "name" {
+                if (seen & 1) != 0 { fail std.json.Bad { at: k_pos, field: .Some("name"), expected: "unique field", found: .Other } }
+                seen = seen | 1
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.name = move v
+                }
+            } else if key == "namespace" {
+                if (seen & 2) != 0 { fail std.json.Bad { at: k_pos, field: .Some("namespace"), expected: "unique field", found: .Other } }
+                seen = seen | 2
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.ns = move v
+                }
+            } else if key == "uid" {
+                if (seen & 4) != 0 { fail std.json.Bad { at: k_pos, field: .Some("uid"), expected: "unique field", found: .Other } }
+                seen = seen | 4
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.uid = move v
+                }
+            } else if key == "resourceVersion" {
+                if (seen & 8) != 0 { fail std.json.Bad { at: k_pos, field: .Some("resourceVersion"), expected: "unique field", found: .Other } }
+                seen = seen | 8
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.resource_version = move v
+                }
+            } else if key == "generation" {
+                if (seen & 16) != 0 { fail std.json.Bad { at: k_pos, field: .Some("generation"), expected: "unique field", found: .Other } }
+                seen = seen | 16
+                if !json_is_null_at(bytes, mut at) {
+                    let v: u64 = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.generation = v
+                }
+            } else if key == "creationTimestamp" {
+                if (seen & 32) != 0 { fail std.json.Bad { at: k_pos, field: .Some("creationTimestamp"), expected: "unique field", found: .Other } }
+                seen = seen | 32
+                if json_is_null_at(bytes, mut at) {
+                    meta.creation_timestamp = .None
+                } else {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.creation_timestamp = .Some(move v)
+                }
+            } else if key == "deletionTimestamp" {
+                if (seen & 64) != 0 { fail std.json.Bad { at: k_pos, field: .Some("deletionTimestamp"), expected: "unique field", found: .Other } }
+                seen = seen | 64
+                if json_is_null_at(bytes, mut at) {
+                    meta.deletion_timestamp = .None
+                } else {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.deletion_timestamp = .Some(move v)
+                }
+            } else if key == "labels" {
+                if (seen & 128) != 0 { fail std.json.Bad { at: k_pos, field: .Some("labels"), expected: "unique field", found: .Other } }
+                seen = seen | 128
+                if !json_is_null_at(bytes, mut at) {
+                    let v: StringMap = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.labels = move v
+                }
+            } else if key == "annotations" {
+                if (seen & 256) != 0 { fail std.json.Bad { at: k_pos, field: .Some("annotations"), expected: "unique field", found: .Other } }
+                seen = seen | 256
+                if !json_is_null_at(bytes, mut at) {
+                    let v: StringMap = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.annotations = move v
+                }
+            } else if key == "finalizers" {
+                if (seen & 512) != 0 { fail std.json.Bad { at: k_pos, field: .Some("finalizers"), expected: "unique field", found: .Other } }
+                seen = seen | 512
+                if !json_is_null_at(bytes, mut at) {
+                    let v: Vec<str> = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.finalizers = move v
+                }
+            } else if key == "ownerReferences" {
+                if (seen & 1024) != 0 { fail std.json.Bad { at: k_pos, field: .Some("ownerReferences"), expected: "unique field", found: .Other } }
+                seen = seen | 1024
+                if !json_is_null_at(bytes, mut at) {
+                    let v: Vec<OwnerReference> = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.owner_references = move v
+                }
+            } else {
+                std.json.skip_value_at(bytes, mut at, depth + 1)?
+            }
+
+            let sep_pos = std.json.skip_ws(bytes, at)
+            let sep_tok = std.json.lex(bytes, mut at)
+            match sep_tok {
+                .Comma => {}
+                .Close => return meta
+                _ => fail std.json.Bad { at: sep_pos, field: .None, expected: ", or }", found: sep_tok }
+            }
+        }
+        meta
+    }
+
+    fn absent() -> ObjectMeta fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ObjectMeta", found: .Missing }
+    }
+}
+
+/// Kubernetes `metav1.ListMeta` carrying list resource version and pagination tokens.
+@derive(std.Eq, std.Show, std.Default, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ListMeta {
+    /// Resource version of the list snapshot (`"resourceVersion"`).
+    @std.Json(omit_empty)
+    pub resource_version: str = "",
+    /// Pagination token returned by the apiserver (`"continue"`).
+    @std.Json(rename: "continue", omit_empty)
+    pub continue_token: str = "",
+    /// Estimated number of remaining items in subsequent pages (`"remainingItemCount"`).
+    @std.Json(omit_empty)
+    pub remaining_item_count: Option<i64> = .None,
+}
+
+/// Generic Kubernetes list envelope (`apiVersion`, `kind`, `metadata`, `items`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct ObjectList<T> {
+    /// Flattened `apiVersion` and `kind` fields.
+    @std.Json(flatten)
+    pub type_meta: TypeMeta,
+    /// List pagination and resource version metadata.
+    pub metadata: ListMeta = ListMeta {},
+    /// Items contained in this list page.
+    pub items: Vec<T> = [],
+}
+
+/// Constructs an empty `ObjectList<T>` with the given `api_version` and list `kind`.
+pub fn ObjectList.empty<T>(api_version: str, kind: str) -> ObjectList<T> {
+    ObjectList {
+        type_meta: TypeMeta.new(api_version, kind),
+        metadata: ListMeta {},
+        items: [],
+    }
+}
+
+/// Returns the number of items in `list`.
+pub fn ObjectList.len<T>(list: ObjectList<T>) -> u64 {
+    list.items.len()
+}
+
+/// Returns `true` when `list` contains no items.
+pub fn ObjectList.is_empty<T>(list: ObjectList<T>) -> bool {
+    list.items.is_empty()
+}
+
+/// Returns `true` when the apiserver indicated additional pages via `metadata.continue_token`.
+pub fn ObjectList.has_more<T>(list: ObjectList<T>) -> bool {
+    !list.metadata.continue_token.is_empty()
+}
+
+/// Borrows `list.metadata.resource_version` without cloning.
+pub fn ObjectList.resource_version<T>(list: ObjectList<T>) -> view str from { list } {
+    list.metadata.resource_version
+}

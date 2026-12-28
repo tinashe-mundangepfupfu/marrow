@@ -1,0 +1,109 @@
+namespace marrow.cron
+
+priv fn make_utc_epoch(year: i32, month: u8, day: u8, hour: u64, minute: u64) -> u64 fails { std.Malformed } {
+    let m = std.time.Month(month)
+    let dy = std.time.Day(day)
+    let d = std.time.date(year, m, dy)?
+    let days = std.time.days_from_civil(d).to_u64()
+    days * 86400u64 + hour * 3600u64 + minute * 60u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_schedule_hot_path() -> u64 fails { Error } {
+    let sched = Schedule.parse("*/5 * * * *")?
+    let ok = sched.matches_epoch_secs(300u64)
+    if !ok {
+        return 0u64
+    }
+    let next = sched.next_after(300u64) ?? 0u64
+    let prev = sched.prev_at_or_before(599u64) ?? 0u64
+    next + prev
+}
+
+test "Schedule.parse supports wildcards, steps, ranges, stepped ranges, lists, and aliases" {
+    assert !version().is_empty()
+
+    let every_five = Schedule.parse("*/5 * * * *")?
+    assert every_five.matches_epoch_secs(0u64)
+    assert !every_five.matches_epoch_secs(60u64)
+    assert every_five.matches_epoch_secs(300u64)
+    assert every_five.next_after(0u64) == .Some(300u64)
+    assert every_five.next_after(299u64) == .Some(300u64)
+    assert every_five.next_after(300u64) == .Some(600u64)
+
+    // Stepped range + comma list: minutes 10,15,20,45 at 09:00 and 17:00 UTC on weekdays (Mon-Fri).
+    let work = Schedule.parse("10-20/5,45 9,17 * * 1-5")?
+    // 2025-01-06 is Monday.
+    let mon_09_10 = make_utc_epoch(2025, 1u8, 6u8, 9u64, 10u64)?
+    let mon_09_15 = make_utc_epoch(2025, 1u8, 6u8, 9u64, 15u64)?
+    let mon_09_20 = make_utc_epoch(2025, 1u8, 6u8, 9u64, 20u64)?
+    let mon_09_45 = make_utc_epoch(2025, 1u8, 6u8, 9u64, 45u64)?
+    let mon_17_10 = make_utc_epoch(2025, 1u8, 6u8, 17u64, 10u64)?
+    // 2025-01-05 is Sunday.
+    let sun_09_10 = make_utc_epoch(2025, 1u8, 5u8, 9u64, 10u64)?
+
+    assert !work.matches_epoch_secs(sun_09_10)
+    assert work.matches_epoch_secs(mon_09_10)
+    assert work.matches_epoch_secs(mon_09_15)
+    assert work.matches_epoch_secs(mon_09_20)
+    assert work.matches_epoch_secs(mon_09_45)
+    assert !work.matches_epoch_secs(make_utc_epoch(2025, 1u8, 6u8, 9u64, 25u64)?)
+
+    assert work.next_after(sun_09_10) == .Some(mon_09_10)
+    assert work.next_after(mon_09_10) == .Some(mon_09_15)
+    assert work.next_after(mon_09_15) == .Some(mon_09_20)
+    assert work.next_after(mon_09_20) == .Some(mon_09_45)
+    assert work.next_after(mon_09_45) == .Some(mon_17_10)
+
+    // Sunday alias `7` matches Sunday `0`.
+    let sun7 = Schedule.parse("0 0 * * 7")?
+    let sun_midnight = make_utc_epoch(2025, 1u8, 5u8, 0u64, 0u64)?
+    assert sun7.matches_epoch_secs(sun_midnight)
+    assert !sun7.matches_epoch_secs(make_utc_epoch(2025, 1u8, 6u8, 0u64, 0u64)?)
+
+    // Shorthand aliases.
+    let em = Schedule.parse("@every_minute")?
+    assert em.next_after(0u64) == .Some(60u64)
+
+    let hourly = Schedule.parse("@hourly")?
+    assert hourly.next_after(0u64) == .Some(3600u64)
+    assert hourly.prev_at_or_before(3659u64) == .Some(3600u64)
+
+    let daily = Schedule.parse("@daily")?
+    assert daily.next_after(0u64) == .Some(86400u64)
+
+    let weekly = Schedule.parse("@weekly")?
+    let next_sun = make_utc_epoch(2025, 1u8, 12u8, 0u64, 0u64)?
+    assert weekly.next_after(mon_09_10) == .Some(next_sun)
+
+    // Leap day Feb 29 finds next leap year (2025 -> 2028).
+    let leap = Schedule.parse("0 0 29 2 *")?
+    let feb29_2028 = make_utc_epoch(2028, 2u8, 29u8, 0u64, 0u64)?
+    assert leap.next_after(mon_09_10) == .Some(feb29_2028)
+}
+
+test "Schedule.parse rejects invalid expressions with exact Error variants" {
+    assert (try Schedule.parse("")) == .Err(.Empty)
+    assert (try Schedule.parse("   \t ")) == .Err(.Empty)
+    assert (try Schedule.parse("* * *")) == .Err(.InvalidFieldCount)
+    assert (try Schedule.parse("* * * * * *")) == .Err(.InvalidFieldCount)
+    assert (try Schedule.parse("not a cron")) == .Err(.InvalidFieldCount)
+    assert (try Schedule.parse("abc * * * *")) == .Err(.InvalidNumber)
+    assert (try Schedule.parse("1, * * * *")) == .Err(.InvalidNumber)
+    assert (try Schedule.parse("60 * * * *")) == .Err(.OutOfRange)
+    assert (try Schedule.parse("* 24 * * *")) == .Err(.OutOfRange)
+    assert (try Schedule.parse("* * 0 * *")) == .Err(.OutOfRange)
+    assert (try Schedule.parse("* * 32 * *")) == .Err(.OutOfRange)
+    assert (try Schedule.parse("* * * 13 *")) == .Err(.OutOfRange)
+    assert (try Schedule.parse("* * * * 8")) == .Err(.OutOfRange)
+    assert (try Schedule.parse("10-5 * * * *")) == .Err(.OutOfRange)
+    assert (try Schedule.parse("*/0 * * * *")) == .Err(.InvalidStep)
+    assert (try Schedule.parse("*/abc * * * *")) == .Err(.InvalidStep)
+    assert (try Schedule.parse("*/2/3 * * * *")) == .Err(.InvalidStep)
+}
+
+test "AC-607: Schedule parse + matches + next_after + prev_at_or_before perform 0 heap allocs" {
+    let sum = zero_alloc_schedule_hot_path()?
+    // next_after(300) == 600, prev_at_or_before(599) == 300 -> sum == 900.
+    assert sum == 900u64
+}

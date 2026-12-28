@@ -1,0 +1,627 @@
+namespace marrow.ctrl
+
+@derive(Copy)
+priv struct DelayedItem<K> {
+    key: K,
+    ready_at_ns: u64,
+    seq: u64,
+}
+
+@derive(Copy)
+priv enum RequeueMode {
+    None,
+    RateLimited,
+    After(std.time.Duration),
+}
+
+priv struct QueueState<K> {
+    cfg: RateLimiterConfig,
+    ready_in: Vec<K>,
+    ready_out: Vec<K>,
+    dirty: Set<K>,
+    processing: Set<K>,
+    delayed: Vec<DelayedItem<K>>,
+    failures: Map<K, u64>,
+    bucket: TokenBucket,
+    nonce: u64,
+    shut_down: bool,
+    wake: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv fn release_wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag) { move inner =>
+        std.sync.WaitFlag.close(move inner)
+    }
+}
+
+priv fn release_queue_state<K>(move st: QueueState<K>) {
+    let QueueState {
+        cfg: _,
+        ready_in: _,
+        ready_out: _,
+        dirty: _,
+        processing: _,
+        delayed: _,
+        failures: _,
+        bucket: _,
+        nonce: _,
+        shut_down: _,
+        wake,
+    } = move st
+    release_wait_flag(move wake)
+}
+
+priv fn notify_locked<K>(mut st: QueueState<K>) {
+    let next_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let prev_flag = std.mem.replace(mut st.wake, move next_flag)
+    prev_flag.with { f => f.notify_all() }
+    release_wait_flag(move prev_flag)
+}
+
+priv fn remove_delayed_locked<K: std.Eq + std.Clone>(mut st: QueueState<K>, key: K) {
+    if st.delayed.is_empty() {
+        return
+    }
+    let idx: Option<u64> = .None
+    for i in 0..st.delayed.len() {
+        if st.delayed[i].key == key {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(remove_at) = idx else { return }
+    let next: Vec<DelayedItem<K>> = []
+    for i in 0..st.delayed.len() {
+        if i != remove_at {
+            let item = DelayedItem {
+                key: st.delayed[i].key.clone(),
+                ready_at_ns: st.delayed[i].ready_at_ns,
+                seq: st.delayed[i].seq,
+            }
+            next.push(move item)
+        }
+    }
+    st.delayed = move next
+}
+
+priv fn add_locked<K: std.Eq + std.Hash + std.Clone>(mut st: QueueState<K>, key: K) {
+    if st.shut_down {
+        return
+    }
+    if !st.delayed.is_empty() {
+        remove_delayed_locked(mut st, key)
+    }
+    if st.dirty.contains(key) {
+        return
+    }
+    let _ = st.dirty.insert(key.clone())
+    if st.processing.contains(key) {
+        return
+    }
+    st.ready_in.push(key.clone())
+    notify_locked(mut st)
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max_val = std.u64.MAX
+    if b > max_val - a { max_val } else { a + b }
+}
+
+priv fn add_after_locked<K: std.Eq + std.Hash + std.Clone>(
+    mut st: QueueState<K>,
+    key: K,
+    delay: std.time.Duration,
+    now_ns: u64,
+) {
+    if st.shut_down {
+        return
+    }
+    if delay.ns <= 0 {
+        add_locked(mut st, key)
+        return
+    }
+    if st.dirty.contains(key) && !st.processing.contains(key) {
+        return
+    }
+    let ready_at = saturating_add_u64(now_ns, delay.ns.to_u64())
+    for i in 0..st.delayed.len() {
+        if st.delayed[i].key == key {
+            if ready_at < st.delayed[i].ready_at_ns {
+                st.delayed[i].ready_at_ns = ready_at
+                notify_locked(mut st)
+            }
+            return
+        }
+    }
+    st.nonce += 1
+    let item = DelayedItem {
+        key: key.clone(),
+        ready_at_ns: ready_at,
+        seq: st.nonce,
+    }
+    st.delayed.push(move item)
+    notify_locked(mut st)
+}
+
+priv fn add_rate_limited_locked<K: std.Eq + std.Hash + std.Clone>(
+    mut st: QueueState<K>,
+    key: K,
+    now_ns: u64,
+) {
+    if st.shut_down {
+        return
+    }
+    let attempts = (st.failures.lookup(key) ?? 0u64) + 1u64
+    st.failures.insert(key.clone(), attempts)
+    st.nonce += 1
+    let backoff_d = compute_backoff(st.cfg.backoff, attempts, st.nonce)
+    let bucket_d = st.bucket.reserve_at(now_ns)
+    let eff_delay = if backoff_d.ns >= bucket_d.ns { backoff_d } else { bucket_d }
+    add_after_locked(mut st, key, eff_delay, now_ns)
+}
+
+priv fn promote_delayed_locked<K: std.Eq + std.Hash + std.Clone>(
+    mut st: QueueState<K>,
+    now_ns: u64,
+) {
+    if st.shut_down || st.delayed.is_empty() {
+        return
+    }
+    let has_due = for i in 0..st.delayed.len() {
+        if st.delayed[i].ready_at_ns <= now_ns {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_due {
+        return
+    }
+
+    let remaining: Vec<DelayedItem<K>> = []
+    let due: Vec<DelayedItem<K>> = []
+    for i in 0..st.delayed.len() {
+        let item = DelayedItem {
+            key: st.delayed[i].key.clone(),
+            ready_at_ns: st.delayed[i].ready_at_ns,
+            seq: st.delayed[i].seq,
+        }
+        if item.ready_at_ns <= now_ns {
+            due.push(move item)
+        } else {
+            remaining.push(move item)
+        }
+    }
+    st.delayed = move remaining
+
+    // Sort due items deterministically by (ready_at_ns, seq).
+    due.sort_by { a, b =>
+        if a.ready_at_ns < b.ready_at_ns {
+            Ordering.Less
+        } else if a.ready_at_ns > b.ready_at_ns {
+            Ordering.Greater
+        } else if a.seq < b.seq {
+            Ordering.Less
+        } else if a.seq > b.seq {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    for i in 0..due.len() {
+        add_locked(mut st, due[i].key)
+    }
+}
+
+priv fn ready_count_locked<K>(st: QueueState<K>) -> u64 {
+    st.ready_in.len() + st.ready_out.len()
+}
+
+priv fn pop_ready_fifo_locked<K>(mut st: QueueState<K>) -> Option<K> {
+    if st.ready_out.is_empty() {
+        while !st.ready_in.is_empty() {
+            let item = st.ready_in.pop() catch { std.NotFound {} => break }
+            st.ready_out.push(move item)
+        }
+    }
+    let item = st.ready_out.pop() catch { std.NotFound {} => return .None }
+    .Some(move item)
+}
+
+priv fn try_pop_locked<K: std.Eq + std.Hash + std.Clone + std.Storable>(
+    mut st: QueueState<K>,
+    now_ns: u64,
+    mut out: Option<(K, u64)>,
+) {
+    promote_delayed_locked(mut st, now_ns)
+    let .Some(key) = pop_ready_fifo_locked(mut st) else {
+        out = .None
+        return
+    }
+    let _ = st.dirty.remove(key)
+    let _ = st.processing.insert(key.clone())
+    let attempts = st.failures.lookup(key) ?? 0u64
+    out = .Some((move key, attempts))
+}
+
+priv fn finish_ticket_locked<K: std.Eq + std.Hash + std.Clone>(
+    mut st: QueueState<K>,
+    key: K,
+    reset_failures: bool,
+    mode: RequeueMode,
+    now_ns: u64,
+) {
+    let _ = st.processing.remove(key)
+    if reset_failures {
+        let _ = st.failures.remove(key)
+    }
+    let was_dirty = st.dirty.contains(key)
+    if was_dirty {
+        if !st.shut_down {
+            if !st.delayed.is_empty() {
+                remove_delayed_locked(mut st, key)
+            }
+            if mode is .RateLimited {
+                let attempts = (st.failures.lookup(key) ?? 0u64) + 1u64
+                st.failures.insert(key.clone(), attempts)
+            }
+            st.ready_in.push(key.clone())
+            notify_locked(mut st)
+        } else {
+            let _ = st.dirty.remove(key)
+        }
+        return
+    }
+
+    match mode {
+        .None => {}
+        .RateLimited => add_rate_limited_locked(mut st, key, now_ns)
+        .After(delay) => add_after_locked(mut st, key, delay, now_ns)
+    }
+    if st.shut_down && ready_count_locked(st) == 0 {
+        notify_locked(mut st)
+    }
+}
+
+/// Thread-safe, deduplicating Kubernetes controller workqueue supporting dirty-while-in-flight
+/// coalescing, delayed delivery, exponential backoff, and token-bucket rate limiting.
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `WorkQueue.close(move q)`, while remaining `Shareable` across `fork` workers.
+pub struct WorkQueue<K> {
+    priv state: std.sync.Shared<std.sync.Mutex<QueueState<K>>>,
+}
+
+/// Linear processing lease returned by `WorkQueue.pop` or `WorkQueue.try_pop`.
+///
+/// Must be explicitly resolved via `ack`, `forget`, `requeue`, or `requeue_after`; omitting
+/// resolution is a compile-time error (`linear_not_consumed`).
+pub linear struct WorkTicket<K> {
+    priv key_val: K,
+    priv attempt_count: u64,
+    priv state: std.sync.Shared<std.sync.Mutex<QueueState<K>>>,
+}
+
+/// Constructs a new `WorkQueue<K>` configured with `config`.
+pub fn WorkQueue.new<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    config: RateLimiterConfig,
+) -> WorkQueue<K> {
+    let st = QueueState<K> {
+        cfg: config,
+        ready_in: [],
+        ready_out: [],
+        dirty: Set.new<K>(),
+        processing: Set.new<K>(),
+        delayed: [],
+        failures: Map.new<K, u64>(),
+        bucket: TokenBucket.new(config.bucket_qps, config.bucket_burst),
+        nonce: 0,
+        shut_down: false,
+        wake: std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+    WorkQueue { state: std.sync.Shared.new_mutex<QueueState<K>>(move st) }
+}
+
+/// Clones a shared handle to the same underlying `WorkQueue<K>`.
+pub fn WorkQueue.share<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+) -> WorkQueue<K> {
+    WorkQueue { state: q.state.share() }
+}
+
+/// Enqueues `key` immediately if not already dirty or in-flight.
+///
+/// If `key` is currently being processed by an active `WorkTicket<K>`, it is marked dirty and
+/// automatically re-enqueued only when that ticket is resolved.
+pub fn WorkQueue.add<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+    key: K,
+) {
+    q.state.with_mutex { mut st =>
+        add_locked(mut st, key)
+    }
+}
+
+/// Schedules `key` to become eligible for processing after `delay` on `std.sys.Clock`.
+pub fn WorkQueue.add_after<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+    key: K,
+    delay: std.time.Duration,
+) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    q.state.with_mutex { mut st =>
+        add_after_locked(mut st, key, delay, now_ns)
+    }
+}
+
+/// Increments `key`'s requeue count and schedules `key` after the maximum of its per-key
+/// exponential backoff and the global token-bucket delay.
+pub fn WorkQueue.add_rate_limited<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+    key: K,
+) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    q.state.with_mutex { mut st =>
+        add_rate_limited_locked(mut st, key, now_ns)
+    }
+}
+
+/// Attempts to pop the next ready item without blocking, returning `.None` if no item is ready.
+pub fn WorkQueue.try_pop<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable>(
+    q: WorkQueue<K>,
+) -> Option<WorkTicket<K>> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let popped: Option<(K, u64)> = .None
+    q.state.with_mutex { mut st =>
+        try_pop_locked(mut st, now_ns, mut popped)
+    }
+    match move popped {
+        .Some((k, attempts)) => .Some(WorkTicket {
+            key_val: move k,
+            attempt_count: attempts,
+            state: q.state.share(),
+        })
+        .None => .None
+    }
+}
+
+/// Blocks until an item is ready, the queue shuts down and drains, or the enclosing task scope
+/// is cancelled.
+pub fn WorkQueue.pop<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable>(
+    q: WorkQueue<K>,
+) -> Option<WorkTicket<K>> needs { std.sys.Clock } {
+    while true {
+        let now_ns = std.sys.Clock.now()
+        let popped: Option<(K, u64)> = .None
+        let poll_shut_down = false
+        let poll_wait_ns: Option<u64> = .None
+        let poll_flag: Option<std.sync.Shared<std.sync.WaitFlag>> = q.state.with_mutex { mut st =>
+            try_pop_locked(mut st, now_ns, mut popped)
+            if popped is .None {
+                if st.shut_down && ready_count_locked(st) == 0 {
+                    poll_shut_down = true
+                    .None
+                } else {
+                    if !st.delayed.is_empty() {
+                        let earliest = st.delayed[0].ready_at_ns
+                        for i in 1..st.delayed.len() {
+                            if st.delayed[i].ready_at_ns < earliest {
+                                earliest = st.delayed[i].ready_at_ns
+                            }
+                        }
+                        if earliest > now_ns {
+                            poll_wait_ns = .Some(earliest - now_ns)
+                        } else {
+                            poll_wait_ns = .Some(0u64)
+                        }
+                    }
+                    .Some(st.wake.share())
+                }
+            } else {
+                .None
+            }
+        }
+        match move popped {
+            .Some((key, attempts)) => {
+                match move poll_flag {
+                    .Some(f) => release_wait_flag(move f)
+                    .None => {}
+                }
+                return .Some(WorkTicket {
+                    key_val: move key,
+                    attempt_count: attempts,
+                    state: q.state.share(),
+                })
+            }
+            .None => {}
+        }
+        if poll_shut_down {
+            match move poll_flag {
+                .Some(f) => release_wait_flag(move f)
+                .None => {}
+            }
+            return .None
+        }
+        let .Some(flag) = move poll_flag else { return .None }
+        if std.tasks.scope_cancelled() {
+            release_wait_flag(move flag)
+            return .None
+        }
+        if poll_wait_ns is .Some(0u64) {
+            release_wait_flag(move flag)
+            continue
+        }
+        let woken = flag.with { f => f.wait_cancel(poll_wait_ns) }
+        release_wait_flag(move flag)
+        if !woken && std.tasks.scope_cancelled() {
+            return .None
+        }
+        if !woken {
+            if poll_wait_ns is .Some(ns) {
+                let after_ns = std.sys.Clock.now()
+                if after_ns == now_ns {
+                    let clamped = std.num.min<u64>(ns, std.i64.MAX.to_u64())
+                    std.sys.Clock.sleep(std.time.nanos(clamped))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the total number of waiting items (ready plus delayed).
+pub fn WorkQueue.len<K: std.Eq + std.Hash + std.Clone + std.Portable>(q: WorkQueue<K>) -> u64 {
+    q.state.with_mutex { mut st =>
+        ready_count_locked(st) + st.delayed.len()
+    }
+}
+
+/// Returns the number of immediately ready items waiting in the FIFO queue.
+pub fn WorkQueue.ready_len<K: std.Eq + std.Hash + std.Clone + std.Portable>(q: WorkQueue<K>) -> u64 {
+    q.state.with_mutex { mut st =>
+        ready_count_locked(st)
+    }
+}
+
+/// Returns the number of delayed items scheduled for future delivery.
+pub fn WorkQueue.delayed_len<K: std.Eq + std.Hash + std.Clone + std.Portable>(q: WorkQueue<K>) -> u64 {
+    q.state.with_mutex { mut st =>
+        st.delayed.len()
+    }
+}
+
+/// Returns the duration until the earliest delayed item becomes ready, or `.None` if no delayed
+/// items are pending.
+pub fn WorkQueue.next_delayed_wait<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+) -> Option<std.time.Duration> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    q.state.with_mutex { mut st =>
+        if st.delayed.is_empty() {
+            return .None
+        }
+        let earliest = st.delayed[0].ready_at_ns
+        for i in 1..st.delayed.len() {
+            if st.delayed[i].ready_at_ns < earliest {
+                earliest = st.delayed[i].ready_at_ns
+            }
+        }
+        let delta = if earliest > now_ns { earliest - now_ns } else { 0u64 }
+        let clamped = std.num.min<u64>(delta, std.i64.MAX.to_u64())
+        .Some(std.time.nanos(clamped))
+    }
+}
+
+/// Returns the number of items currently in-flight (held by unresolved `WorkTicket<K>`s).
+pub fn WorkQueue.processing_len<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+) -> u64 {
+    q.state.with_mutex { mut st =>
+        st.processing.len()
+    }
+}
+
+/// Returns how many rate-limited requeues have been recorded for `key` since its last `ack` or
+/// `forget`.
+pub fn WorkQueue.num_requeues<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+    key: K,
+) -> u64 {
+    q.state.with_mutex { mut st =>
+        st.failures.lookup(key) ?? 0u64
+    }
+}
+
+/// Initiates shutdown, refusing new additions, discarding pending future delays, and waking all
+/// blocked `pop()` callers.
+pub fn WorkQueue.shut_down<K: std.Eq + std.Hash + std.Clone + std.Portable>(q: WorkQueue<K>) {
+    q.state.with_mutex { mut st =>
+        st.shut_down = true
+        st.delayed.clear()
+        notify_locked(mut st)
+    }
+}
+
+/// Returns `true` after `shut_down` has been called on `q`.
+pub fn WorkQueue.is_shut_down<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+) -> bool {
+    q.state.with_mutex { mut st =>
+        st.shut_down
+    }
+}
+
+/// Releases this `WorkQueue<K>` handle, destroying the underlying queue state once the final
+/// handle and all active `WorkTicket<K>`s are released.
+pub fn WorkQueue.close<K: std.Eq + std.Hash + std.Clone + std.Portable>(move q: WorkQueue<K>) {
+    let WorkQueue { state } = move q
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        release_queue_state(move st)
+    }
+}
+
+/// Borrows the key owned by `t` without cloning.
+pub fn WorkTicket.key<K>(t: WorkTicket<K>) -> view K from { t } {
+    t.key_val
+}
+
+/// Returns the number of previous rate-limited requeues for this ticket's key.
+pub fn WorkTicket.attempts<K>(t: WorkTicket<K>) -> u64 {
+    t.attempt_count
+}
+
+/// Resolves `t` as succeeded: clears the key's backoff counter, marks processing complete, and
+/// re-enqueues the key iff it was marked dirty while in-flight.
+pub fn WorkTicket.ack<K: std.Eq + std.Hash + std.Clone + std.Portable>(move t: WorkTicket<K>) {
+    let WorkTicket { key_val, attempt_count: _, state } = move t
+    state.with_mutex { mut st =>
+        finish_ticket_locked(mut st, key_val, true, .None, 0)
+    }
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        release_queue_state(move st)
+    }
+}
+
+/// Resolves `t` by resetting its backoff counter and marking processing complete (still honoring
+/// dirty-while-in-flight re-enqueue).
+pub fn WorkTicket.forget<K: std.Eq + std.Hash + std.Clone + std.Portable>(move t: WorkTicket<K>) {
+    let WorkTicket { key_val, attempt_count: _, state } = move t
+    state.with_mutex { mut st =>
+        finish_ticket_locked(mut st, key_val, true, .None, 0)
+    }
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        release_queue_state(move st)
+    }
+}
+
+/// Resolves `t` as needing retry: increments its backoff attempt counter and re-enqueues via
+/// exponential backoff plus global token-bucket rate limiting.
+pub fn WorkTicket.requeue<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    move t: WorkTicket<K>,
+) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let WorkTicket { key_val, attempt_count: _, state } = move t
+    state.with_mutex { mut st =>
+        finish_ticket_locked(mut st, key_val, false, .RateLimited, now_ns)
+    }
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        release_queue_state(move st)
+    }
+}
+
+/// Resolves `t` and schedules its key for re-delivery after `delay` without incrementing the
+/// failure backoff counter.
+pub fn WorkTicket.requeue_after<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    move t: WorkTicket<K>,
+    delay: std.time.Duration,
+) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let WorkTicket { key_val, attempt_count: _, state } = move t
+    state.with_mutex { mut st =>
+        finish_ticket_locked(mut st, key_val, false, .After(delay), now_ns)
+    }
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        release_queue_state(move st)
+    }
+}

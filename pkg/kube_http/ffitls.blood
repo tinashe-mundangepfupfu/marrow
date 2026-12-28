@@ -1,0 +1,262 @@
+namespace marrow.kube.http
+
+/// Audited native TLS implementation backing `FfiTls` (`DEBT-004` / `DEBT-005` bridge).
+///
+/// Operators plug in a C-FFI `FfiTlsDriver` layer wrapping an audited OpenSSL, rustls, or custom
+/// TLS library without changing any `marrow.kube.Api.Live` call site or reconciler.
+@derive(std.Eq, std.Show)
+pub enum FfiTlsBackend {
+    /// Audited OpenSSL native TLS backend.
+    OpenSsl,
+    /// Audited rustls native TLS backend (recommended default).
+    Rustls,
+    /// Custom audited native TLS backend identified by name.
+    Custom(str),
+}
+
+/// Returns the canonical lowercase backend identifier for `backend`.
+pub fn FfiTlsBackend.as_str(backend: FfiTlsBackend) -> str {
+    match backend {
+        .OpenSsl => "openssl"
+        .Rustls => "rustls"
+        .Custom(name) => name.clone()
+    }
+}
+
+/// Production-hardening configuration for `FfiTls` supporting full Kubernetes TLS features
+/// (custom CA bundles, client-certificate mTLS, ALPN negotiation, minimum TLS version policy, and
+/// explicit opt-in insecure verification bypass) with zero `http.*`, `tls.*`, or `std.crypto.*`
+/// types in public signatures (`AC-UPG-01`, `AC-606`).
+@derive(std.Eq, std.Show)
+pub struct FfiTlsConfig {
+    /// Target Kubernetes cluster endpoint, CA bundle, and authentication credentials.
+    pub cluster: marrow.kube.ClusterConfig,
+    /// Native audited TLS library backend used by `FfiTlsDriver`.
+    pub backend: FfiTlsBackend = .Rustls,
+    /// Minimum TLS protocol version permitted during handshake (`"1.2"` or `"1.3"`).
+    pub min_tls_version: str = "1.3",
+    /// Ordered ALPN protocol identifiers advertised during handshake.
+    pub alpn_protocols: Vec<str> = ["http/1.1"],
+    /// Enforces server certificate hostname/SAN verification when `true`.
+    pub verify_hostname: bool = true,
+}
+
+/// Constructs an `FfiTlsConfig` from `cluster` and `backend` using hardened defaults
+/// (`min_tls_version: "1.3"`, `alpn_protocols: ["http/1.1"]`, `verify_hostname: true`).
+pub fn FfiTlsConfig.from_cluster(
+    cluster: marrow.kube.ClusterConfig,
+    backend: FfiTlsBackend,
+) -> FfiTlsConfig {
+    FfiTlsConfig {
+        cluster: cluster.clone(),
+        backend: backend.clone(),
+        min_tls_version: "1.3",
+        alpn_protocols: ["http/1.1"],
+        verify_hostname: true,
+    }
+}
+
+/// Sets `min_tls_version` (`"1.2"` or `"1.3"`) on `config`.
+pub fn FfiTlsConfig.with_min_tls_version(
+    move config: FfiTlsConfig,
+    version: str,
+) -> FfiTlsConfig {
+    config.min_tls_version = version.clone()
+    config
+}
+
+/// Sets the ordered `alpn_protocols` list on `config`.
+pub fn FfiTlsConfig.with_alpn_protocols(
+    move config: FfiTlsConfig,
+    move protocols: Vec<str>,
+) -> FfiTlsConfig {
+    config.alpn_protocols = move protocols
+    config
+}
+
+/// Sets `verify_hostname` on `config`.
+///
+/// Disabling hostname verification (`false`) requires `config.cluster.insecure_skip_tls_verify == true`.
+pub fn FfiTlsConfig.with_verify_hostname(
+    move config: FfiTlsConfig,
+    enabled: bool,
+) -> FfiTlsConfig {
+    config.verify_hostname = enabled
+    config
+}
+
+priv fn is_valid_cert_pem(pem: str) -> bool {
+    pem.contains("-----BEGIN CERTIFICATE-----") && pem.contains("-----END CERTIFICATE-----")
+}
+
+priv fn is_valid_key_pem(pem: str) -> bool {
+    pem.contains("-----BEGIN ")
+        && pem.contains("PRIVATE KEY-----")
+        && pem.contains("-----END ")
+}
+
+/// Validates an `FfiTlsConfig` before establishing any Kubernetes API connection.
+///
+/// Unlike `validate_blood_http_config` (`DEBT-005`), this validator explicitly accepts:
+/// - `AuthConfig.ClientCert { cert_pem, key_pem }` (validating certificate and private-key PEM markers),
+/// - custom `ca_pem` bundles (validating certificate PEM markers), and
+/// - explicit opt-in `insecure_skip_tls_verify: true`.
+///
+/// Rejects empty or invalid `server_url`, unsupported `min_tls_version` (only `"1.2"` and `"1.3"`
+/// are permitted), empty custom backend names, empty ALPN entries, malformed PEM payloads, or
+/// `verify_hostname: false` without explicit `cluster.insecure_skip_tls_verify: true`.
+pub fn validate_ffitls_config(config: FfiTlsConfig) fails { marrow.kube.TransportError } {
+    if config.cluster.server_url.is_empty() {
+        fail marrow.kube.TransportError.InvalidUrl {
+            url: "",
+            detail: "cluster server_url must not be empty",
+        }
+    }
+    let is_http = config.cluster.server_url.starts_with("http://")
+    let is_https = config.cluster.server_url.starts_with("https://")
+    if !is_http && !is_https {
+        fail marrow.kube.TransportError.InvalidUrl {
+            url: config.cluster.server_url.clone(),
+            detail: "server_url must start with 'http://' or 'https://'",
+        }
+    }
+    let min_url_len: u64 = if is_https { 9u64 } else { 8u64 }
+    if config.cluster.server_url.len() < min_url_len {
+        fail marrow.kube.TransportError.InvalidUrl {
+            url: config.cluster.server_url.clone(),
+            detail: "server_url is missing host after scheme",
+        }
+    }
+
+    if config.backend is .Custom(name) {
+        if name.trim().is_empty() {
+            fail marrow.kube.TransportError.TlsError {
+                detail: "FfiTlsBackend.Custom requires a non-empty backend name",
+            }
+        }
+    }
+
+    if config.min_tls_version != "1.2" && config.min_tls_version != "1.3" {
+        fail marrow.kube.TransportError.TlsError {
+            detail: "unsupported min_tls_version '${config.min_tls_version}' (expected '1.2' or '1.3')",
+        }
+    }
+
+    for i in 0..config.alpn_protocols.len() {
+        if config.alpn_protocols[i].trim().is_empty() {
+            fail marrow.kube.TransportError.TlsError {
+                detail: "alpn_protocols must not contain empty entries",
+            }
+        }
+    }
+
+    if !config.verify_hostname && !config.cluster.insecure_skip_tls_verify {
+        fail marrow.kube.TransportError.TlsError {
+            detail: "verify_hostname cannot be disabled unless cluster.insecure_skip_tls_verify is explicitly true",
+        }
+    }
+
+    if config.cluster.ca_pem is .Some(ca_pem) {
+        if !is_valid_cert_pem(ca_pem) {
+            fail marrow.kube.TransportError.TlsError {
+                detail: "cluster ca_pem is missing valid PEM certificate headers ('-----BEGIN CERTIFICATE-----')",
+            }
+        }
+    }
+
+    if config.cluster.auth is .ClientCert { cert_pem, key_pem } {
+        if !is_valid_cert_pem(cert_pem) {
+            fail marrow.kube.TransportError.TlsError {
+                detail: "ClientCert cert_pem is missing valid PEM certificate headers ('-----BEGIN CERTIFICATE-----')",
+            }
+        }
+        if !is_valid_key_pem(key_pem) {
+            fail marrow.kube.TransportError.TlsError {
+                detail: "ClientCert key_pem is missing valid PEM private key headers ('-----BEGIN ... PRIVATE KEY-----')",
+            }
+        }
+    }
+}
+
+/// Pluggable native/C-FFI audited TLS execution service backing `FfiTls`.
+///
+/// Production deployments provide a concrete layer wrapping an audited OpenSSL or rustls C-FFI
+/// driver (`extern service`), while tests can provide an in-memory mock driver—without exposing
+/// any FFI pointers, `http.*`, `tls.*`, or `std.crypto.*` types to `marrow.kube` callers.
+pub shareable service FfiTlsDriver {
+    /// Executes a complete request/response HTTP call over the configured audited TLS stack.
+    fn execute(
+        config: FfiTlsConfig,
+        req: marrow.kube.HttpRequest,
+    ) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError };
+    /// Opens a streaming HTTP response (for Kubernetes watches) over the configured audited TLS stack.
+    fn open_stream(
+        config: FfiTlsConfig,
+        req: marrow.kube.HttpRequest,
+    ) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError };
+    /// Reads the next chunk from an open `FfiTlsDriver` stream identified by `id`.
+    fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError };
+    /// Closes an open `FfiTlsDriver` stream identified by `id` and frees native TLS resources.
+    fn close_stream(id: u64);
+}
+
+priv fn inject_ffitls_auth_headers(
+    config: FfiTlsConfig,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.HttpRequest {
+    if req.header_view("Authorization").is_some() {
+        return req.clone()
+    }
+    let out = req.clone()
+    match config.cluster.auth {
+        .None => {}
+        .BearerToken(token) => {
+            if !token.is_empty() {
+                out = out.with_header("Authorization", "Bearer ${token}")
+            }
+        }
+        .Basic { username, password } => {
+            let encoded = encode_base64("${username}:${password}")
+            out = out.with_header("Authorization", "Basic ${encoded}")
+        }
+        .ClientCert { .. } => {
+            // Client certificate mTLS credentials are supplied directly to `FfiTlsDriver` via `config`.
+        }
+    }
+    out
+}
+
+/// Audited-TLS `marrow.kube.Transport` adapter layer delegating HTTP/Watch execution to a
+/// pluggable `FfiTlsDriver` (`AC-606`, `DEBT-004`/`DEBT-005` production bridge).
+///
+/// Validates `config` eagerly via `validate_ffitls_config`, injects Bearer/Basic `Authorization`
+/// headers when not explicitly provided on the request, passes full `FfiTlsConfig` (including
+/// `ca_pem`, `ClientCert`, `min_tls_version`, and ALPN settings) to `FfiTlsDriver`, and drops in
+/// directly underneath `marrow.kube.Api.Live`.
+pub layer FfiTls(
+    config: FfiTlsConfig,
+): marrow.kube.Transport needs { FfiTlsDriver } fails { marrow.kube.TransportError } {
+    let validated: () = validate_ffitls_config(config)?
+
+    fn request(
+        req: marrow.kube.HttpRequest,
+    ) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
+        let prepared = inject_ffitls_auth_headers(config, req)
+        FfiTlsDriver.execute(config, prepared)?
+    }
+
+    fn open_stream(
+        req: marrow.kube.HttpRequest,
+    ) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
+        let prepared = inject_ffitls_auth_headers(config, req)
+        FfiTlsDriver.open_stream(config, prepared)?
+    }
+
+    fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
+        FfiTlsDriver.read_stream(id)?
+    }
+
+    fn close_stream(id: u64) {
+        FfiTlsDriver.close_stream(id)
+    }
+}

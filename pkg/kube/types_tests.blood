@@ -1,0 +1,90 @@
+namespace marrow.kube
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct FrameProbeItem {
+    api_version: str = "",
+    kind: str = "",
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_peek_watch_frame_zero_alloc(line: str) -> (WatchFrameHeader, bool) fails { Error } {
+    let hdr = peek_watch_frame(line)?
+    let ok = (hdr.kind is .Modified)
+        && hdr.resource_version_view(line) == "4201"
+        && hdr.name_view(line) == "nightly-job"
+        && hdr.ns_view(line) == "prod"
+        && !hdr.object_view(line).is_empty()
+    (move hdr, ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_peek_bookmark_zero_alloc(line: str) -> bool fails { Error } {
+    let hdr = peek_watch_frame(line)?
+    (hdr.kind is .Bookmark) && hdr.resource_version_view(line) == "99001"
+}
+
+test "NFR-204 zero-alloc peek_watch_frame for object and bookmark frames" {
+    let mod_line = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"batch.marrow.io/v1\",\"kind\":\"CronJob\",\"metadata\":{\"name\":\"nightly-job\",\"namespace\":\"prod\",\"resourceVersion\":\"4201\",\"labels\":{\"app\":\"cron\"}},\"spec\":{\"schedule\":\"*/5 * * * *\"}}}"
+    let (hdr, ok) = bench_peek_watch_frame_zero_alloc(mod_line)?
+    assert ok
+    assert hdr.object_view(mod_line).starts_with("{\"apiVersion\"")
+    assert hdr.object_view(mod_line).ends_with("}")
+
+    let bm_line = "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"resourceVersion\":\"99001\"}}}"
+    assert bench_peek_bookmark_zero_alloc(bm_line)?
+
+    // Error & malformed frames
+    assert (try peek_watch_frame("{bad")).is_err()
+    assert (try peek_watch_frame("{\"type\":\"UNKNOWN\",\"object\":{}}")).is_err()
+    assert (try peek_watch_frame("{\"object\":{}}")).is_err()
+    assert (try peek_watch_frame("{\"type\":\"ADDED\"}")).is_err()
+    assert (try peek_watch_frame("{\"type\":\"ADDED\",\"object\":{}} trailing")).is_err()
+}
+
+test "options builders, RawList, and decode_watch_event" {
+    let lo = ListOptions.new()
+        .with_label_selector("app=web")
+        .with_field_selector("metadata.name=pod-1")
+        .with_resource_version("10")
+        .with_limit(25)
+        .with_continue_token("tok-1")
+    assert lo.label_selector == "app=web"
+    assert lo.limit == .Some(25)
+    assert lo.continue_token == "tok-1"
+
+    let wo = WatchOptions.from_resource_version("42")
+        .with_label_selector("tier=db")
+        .with_field_selector("metadata.namespace=prod")
+        .with_bookmarks(false)
+        .with_timeout_seconds(30)
+    assert wo.resource_version == "42"
+    assert !wo.allow_watch_bookmarks
+    assert wo.timeout_seconds == .Some(30)
+
+    let del = DeleteOptions.new()
+        .with_propagation(.Foreground)
+        .with_precondition_rv("7")
+        .with_precondition_uid("uid-7")
+    assert del.propagation_policy.as_str() == "Foreground"
+    assert PropagationPolicy.Background.as_str() == "Background"
+    assert PropagationPolicy.Orphan.as_str() == "Orphan"
+
+    // Bookmark decodes without needing full object fields.
+    let bm = RawWatchEvent.bookmark("777")
+    let bm_typed = decode_watch_event<FrameProbeItem>(bm)?
+    assert bm_typed == WatchEvent.Bookmark { resource_version: "777" }
+
+    // Error event decodes into Error.Status(410 Gone).
+    let err_ev = RawWatchEvent.error_event("{\"kind\":\"Status\",\"code\":410,\"reason\":\"Gone\",\"message\":\"too old\"}")
+    let res = try decode_watch_event<FrameProbeItem>(err_ev)
+    assert res.is_err()
+    let .Err(e) = res else { assert false }
+    assert e.is_gone()
+
+    // RawList parses metadata cleanly.
+    let raw_list = RawList.from_json("{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{\"resourceVersion\":\"15\",\"continue\":\"c1\",\"remainingItemCount\":3},\"items\":[]}")?
+    assert raw_list.metadata.resource_version == "15"
+    assert raw_list.metadata.continue_token == "c1"
+    assert raw_list.metadata.remaining_item_count == .Some(3)
+}

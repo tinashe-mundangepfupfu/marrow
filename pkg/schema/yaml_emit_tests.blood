@@ -1,0 +1,158 @@
+namespace marrow.schema
+
+priv fn assert_yaml_str_roundtrip(input: str, expect_quoted: bool) fails { yaml.Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    write_yaml_kv_str(mut out, 0, "val", input)
+    let text = out.to_str()?
+    if expect_quoted {
+        assert text.starts_with("val: \"")
+    } else {
+        assert !text.starts_with("val: \"")
+    }
+    let doc = yaml.parse(text)?
+    let .Some(root) = doc.root_id() else { assert false; return }
+    let .Some(node) = doc.get(root, "val") else { assert false; return }
+    assert doc.as_str(node) == .Some(input.clone())
+}
+
+test "Error Show formatting and equality" {
+    let e1 = Error.new("crd.versions", "expected 1 storage version", "set .storage(false) on older versions")
+    let e2 = Error.new("crd.versions", "expected 1 storage version", "set .storage(false) on older versions")
+    assert e1 == e2
+    assert std.text.show(e1) == "crd.versions: expected 1 storage version — set .storage(false) on older versions"
+
+    let no_hint = Error.new("crd.group", "invalid group", "")
+    assert std.text.show(no_hint) == "crd.group: invalid group"
+
+    let no_path = Error.new("", "invalid YAML", "check UTF-8")
+    assert std.text.show(no_path) == "invalid YAML — check UTF-8"
+}
+
+test "YAML scalar quoting preserves YAML 1.1 and 1.2 reserved words, numbers, and escapes" {
+    // Plain unquoted scalars
+    assert_yaml_str_roundtrip("v1", false)?
+    assert_yaml_str_roundtrip("Namespaced", false)?
+    assert_yaml_str_roundtrip("batch.marrow.io", false)?
+    assert_yaml_str_roundtrip(".spec.schedule", false)?
+    assert_yaml_str_roundtrip("self == oldSelf", false)?
+    assert_yaml_str_roundtrip("apiextensions.k8s.io/v1", false)?
+
+    // Empty and YAML 1.1/1.2 reserved words must be quoted
+    assert_yaml_str_roundtrip("", true)?
+    assert_yaml_str_roundtrip("true", true)?
+    assert_yaml_str_roundtrip("True", true)?
+    assert_yaml_str_roundtrip("false", true)?
+    assert_yaml_str_roundtrip("False", true)?
+    assert_yaml_str_roundtrip("yes", true)?
+    assert_yaml_str_roundtrip("NO", true)?
+    assert_yaml_str_roundtrip("on", true)?
+    assert_yaml_str_roundtrip("Off", true)?
+    assert_yaml_str_roundtrip("y", true)?
+    assert_yaml_str_roundtrip("n", true)?
+    assert_yaml_str_roundtrip("null", true)?
+    assert_yaml_str_roundtrip("Null", true)?
+    assert_yaml_str_roundtrip("~", true)?
+    assert_yaml_str_roundtrip("=", true)?
+    assert_yaml_str_roundtrip("---", true)?
+    assert_yaml_str_roundtrip("...", true)?
+
+    // Numeric and date-looking strings must be quoted so parsers keep them strings
+    assert_yaml_str_roundtrip("0", true)?
+    assert_yaml_str_roundtrip("42", true)?
+    assert_yaml_str_roundtrip("-7", true)?
+    assert_yaml_str_roundtrip("+3.14", true)?
+    assert_yaml_str_roundtrip(".5", true)?
+    assert_yaml_str_roundtrip("0123", true)?
+    assert_yaml_str_roundtrip("0x1f", true)?
+    assert_yaml_str_roundtrip("2026-01-15", true)?
+    assert_yaml_str_roundtrip("12:30", true)?
+
+    // Special syntax characters, quotes, whitespace, and control escapes
+    assert_yaml_str_roundtrip("*/5 * * * *", true)?
+    assert_yaml_str_roundtrip("^[a-z0-9-]+$", true)?
+    assert_yaml_str_roundtrip("key: value", true)?
+    assert_yaml_str_roundtrip("trailing:", true)?
+    assert_yaml_str_roundtrip("a # comment", true)?
+    assert_yaml_str_roundtrip("quote\"and\\slash", true)?
+    assert_yaml_str_roundtrip("line1\nline2\tindented", true)?
+    assert_yaml_str_roundtrip(" leading", true)?
+    assert_yaml_str_roundtrip("trailing ", true)?
+    assert_yaml_str_roundtrip("*", true)?
+}
+
+test "JSON validation and JSON-to-YAML rendering round-trip via pkg/yaml" {
+    validate_json_value("\"hello\"", "p", "h")?
+    validate_json_value("42", "p", "h")?
+    validate_json_value("true", "p", "h")?
+    validate_json_value("null", "p", "h")?
+    validate_json_value("[1, \"True\", {\"b\": 2, \"a\": 1}]", "p", "h")?
+
+    assert (try validate_json_value("", "p", "h")).is_err()
+    assert (try validate_json_value("   ", "p", "h")).is_err()
+    assert (try validate_json_value("{bad}", "p", "h")).is_err()
+    assert (try validate_json_value("123 trailing", "p", "h")).is_err()
+    assert (try validate_json_value("[1, 2", "p", "h")).is_err()
+
+    let out = std.bytes.Bytes.new()
+    write_json_kv_yaml(mut out, 0, "defStr", "\"True\"", "p", 0)?
+    write_json_kv_yaml(mut out, 0, "defInt", "3", "p", 0)?
+    write_json_kv_yaml(mut out, 0, "defBool", "false", "p", 0)?
+    write_json_kv_yaml(mut out, 0, "defEmptyArr", "[]", "p", 0)?
+    write_json_kv_yaml(mut out, 0, "defEmptyObj", "{}", "p", 0)?
+    write_json_kv_yaml(mut out, 0, "defObj", "{\"z\": 1, \"a\": \"yes\"}", "p", 0)?
+    write_json_enum_yaml(mut out, 0, "enumVals", ["\"Allow\"", "\"True\"", "42", "{\"k\": true}"], "p")?
+
+    let text = out.to_str()?
+    let doc = yaml.parse(text)?
+    let .Some(root) = doc.root_id() else { assert false; return }
+
+    let .Some(n_str) = doc.get(root, "defStr") else { assert false; return }
+    assert doc.as_str(n_str) == .Some("True")
+
+    let .Some(n_int) = doc.get(root, "defInt") else { assert false; return }
+    assert doc.as_i64(n_int) == .Some(3)
+
+    let .Some(n_bool) = doc.get(root, "defBool") else { assert false; return }
+    assert doc.as_bool(n_bool) == .Some(false)
+
+    let .Some(n_earr) = doc.get(root, "defEmptyArr") else { assert false; return }
+    assert doc.child_count(n_earr) == 0
+
+    let .Some(n_eobj) = doc.get(root, "defEmptyObj") else { assert false; return }
+    assert doc.pair_count(n_eobj) == 0
+
+    let .Some(n_obj) = doc.get(root, "defObj") else { assert false; return }
+    let .Some(n_a) = doc.get(n_obj, "a") else { assert false; return }
+    let .Some(n_z) = doc.get(n_obj, "z") else { assert false; return }
+    assert doc.as_str(n_a) == .Some("yes")
+    assert doc.as_i64(n_z) == .Some(1)
+
+    let .Some(n_enum) = doc.get(root, "enumVals") else { assert false; return }
+    assert doc.child_count(n_enum) == 4
+    let .Some(e0) = doc.at(n_enum, 0) else { assert false; return }
+    let .Some(e1) = doc.at(n_enum, 1) else { assert false; return }
+    let .Some(e2) = doc.at(n_enum, 2) else { assert false; return }
+    let .Some(e3) = doc.at(n_enum, 3) else { assert false; return }
+    assert doc.as_str(e0) == .Some("Allow")
+    assert doc.as_str(e1) == .Some("True")
+    assert doc.as_i64(e2) == .Some(42)
+    let .Some(e3k) = doc.get(e3, "k") else { assert false; return }
+    assert doc.as_bool(e3k) == .Some(true)
+}
+
+test "join_yaml_documents handles empty inputs and joins multi-doc YAML" {
+    assert join_yaml_documents([]) == ""
+    assert join_yaml_documents(["", ""]) == ""
+    assert join_yaml_documents(["a: 1\n"]) == "a: 1\n"
+    assert join_yaml_documents(["", "a: 1", "", "b: 2\n"]) == "a: 1\n---\nb: 2\n"
+
+    let multi = join_yaml_documents(["kind: First\n", "kind: Second\n"])
+    let parsed = yaml.parse_all(multi)?
+    assert parsed.doc_count() == 2
+    let .Some(r0) = parsed.doc_root(0) else { assert false; return }
+    let .Some(r1) = parsed.doc_root(1) else { assert false; return }
+    let .Some(k0) = parsed.get(r0, "kind") else { assert false; return }
+    let .Some(k1) = parsed.get(r1, "kind") else { assert false; return }
+    assert parsed.as_str(k0) == .Some("First")
+    assert parsed.as_str(k1) == .Some("Second")
+}

@@ -1,0 +1,425 @@
+namespace examples.cronjob
+
+/// Policy governing how concurrent executions of a `CronJob` are handled.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy, std.Json)
+pub enum ConcurrencyPolicy {
+    /// Allows concurrently running Jobs.
+    Allow,
+    /// Skips the new Job run if a previous Job is still active.
+    Forbid,
+    /// Deletes currently active Jobs and starts a replacement Job.
+    Replace,
+}
+
+/// Returns the Kubernetes wire string (`"Allow"`, `"Forbid"`, or `"Replace"`) for `policy`.
+pub fn ConcurrencyPolicy.as_str(policy: ConcurrencyPolicy) -> str {
+    match policy {
+        .Allow => "Allow"
+        .Forbid => "Forbid"
+        .Replace => "Replace"
+    }
+}
+
+/// Desired state of a `CronJob` resource (`batch.example.io/v1`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CronJobSpec {
+    /// UTC 5-field cron expression (or shorthand alias such as `"@hourly"`).
+    pub schedule: str = "",
+    /// Policy controlling overlapping Job runs (`Allow`, `Forbid`, or `Replace`).
+    pub concurrency_policy: ConcurrencyPolicy = .Allow,
+    /// When `true`, suppresses scheduling of new Jobs while preserving status.
+    pub suspend: bool = false,
+    /// Number of finished succeeded Jobs to retain in history.
+    pub successful_jobs_history_limit: u32 = 3u32,
+    /// Number of finished failed Jobs to retain in history.
+    pub failed_jobs_history_limit: u32 = 1u32,
+    /// Optional deadline in seconds for starting a missed scheduled Job.
+    @std.Json(omit_empty)
+    pub starting_deadline_seconds: Option<u64> = .None,
+    /// Container image used for spawned Jobs.
+    pub job_image: str = "busybox:latest",
+    /// Command arguments executed by spawned Jobs.
+    @std.Json(omit_empty)
+    pub job_command: Vec<str> = [],
+}
+
+/// Observed state of a `CronJob` resource.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CronJobStatus {
+    /// Latest `.metadata.generation` processed by the CronJob controller.
+    pub observed_generation: u64 = 0u64,
+    /// Deterministically sorted names of currently active owned Jobs.
+    @std.Json(omit_empty)
+    pub active_jobs: Vec<str> = [],
+    /// RFC 3339 UTC timestamp of the most recently scheduled tick.
+    @std.Json(omit_empty)
+    pub last_schedule_time: Option<str> = .None,
+    /// RFC 3339 UTC timestamp of the most recent succeeded owned Job.
+    @std.Json(omit_empty)
+    pub last_successful_time: Option<str> = .None,
+    /// Standard Kubernetes status conditions (including `"Ready"`).
+    @std.Json(omit_empty)
+    pub conditions: Vec<marrow.core.Condition> = [],
+}
+
+/// Custom Resource scheduling periodic `batch/v1` `Job` workloads (`batch.example.io/v1`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CronJob {
+    /// Kubernetes `apiVersion` and `kind`.
+    @std.Json(flatten)
+    pub type_meta: marrow.core.TypeMeta,
+    /// Standard Kubernetes object metadata.
+    pub metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    /// Desired CronJob schedule and execution policy.
+    pub spec: CronJobSpec = CronJobSpec {},
+    /// Observed CronJob runtime status.
+    pub status: CronJobStatus = CronJobStatus {},
+}
+
+/// Constructs a `CronJob` in namespace `ns` named `name` with `schedule`.
+pub fn CronJob.new(ns: str, name: str, schedule: str) -> CronJob {
+    CronJob {
+        type_meta: marrow.core.TypeMeta.new("batch.example.io/v1", "CronJob"),
+        metadata: marrow.core.ObjectMeta.named(ns, name),
+        spec: CronJobSpec { schedule: schedule.clone() },
+        status: CronJobStatus {},
+    }
+}
+
+impl marrow.kube.Resource for CronJob {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("batch.example.io", "v1", "CronJob")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("batch.example.io", "v1", "cronjobs")
+    }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: CronJob) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+impl marrow.ctrl.StatusResource for CronJob {
+    fn get_status_json(obj: CronJob) -> str {
+        std.json.encode(obj.status)
+    }
+    fn with_status_json(obj: CronJob, status_json: str) -> CronJob fails { marrow.ctrl.Error } {
+        let st = std.json.decode<CronJobStatus>(status_json) catch {
+            err => fail marrow.ctrl.Error.decode("CronJob.with_status_json", err.format())
+        }
+        CronJob {
+            type_meta: obj.type_meta.clone(),
+            metadata: obj.metadata.clone(),
+            spec: obj.spec.clone(),
+            status: move st,
+        }
+    }
+}
+
+impl marrow.ctrl.ObservedGeneration for CronJobStatus {
+    fn stamp_observed_generation(status: CronJobStatus, generation: u64) -> CronJobStatus {
+        CronJobStatus {
+            observed_generation: generation,
+            active_jobs: status.active_jobs.clone(),
+            last_schedule_time: status.last_schedule_time.clone(),
+            last_successful_time: status.last_successful_time.clone(),
+            conditions: status.conditions.clone(),
+        }
+    }
+}
+
+impl marrow.ctrl.HasConditions for CronJobStatus {
+    fn get_conditions(status: CronJobStatus) -> Vec<marrow.core.Condition> {
+        status.conditions.clone()
+    }
+    fn with_conditions(
+        status: CronJobStatus,
+        move conds: Vec<marrow.core.Condition>,
+    ) -> CronJobStatus {
+        CronJobStatus {
+            observed_generation: status.observed_generation,
+            active_jobs: status.active_jobs.clone(),
+            last_schedule_time: status.last_schedule_time.clone(),
+            last_successful_time: status.last_successful_time.clone(),
+            conditions: move conds,
+        }
+    }
+}
+
+/// Annotation key recording the RFC 3339 UTC timestamp of the scheduled tick that spawned a Job.
+pub const SCHEDULED_AT_ANNOTATION: str = "batch.example.io/scheduled-at"
+
+/// Lifecycle phase of a child `batch/v1` `Job`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy, std.Json)
+pub enum JobPhase {
+    /// Job is actively executing.
+    Running,
+    /// Job completed successfully.
+    Succeeded,
+    /// Job terminated with failure.
+    Failed,
+}
+
+/// Container definition inside a `batch/v1` `Job` pod template (`core/v1` `Container`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobContainer {
+    /// Container name within the pod.
+    pub name: str = "worker",
+    /// Container image reference.
+    pub image: str = "busybox:latest",
+    /// Optional entrypoint command arguments.
+    @std.Json(omit_empty)
+    pub command: Vec<str> = [],
+}
+
+/// Pod specification inside a `batch/v1` `Job` pod template (`core/v1` `PodSpec`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobPodSpec {
+    /// Pod restart policy (`"OnFailure"` or `"Never"`).
+    pub restart_policy: str = "OnFailure",
+    /// Containers executed by the Job pod.
+    pub containers: Vec<JobContainer> = [],
+}
+
+/// Pod template inside a `batch/v1` `Job` (`core/v1` `PodTemplateSpec`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobPodTemplateSpec {
+    /// Desired pod specification for pods created by the Job.
+    pub spec: JobPodSpec = JobPodSpec {},
+}
+
+/// Kubernetes `batch/v1` `JobSpec`.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobSpec {
+    /// Pod template executed by this Job.
+    pub template: JobPodTemplateSpec = JobPodTemplateSpec {},
+}
+
+/// Status condition entry on a `batch/v1` `Job` (`batch/v1` `JobCondition`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobCondition {
+    /// Condition type (for example `"Complete"` or `"Failed"`).
+    @std.Json(rename: "type")
+    pub cond_type: str = "",
+    /// Condition status (`"True"`, `"False"`, or `"Unknown"`).
+    pub status: str = "",
+}
+
+/// Kubernetes `batch/v1` `JobStatus`.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobStatus {
+    /// Number of pending and running pods.
+    @std.Json(omit_empty)
+    pub active: Option<u32> = .None,
+    /// Number of pods which reached phase Succeeded.
+    @std.Json(omit_empty)
+    pub succeeded: Option<u32> = .None,
+    /// Number of pods which reached phase Failed.
+    @std.Json(omit_empty)
+    pub failed: Option<u32> = .None,
+    /// Optional RFC 3339 completion timestamp when the Job finishes successfully.
+    @std.Json(omit_empty)
+    pub completion_time: Option<str> = .None,
+    /// Latest available observations of the Job's current state.
+    @std.Json(omit_empty)
+    pub conditions: Vec<JobCondition> = [],
+}
+
+/// Child `batch/v1` `Job` resource managed by `CronJobReconciler`.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Job {
+    /// Kubernetes `apiVersion` and `kind`.
+    @std.Json(flatten)
+    pub type_meta: marrow.core.TypeMeta,
+    /// Standard Kubernetes object metadata (including controller `OwnerReference`).
+    pub metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    /// Desired Job workload configuration.
+    pub spec: JobSpec = JobSpec {},
+    /// Observed Job lifecycle status.
+    pub status: JobStatus = JobStatus {},
+}
+
+/// Derives the lifecycle `JobPhase` from Kubernetes `batch/v1` `JobStatus` conditions and counters.
+pub fn Job.phase(j: Job) -> JobPhase {
+    for i in 0..j.status.conditions.len() {
+        let c = j.status.conditions[i]
+        if c.cond_type == "Complete" && c.status == "True" {
+            return .Succeeded
+        }
+        if c.cond_type == "Failed" && c.status == "True" {
+            return .Failed
+        }
+    }
+    if (j.status.succeeded ?? 0u32) > 0u32 {
+        return .Succeeded
+    }
+    if (j.status.failed ?? 0u32) > 0u32 {
+        return .Failed
+    }
+    .Running
+}
+
+/// Returns the UTC epoch second recorded in `SCHEDULED_AT_ANNOTATION`, or `0` when absent/invalid.
+pub fn Job.scheduled_at_epoch_secs(j: Job) -> u64 {
+    match j.metadata.annotation(SCHEDULED_AT_ANNOTATION) {
+        .Some(ts) => parse_rfc3339_epoch_secs(ts) ?? 0u64
+        .None => 0u64
+    }
+}
+
+impl marrow.kube.Resource for Job {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("batch", "v1", "Job")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("batch", "v1", "jobs")
+    }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: Job) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+/// Builds the Single-Source-of-Truth `marrow.schema.CrdSpec` for `batch.example.io/v1` `CronJob`.
+///
+/// Reused by CRD YAML generation (`crd_spec().to_yaml()`), RBAC derivation (`rbac_spec()`), and
+/// runtime admission validation (`handle_validating`).
+pub fn crd_spec() -> marrow.schema.CrdSpec {
+    let spec_schema = marrow.schema.Schema.object()
+        .description("Desired schedule and job execution policy for CronJob.")
+        .req(
+            "schedule",
+            marrow.schema.Schema.string()
+                .min_len(1u64)
+                .max_len(128u64)
+                .description("UTC 5-field cron expression or @alias (e.g. '*/5 * * * *' or '@hourly')."),
+        )
+        .opt(
+            "concurrencyPolicy",
+            marrow.schema.Schema.string()
+                .enum_values(["Allow", "Forbid", "Replace"])
+                .default_str("Allow")
+                .description("Specifies how to treat concurrent executions of a Job."),
+        )
+        .opt(
+            "suspend",
+            marrow.schema.Schema.boolean()
+                .default_bool(false)
+                .description("Suspends subsequent executions when true."),
+        )
+        .opt(
+            "successfulJobsHistoryLimit",
+            marrow.schema.Schema.int32()
+                .min(0)
+                .max(100)
+                .default_int(3)
+                .description("Number of successful finished Jobs to retain."),
+        )
+        .opt(
+            "failedJobsHistoryLimit",
+            marrow.schema.Schema.int32()
+                .min(0)
+                .max(100)
+                .default_int(1)
+                .description("Number of failed finished Jobs to retain."),
+        )
+        .opt(
+            "startingDeadlineSeconds",
+            marrow.schema.Schema.int64()
+                .min(1)
+                .description("Optional deadline in seconds for starting a missed Job."),
+        )
+        .opt(
+            "jobImage",
+            marrow.schema.Schema.string()
+                .min_len(1u64)
+                .default_str("busybox:latest")
+                .description("Container image for spawned Jobs."),
+        )
+        .opt(
+            "jobCommand",
+            marrow.schema.Schema.array(marrow.schema.Schema.string())
+                .description("Command arguments passed to spawned Jobs."),
+        )
+
+    let status_schema = marrow.schema.Schema.object()
+        .description("Observed state of the CronJob controller.")
+        .opt(
+            "observedGeneration",
+            marrow.schema.Schema.int64()
+                .min(0)
+                .description("Most recent generation observed by the controller."),
+        )
+        .opt(
+            "activeJobs",
+            marrow.schema.Schema.array(marrow.schema.Schema.string())
+                .description("Names of currently active owned Jobs."),
+        )
+        .opt(
+            "lastScheduleTime",
+            marrow.schema.Schema.date_time()
+                .description("UTC RFC 3339 timestamp of the last scheduled run."),
+        )
+        .opt(
+            "lastSuccessfulTime",
+            marrow.schema.Schema.date_time()
+                .description("UTC RFC 3339 timestamp of the last succeeded run."),
+        )
+        .opt(
+            "conditions",
+            marrow.schema.Schema.conditions_array()
+                .description("Current CronJob status conditions."),
+        )
+
+    let v1 = marrow.schema.CrdVersion.new("v1", move spec_schema)
+        .status(move status_schema)
+        .column("Schedule", .String, ".spec.schedule")
+        .column("Suspend", .Boolean, ".spec.suspend")
+        .column("Active", .String, ".status.activeJobs")
+        .wide_column("LastSchedule", .Date, ".status.lastScheduleTime")
+
+    marrow.schema.CrdSpec.new("batch.example.io", "CronJob", "cronjobs")
+        .short_names(["cj"])
+        .version(move v1)
+}
+
+/// Builds the least-privilege `ClusterRoleSpec` derived directly from `crd_spec()` and `Job.gvr()`.
+pub fn rbac_spec() -> marrow.schema.ClusterRoleSpec {
+    let crd = crd_spec()
+    let cj_gvr = crd.gvr("v1")
+    let job_gvr = marrow.kube.Resource.gvr<Job>()
+    let events_gvr = marrow.core.Gvr.core("v1", "events")
+
+    marrow.schema.ClusterRoleSpec.new("cronjob-operator-manager")
+        .rule(marrow.schema.PolicyRule.for_crd(crd, marrow.schema.Verb.read_write()))
+        .rule(marrow.schema.PolicyRule.for_status(cj_gvr))
+        .rule(marrow.schema.PolicyRule.for_finalizers(cj_gvr))
+        .rule(marrow.schema.PolicyRule.for_gvr(job_gvr, marrow.schema.Verb.read_write()))
+        .rule(marrow.schema.PolicyRule.for_gvr(events_gvr, [.Create, .Patch]))
+}
+
+/// Builds the `MutatingWebhookConfiguration` spec for `CronJob` defaulting.
+pub fn mutating_webhook_spec(
+    service: marrow.core.NamespacedName,
+) -> marrow.webhook.MutatingConfigSpec {
+    let ep = marrow.webhook.Endpoint.new("mcronjob.batch.example.io", "/mutate-batch-v1-cronjob", service)
+        .rule(marrow.webhook.Rule.new(["batch.example.io"], ["v1"], ["cronjobs"], [.Create, .Update]))
+    marrow.webhook.MutatingConfigSpec.new("cronjob-mutating-webhook-configuration")
+        .webhook(move ep)
+}
+
+/// Builds the `ValidatingWebhookConfiguration` spec for `CronJob` validation.
+pub fn validating_webhook_spec(
+    service: marrow.core.NamespacedName,
+) -> marrow.webhook.ValidatingConfigSpec {
+    let ep = marrow.webhook.Endpoint.new("vcronjob.batch.example.io", "/validate-batch-v1-cronjob", service)
+        .rule(marrow.webhook.Rule.new(["batch.example.io"], ["v1"], ["cronjobs"], [.Create, .Update]))
+    marrow.webhook.ValidatingConfigSpec.new("cronjob-validating-webhook-configuration")
+        .webhook(move ep)
+}

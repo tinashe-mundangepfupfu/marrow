@@ -1,0 +1,862 @@
+namespace marrow.ctrl
+
+priv const HIST_BUCKET_COUNT: u64 = 12u64
+
+priv fn hist_bucket_ms(i: u64) -> u64 {
+    if i == 0 { return 1 }
+    if i == 1 { return 5 }
+    if i == 2 { return 10 }
+    if i == 3 { return 25 }
+    if i == 4 { return 50 }
+    if i == 5 { return 100 }
+    if i == 6 { return 250 }
+    if i == 7 { return 500 }
+    if i == 8 { return 1000 }
+    if i == 9 { return 2500 }
+    if i == 10 { return 5000 }
+    10000
+}
+
+priv fn hist_bucket_label(i: u64) -> str {
+    if i == 0 { return "0.001" }
+    if i == 1 { return "0.005" }
+    if i == 2 { return "0.01" }
+    if i == 3 { return "0.025" }
+    if i == 4 { return "0.05" }
+    if i == 5 { return "0.1" }
+    if i == 6 { return "0.25" }
+    if i == 7 { return "0.5" }
+    if i == 8 { return "1" }
+    if i == 9 { return "2.5" }
+    if i == 10 { return "5" }
+    "10"
+}
+
+priv struct ReconcileCounterEntry {
+    controller: str,
+    result: str,
+    count: u64,
+}
+
+priv struct DepthEntry {
+    controller: str,
+    depth: u64,
+}
+
+priv struct ApiCounterEntry {
+    verb: str,
+    resource: str,
+    code: str,
+    count: u64,
+}
+
+priv struct HistogramEntry {
+    key_a: str,
+    key_b: str,
+    buckets: [u64; 12],
+    count: u64,
+    sum_ms: u64,
+}
+
+priv fn histogram_new(key_a: str, key_b: str) -> HistogramEntry {
+    HistogramEntry {
+        key_a: key_a.clone(),
+        key_b: key_b.clone(),
+        buckets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        count: 0,
+        sum_ms: 0,
+    }
+}
+
+priv fn histogram_observe_ms(mut h: HistogramEntry, duration_ms: u64) {
+    h.count += 1
+    h.sum_ms += duration_ms
+    for i in 0..HIST_BUCKET_COUNT {
+        if duration_ms <= hist_bucket_ms(i) {
+            h.buckets[i] += 1
+        }
+    }
+}
+
+priv struct MetricsState {
+    reconcile_counts: Vec<ReconcileCounterEntry>,
+    reconcile_durations: Vec<HistogramEntry>,
+    workqueue_depths: Vec<DepthEntry>,
+    api_requests: Vec<ApiCounterEntry>,
+    api_durations: Vec<HistogramEntry>,
+}
+
+priv fn push_prom_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_ms_as_seconds(mut out: std.bytes.Bytes, ms: u64) {
+    let whole = ms / 1000u64
+    let frac = ms % 1000u64
+    out.push_u64(whole)
+    if frac == 0 {
+        return
+    }
+    out.push_byte('.')
+    if frac < 100u64 {
+        out.push_byte('0')
+    }
+    if frac < 10u64 {
+        out.push_byte('0')
+    }
+    out.push_u64(frac)
+}
+
+/// Thread-safe, pure Prometheus-compatible metrics registry for Marrow controllers (`caps: []`).
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `MetricsRegistry.close(move r)`, while remaining `Shareable` across `fork` tasks and layers.
+pub struct MetricsRegistry {
+    priv state: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+}
+
+/// Constructs an empty `MetricsRegistry`.
+pub fn MetricsRegistry.new() -> MetricsRegistry {
+    let st = MetricsState {
+        reconcile_counts: [],
+        reconcile_durations: [],
+        workqueue_depths: [],
+        api_requests: [],
+        api_durations: [],
+    }
+    MetricsRegistry { state: std.sync.Shared.new_mutex<MetricsState>(move st) }
+}
+
+/// Clones a shared handle referencing the same underlying `MetricsRegistry`.
+pub fn MetricsRegistry.share(r: MetricsRegistry) -> MetricsRegistry {
+    MetricsRegistry { state: r.state.share() }
+}
+
+/// Increments `marrow_reconcile_total{controller,result}` by 1 (zero heap allocations for
+/// previously registered `(controller, result)` pairs).
+pub fn MetricsRegistry.inc_reconcile(r: MetricsRegistry, controller: str, result: str) {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.reconcile_counts.len() {
+            if st.reconcile_counts[i].controller == controller
+                && st.reconcile_counts[i].result == result
+            {
+                st.reconcile_counts[i].count += 1
+                return
+            }
+        }
+        st.reconcile_counts.push(ReconcileCounterEntry {
+            controller: controller.clone(),
+            result: result.clone(),
+            count: 1,
+        })
+    }
+}
+
+/// Records a reconcile latency sample (in milliseconds) into
+/// `marrow_reconcile_duration_seconds{controller}`.
+pub fn MetricsRegistry.observe_reconcile_duration_ms(
+    r: MetricsRegistry,
+    controller: str,
+    duration_ms: u64,
+) {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.reconcile_durations.len() {
+            if st.reconcile_durations[i].key_a == controller {
+                histogram_observe_ms(mut st.reconcile_durations[i], duration_ms)
+                return
+            }
+        }
+        let h = histogram_new(controller, "")
+        histogram_observe_ms(mut h, duration_ms)
+        st.reconcile_durations.push(move h)
+    }
+}
+
+/// Sets gauge `marrow_workqueue_depth{controller}` to `depth`.
+pub fn MetricsRegistry.set_workqueue_depth(r: MetricsRegistry, controller: str, depth: u64) {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.workqueue_depths.len() {
+            if st.workqueue_depths[i].controller == controller {
+                st.workqueue_depths[i].depth = depth
+                return
+            }
+        }
+        st.workqueue_depths.push(DepthEntry {
+            controller: controller.clone(),
+            depth: depth,
+        })
+    }
+}
+
+/// Increments `marrow_api_requests_total{verb,resource,code}` by 1.
+pub fn MetricsRegistry.inc_api_request(
+    r: MetricsRegistry,
+    verb: str,
+    resource: str,
+    code: str,
+) {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.api_requests.len() {
+            if st.api_requests[i].verb == verb
+                && st.api_requests[i].resource == resource
+                && st.api_requests[i].code == code
+            {
+                st.api_requests[i].count += 1
+                return
+            }
+        }
+        st.api_requests.push(ApiCounterEntry {
+            verb: verb.clone(),
+            resource: resource.clone(),
+            code: code.clone(),
+            count: 1,
+        })
+    }
+}
+
+/// Records an API request latency sample (in milliseconds) into
+/// `marrow_api_request_duration_seconds{verb,resource}`.
+pub fn MetricsRegistry.observe_api_duration_ms(
+    r: MetricsRegistry,
+    verb: str,
+    resource: str,
+    duration_ms: u64,
+) {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.api_durations.len() {
+            if st.api_durations[i].key_a == verb && st.api_durations[i].key_b == resource {
+                histogram_observe_ms(mut st.api_durations[i], duration_ms)
+                return
+            }
+        }
+        let h = histogram_new(verb, resource)
+        histogram_observe_ms(mut h, duration_ms)
+        st.api_durations.push(move h)
+    }
+}
+
+/// Returns the current value of `marrow_reconcile_total{controller,result}` (or `0` if absent).
+pub fn MetricsRegistry.reconcile_count(r: MetricsRegistry, controller: str, result: str) -> u64 {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.reconcile_counts.len() {
+            if st.reconcile_counts[i].controller == controller
+                && st.reconcile_counts[i].result == result
+            {
+                return st.reconcile_counts[i].count
+            }
+        }
+        0u64
+    }
+}
+
+/// Returns the current value of `marrow_workqueue_depth{controller}` (or `0` if absent).
+pub fn MetricsRegistry.workqueue_depth(r: MetricsRegistry, controller: str) -> u64 {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.workqueue_depths.len() {
+            if st.workqueue_depths[i].controller == controller {
+                return st.workqueue_depths[i].depth
+            }
+        }
+        0u64
+    }
+}
+
+/// Returns the current value of `marrow_api_requests_total{verb,resource,code}` (or `0` if absent).
+pub fn MetricsRegistry.api_request_count(
+    r: MetricsRegistry,
+    verb: str,
+    resource: str,
+    code: str,
+) -> u64 {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.api_requests.len() {
+            if st.api_requests[i].verb == verb
+                && st.api_requests[i].resource == resource
+                && st.api_requests[i].code == code
+            {
+                return st.api_requests[i].count
+            }
+        }
+        0u64
+    }
+}
+
+/// Renders all recorded metrics in deterministic Prometheus text exposition format (`0.0.4`).
+pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    r.state.with_mutex { mut st =>
+        if !st.reconcile_counts.is_empty() {
+            let entries: Vec<ReconcileCounterEntry> = []
+            for i in 0..st.reconcile_counts.len() {
+                entries.push(ReconcileCounterEntry {
+                    controller: st.reconcile_counts[i].controller.clone(),
+                    result: st.reconcile_counts[i].result.clone(),
+                    count: st.reconcile_counts[i].count,
+                })
+            }
+            entries.sort_by { a, b =>
+                if a.controller < b.controller {
+                    Ordering.Less
+                } else if a.controller > b.controller {
+                    Ordering.Greater
+                } else if a.result < b.result {
+                    Ordering.Less
+                } else if a.result > b.result {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            out.push_str("# HELP marrow_reconcile_total Total number of controller reconciliations.\n")
+            out.push_str("# TYPE marrow_reconcile_total counter\n")
+            for i in 0..entries.len() {
+                out.push_str("marrow_reconcile_total{controller=\"")
+                push_prom_escaped(mut out, entries[i].controller)
+                out.push_str("\",result=\"")
+                push_prom_escaped(mut out, entries[i].result)
+                out.push_str("\"} ")
+                out.push_u64(entries[i].count)
+                out.push_byte('\n')
+            }
+        }
+
+        if !st.reconcile_durations.is_empty() {
+            let hists: Vec<HistogramEntry> = []
+            for i in 0..st.reconcile_durations.len() {
+                hists.push(HistogramEntry {
+                    key_a: st.reconcile_durations[i].key_a.clone(),
+                    key_b: "",
+                    buckets: st.reconcile_durations[i].buckets,
+                    count: st.reconcile_durations[i].count,
+                    sum_ms: st.reconcile_durations[i].sum_ms,
+                })
+            }
+            hists.sort_by { a, b =>
+                if a.key_a < b.key_a {
+                    Ordering.Less
+                } else if a.key_a > b.key_a {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            out.push_str("# HELP marrow_reconcile_duration_seconds Reconcile duration in seconds.\n")
+            out.push_str("# TYPE marrow_reconcile_duration_seconds histogram\n")
+            for i in 0..hists.len() {
+                for b in 0..HIST_BUCKET_COUNT {
+                    out.push_str("marrow_reconcile_duration_seconds_bucket{controller=\"")
+                    push_prom_escaped(mut out, hists[i].key_a)
+                    out.push_str("\",le=\"")
+                    out.push_str(hist_bucket_label(b))
+                    out.push_str("\"} ")
+                    out.push_u64(hists[i].buckets[b])
+                    out.push_byte('\n')
+                }
+                out.push_str("marrow_reconcile_duration_seconds_bucket{controller=\"")
+                push_prom_escaped(mut out, hists[i].key_a)
+                out.push_str("\",le=\"+Inf\"} ")
+                out.push_u64(hists[i].count)
+                out.push_byte('\n')
+                out.push_str("marrow_reconcile_duration_seconds_sum{controller=\"")
+                push_prom_escaped(mut out, hists[i].key_a)
+                out.push_str("\"} ")
+                push_ms_as_seconds(mut out, hists[i].sum_ms)
+                out.push_byte('\n')
+                out.push_str("marrow_reconcile_duration_seconds_count{controller=\"")
+                push_prom_escaped(mut out, hists[i].key_a)
+                out.push_str("\"} ")
+                out.push_u64(hists[i].count)
+                out.push_byte('\n')
+            }
+        }
+
+        if !st.workqueue_depths.is_empty() {
+            let depths: Vec<DepthEntry> = []
+            for i in 0..st.workqueue_depths.len() {
+                depths.push(DepthEntry {
+                    controller: st.workqueue_depths[i].controller.clone(),
+                    depth: st.workqueue_depths[i].depth,
+                })
+            }
+            depths.sort_by { a, b =>
+                if a.controller < b.controller {
+                    Ordering.Less
+                } else if a.controller > b.controller {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            out.push_str("# HELP marrow_workqueue_depth Current depth of controller workqueues.\n")
+            out.push_str("# TYPE marrow_workqueue_depth gauge\n")
+            for i in 0..depths.len() {
+                out.push_str("marrow_workqueue_depth{controller=\"")
+                push_prom_escaped(mut out, depths[i].controller)
+                out.push_str("\"} ")
+                out.push_u64(depths[i].depth)
+                out.push_byte('\n')
+            }
+        }
+
+        if !st.api_requests.is_empty() {
+            let reqs: Vec<ApiCounterEntry> = []
+            for i in 0..st.api_requests.len() {
+                reqs.push(ApiCounterEntry {
+                    verb: st.api_requests[i].verb.clone(),
+                    resource: st.api_requests[i].resource.clone(),
+                    code: st.api_requests[i].code.clone(),
+                    count: st.api_requests[i].count,
+                })
+            }
+            reqs.sort_by { a, b =>
+                if a.verb < b.verb {
+                    Ordering.Less
+                } else if a.verb > b.verb {
+                    Ordering.Greater
+                } else if a.resource < b.resource {
+                    Ordering.Less
+                } else if a.resource > b.resource {
+                    Ordering.Greater
+                } else if a.code < b.code {
+                    Ordering.Less
+                } else if a.code > b.code {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            out.push_str("# HELP marrow_api_requests_total Total Kubernetes API requests.\n")
+            out.push_str("# TYPE marrow_api_requests_total counter\n")
+            for i in 0..reqs.len() {
+                out.push_str("marrow_api_requests_total{verb=\"")
+                push_prom_escaped(mut out, reqs[i].verb)
+                out.push_str("\",resource=\"")
+                push_prom_escaped(mut out, reqs[i].resource)
+                out.push_str("\",code=\"")
+                push_prom_escaped(mut out, reqs[i].code)
+                out.push_str("\"} ")
+                out.push_u64(reqs[i].count)
+                out.push_byte('\n')
+            }
+        }
+
+        if !st.api_durations.is_empty() {
+            let hists: Vec<HistogramEntry> = []
+            for i in 0..st.api_durations.len() {
+                hists.push(HistogramEntry {
+                    key_a: st.api_durations[i].key_a.clone(),
+                    key_b: st.api_durations[i].key_b.clone(),
+                    buckets: st.api_durations[i].buckets,
+                    count: st.api_durations[i].count,
+                    sum_ms: st.api_durations[i].sum_ms,
+                })
+            }
+            hists.sort_by { a, b =>
+                if a.key_a < b.key_a {
+                    Ordering.Less
+                } else if a.key_a > b.key_a {
+                    Ordering.Greater
+                } else if a.key_b < b.key_b {
+                    Ordering.Less
+                } else if a.key_b > b.key_b {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            out.push_str("# HELP marrow_api_request_duration_seconds Kubernetes API request latency in seconds.\n")
+            out.push_str("# TYPE marrow_api_request_duration_seconds histogram\n")
+            for i in 0..hists.len() {
+                for b in 0..HIST_BUCKET_COUNT {
+                    out.push_str("marrow_api_request_duration_seconds_bucket{verb=\"")
+                    push_prom_escaped(mut out, hists[i].key_a)
+                    out.push_str("\",resource=\"")
+                    push_prom_escaped(mut out, hists[i].key_b)
+                    out.push_str("\",le=\"")
+                    out.push_str(hist_bucket_label(b))
+                    out.push_str("\"} ")
+                    out.push_u64(hists[i].buckets[b])
+                    out.push_byte('\n')
+                }
+                out.push_str("marrow_api_request_duration_seconds_bucket{verb=\"")
+                push_prom_escaped(mut out, hists[i].key_a)
+                out.push_str("\",resource=\"")
+                push_prom_escaped(mut out, hists[i].key_b)
+                out.push_str("\",le=\"+Inf\"} ")
+                out.push_u64(hists[i].count)
+                out.push_byte('\n')
+                out.push_str("marrow_api_request_duration_seconds_sum{verb=\"")
+                push_prom_escaped(mut out, hists[i].key_a)
+                out.push_str("\",resource=\"")
+                push_prom_escaped(mut out, hists[i].key_b)
+                out.push_str("\"} ")
+                push_ms_as_seconds(mut out, hists[i].sum_ms)
+                out.push_byte('\n')
+                out.push_str("marrow_api_request_duration_seconds_count{verb=\"")
+                push_prom_escaped(mut out, hists[i].key_a)
+                out.push_str("\",resource=\"")
+                push_prom_escaped(mut out, hists[i].key_b)
+                out.push_str("\"} ")
+                out.push_u64(hists[i].count)
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "# render error\n" }
+}
+
+/// Releases this `MetricsRegistry` handle.
+pub fn MetricsRegistry.close(move r: MetricsRegistry) {
+    let MetricsRegistry { state } = move r
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Evaluation result of a liveness (`/healthz`) or readiness (`/readyz`) probe check.
+@derive(std.Eq, std.Show)
+pub struct ProbeReport {
+    /// `true` iff every registered probe in this group is currently healthy.
+    pub healthy: bool,
+    /// Human-readable probe status summary (`"ok\n"` when healthy, or failing probe lines).
+    pub details: str,
+}
+
+priv struct ProbeState {
+    liveness: Map<str, bool>,
+    readiness: Map<str, bool>,
+}
+
+priv fn evaluate_probe_map(probes: Map<str, bool>) -> ProbeReport {
+    let ks = probes.keys_view()
+    let names: Vec<str> = []
+    for i in 0..ks.len {
+        names.push(ks[i].clone())
+    }
+    names.sort()
+
+    let failing: Vec<str> = []
+    for i in 0..names.len() {
+        let ok = probes.lookup(names[i]) ?? false
+        if !ok {
+            failing.push(names[i].clone())
+        }
+    }
+
+    if failing.is_empty() {
+        return ProbeReport { healthy: true, details: "ok\n" }
+    }
+
+    let out = std.bytes.Bytes.new()
+    for i in 0..failing.len() {
+        out.push_str("[-] ")
+        out.push_str(failing[i])
+        out.push_str(" failed\n")
+    }
+    let details = out.to_str() catch { std.Malformed { .. } => "unhealthy\n" }
+    ProbeReport { healthy: false, details: move details }
+}
+
+/// Thread-safe registry of named Kubernetes liveness (`/healthz`) and readiness (`/readyz`)
+/// probes (`caps: []`).
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `ProbeRegistry.close(move r)`, while remaining `Shareable` across `fork` tasks and HTTP
+/// handlers.
+pub struct ProbeRegistry {
+    priv state: std.sync.Shared<std.sync.Mutex<ProbeState>>,
+}
+
+/// Constructs an empty `ProbeRegistry`.
+pub fn ProbeRegistry.new() -> ProbeRegistry {
+    let st = ProbeState {
+        liveness: Map.new<str, bool>(),
+        readiness: Map.new<str, bool>(),
+    }
+    ProbeRegistry { state: std.sync.Shared.new_mutex<ProbeState>(move st) }
+}
+
+/// Clones a shared handle referencing the same underlying `ProbeRegistry`.
+pub fn ProbeRegistry.share(r: ProbeRegistry) -> ProbeRegistry {
+    ProbeRegistry { state: r.state.share() }
+}
+
+/// Registers liveness probe `name` with initial health `initial`.
+pub fn ProbeRegistry.register_liveness(r: ProbeRegistry, name: str, initial: bool) {
+    r.state.with_mutex { mut st =>
+        st.liveness.insert(name.clone(), initial)
+    }
+}
+
+/// Registers readiness probe `name` with initial health `initial`.
+pub fn ProbeRegistry.register_readiness(r: ProbeRegistry, name: str, initial: bool) {
+    r.state.with_mutex { mut st =>
+        st.readiness.insert(name.clone(), initial)
+    }
+}
+
+/// Updates liveness probe `name` to `healthy`.
+pub fn ProbeRegistry.set_live(r: ProbeRegistry, name: str, healthy: bool) {
+    r.state.with_mutex { mut st =>
+        st.liveness.insert(name.clone(), healthy)
+    }
+}
+
+/// Updates readiness probe `name` to `healthy`.
+pub fn ProbeRegistry.set_ready(r: ProbeRegistry, name: str, healthy: bool) {
+    r.state.with_mutex { mut st =>
+        st.readiness.insert(name.clone(), healthy)
+    }
+}
+
+/// Evaluates all registered liveness probes.
+pub fn ProbeRegistry.check_live(r: ProbeRegistry) -> ProbeReport {
+    r.state.with_mutex { mut st =>
+        evaluate_probe_map(st.liveness)
+    }
+}
+
+/// Evaluates all registered readiness probes.
+pub fn ProbeRegistry.check_ready(r: ProbeRegistry) -> ProbeReport {
+    r.state.with_mutex { mut st =>
+        evaluate_probe_map(st.readiness)
+    }
+}
+
+/// Releases this `ProbeRegistry` handle.
+pub fn ProbeRegistry.close(move r: ProbeRegistry) {
+    let ProbeRegistry { state } = move r
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Kubernetes Event severity type (`"Normal"` or `"Warning"`).
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum EventType {
+    /// Routine operational event (`"Normal"`).
+    Normal,
+    /// Actionable failure or anomaly event (`"Warning"`).
+    Warning,
+}
+
+/// Returns the Kubernetes wire string (`"Normal"` or `"Warning"`) for `t`.
+pub fn EventType.as_str(t: EventType) -> str {
+    match t {
+        .Normal => "Normal"
+        .Warning => "Warning"
+    }
+}
+
+/// Structured Kubernetes event recorded via `EventRecorder`.
+@derive(std.Eq, std.Show)
+pub struct RecordedEvent {
+    /// Event severity (`Normal` or `Warning`).
+    pub event_type: EventType,
+    /// Namespace of the involved resource (`"default"` fallback when cluster-scoped).
+    pub ns: str,
+    /// Kind of the involved resource.
+    pub involved_kind: str,
+    /// Name of the involved resource.
+    pub involved_name: str,
+    /// UID of the involved resource.
+    pub involved_uid: str = "",
+    /// Machine-readable CamelCase reason (for example `"Synced"` or `"BackOff"`).
+    pub reason: str,
+    /// Human-readable event description.
+    pub message: str,
+    /// RFC 3339 timestamp when the event was recorded.
+    pub timestamp: str = "",
+}
+
+/// Effect service for emitting structured Kubernetes events from controllers and reconcilers.
+pub shareable service EventRecorder {
+    /// Records `event` to the active event sink.
+    fn record(event: RecordedEvent);
+}
+
+priv fn make_event_for<T: marrow.kube.Resource>(
+    event_type: EventType,
+    obj: T,
+    reason: str,
+    message: str,
+) -> RecordedEvent needs { std.sys.Clock } {
+    let gvk = marrow.kube.Resource.gvk<T>()
+    let meta = marrow.kube.Resource.meta(obj)
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let ns = if meta.ns.is_empty() { "default" } else { meta.ns.clone() }
+    RecordedEvent {
+        event_type: event_type,
+        ns: move ns,
+        involved_kind: gvk.kind,
+        involved_name: meta.name.clone(),
+        involved_uid: meta.uid.clone(),
+        reason: reason.clone(),
+        message: message.clone(),
+        timestamp: move ts,
+    }
+}
+
+/// Records a `Normal` Kubernetes event for `obj` using the ambient `EventRecorder` and `Clock`.
+pub fn record_normal<T: marrow.kube.Resource>(
+    obj: T,
+    reason: str,
+    message: str,
+) needs { EventRecorder, std.sys.Clock } {
+    let ev = make_event_for(.Normal, obj, reason, message)
+    EventRecorder.record(ev)
+}
+
+/// Records a `Warning` Kubernetes event for `obj` using the ambient `EventRecorder` and `Clock`.
+pub fn record_warning<T: marrow.kube.Resource>(
+    obj: T,
+    reason: str,
+    message: str,
+) needs { EventRecorder, std.sys.Clock } {
+    let ev = make_event_for(.Warning, obj, reason, message)
+    EventRecorder.record(ev)
+}
+
+/// In-memory inspectable event sink for deterministic unit tests (`caps: []`).
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `MemoryEvents.close(move m)`, while remaining `Shareable` across `fork` tasks and layers.
+pub struct MemoryEvents {
+    priv state: std.sync.Shared<std.sync.Mutex<Vec<RecordedEvent>>>,
+}
+
+/// Constructs an empty `MemoryEvents` store.
+pub fn MemoryEvents.new() -> MemoryEvents {
+    let items: Vec<RecordedEvent> = []
+    MemoryEvents { state: std.sync.Shared.new_mutex<Vec<RecordedEvent>>(move items) }
+}
+
+/// Clones a shared handle referencing the same `MemoryEvents` store.
+pub fn MemoryEvents.share(m: MemoryEvents) -> MemoryEvents {
+    MemoryEvents { state: m.state.share() }
+}
+
+/// Appends `event` to `m`.
+pub fn MemoryEvents.push(m: MemoryEvents, event: RecordedEvent) {
+    m.state.with_mutex { mut items =>
+        items.push(event.clone())
+    }
+}
+
+/// Returns a cloned snapshot of all recorded events in insertion order.
+pub fn MemoryEvents.events(m: MemoryEvents) -> Vec<RecordedEvent> {
+    m.state.with_mutex { mut items =>
+        items.clone()
+    }
+}
+
+/// Returns the number of events currently recorded in `m`.
+pub fn MemoryEvents.len(m: MemoryEvents) -> u64 {
+    m.state.with_mutex { mut items =>
+        items.len()
+    }
+}
+
+/// Clears all recorded events from `m`.
+pub fn MemoryEvents.clear(m: MemoryEvents) {
+    m.state.with_mutex { mut items =>
+        items.clear()
+    }
+}
+
+/// Releases this `MemoryEvents` handle.
+pub fn MemoryEvents.close(move m: MemoryEvents) {
+    let MemoryEvents { state } = move m
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// `EventRecorder` layer capturing events into `store` for assertions in hermetic tests.
+pub layer EventRecorder.Memory(store: MemoryEvents): EventRecorder {
+    fn record(event: RecordedEvent) {
+        store.push(event)
+    }
+}
+
+/// No-op `EventRecorder` layer discarding all events.
+pub layer EventRecorder.Noop: EventRecorder {
+    fn record(_event: RecordedEvent) { () }
+}
+
+priv fn sanitize_event_name_segment(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
+            out.push_byte(b)
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte('-')
+        }
+    }
+    if out.is_empty() {
+        return "event"
+    }
+    out.to_str() catch { std.Malformed { .. } => "event" }
+}
+
+priv fn build_k8s_event_json(component: str, event: RecordedEvent, event_name: str, ts: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("apiVersion", "v1")
+    w.field_str("kind", "Event")
+    w.key("metadata")
+    w.begin_object()
+    w.field_str("name", event_name)
+    w.field_str("namespace", event.ns)
+    w.end_object()
+    w.key("involvedObject")
+    w.begin_object()
+    w.field_str("kind", event.involved_kind)
+    w.field_str("name", event.involved_name)
+    w.field_str("namespace", event.ns)
+    if !event.involved_uid.is_empty() {
+        w.field_str("uid", event.involved_uid)
+    }
+    w.end_object()
+    w.field_str("type", event.event_type.as_str())
+    w.field_str("reason", event.reason)
+    w.field_str("message", event.message)
+    w.key("source")
+    w.begin_object()
+    w.field_str("component", component)
+    w.end_object()
+    w.field_str("firstTimestamp", ts)
+    w.field_str("lastTimestamp", ts)
+    w.field_u64("count", 1)
+    w.end_object()
+    w.finish()
+}
+
+/// Live `EventRecorder` layer emitting core `v1` `Event` objects via `marrow.kube.Api`.
+pub layer EventRecorder.Live(component: str): EventRecorder needs { marrow.kube.Api } {
+    fn record(event: RecordedEvent) {
+        let ts = event.timestamp.clone()
+        let base_name = sanitize_event_name_segment(event.involved_name)
+        let uid_seq = std.sync.next_unique_id()
+        let event_name = "$base_name.$uid_seq"
+        let ns = if event.ns.is_empty() { "default" } else { event.ns.clone() }
+        let body = build_k8s_event_json(component, event, event_name, ts)
+        let gvr = marrow.core.Gvr.core("v1", "events")
+        let created = try marrow.kube.Api.create(gvr, ns, body)
+        match created {
+            .Ok(_) => {}
+            .Err(err) => {
+                // Best-effort event recording never aborts reconciliation.
+                let _ = err.is_retryable()
+            }
+        }
+    }
+}

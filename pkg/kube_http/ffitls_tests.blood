@@ -1,0 +1,351 @@
+namespace marrow.kube.http
+
+priv const SAMPLE_CERT_PEM: str = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n"
+priv const SAMPLE_KEY_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n"
+priv const SAMPLE_EC_KEY_PEM: str = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIPexample\n-----END EC PRIVATE KEY-----\n"
+
+priv struct RecordedFfiCall {
+    backend: FfiTlsBackend,
+    min_tls_version: str,
+    has_client_cert: bool,
+    method: marrow.kube.HttpMethod,
+    path_and_query: str,
+    auth_header: Option<str>,
+}
+
+priv struct MockFfiDriverState {
+    script: marrow.kube.ScriptedTransport,
+    calls: Vec<RecordedFfiCall>,
+}
+
+priv fn mock_ffi_driver_state_new() -> std.sync.Shared<std.sync.Mutex<MockFfiDriverState>> {
+    std.sync.Shared.new_mutex<MockFfiDriverState>(MockFfiDriverState {
+        script: marrow.kube.ScriptedTransport.new(),
+        calls: [],
+    })
+}
+
+priv fn release_mock_ffi_driver_state(
+    move st: std.sync.Shared<std.sync.Mutex<MockFfiDriverState>>,
+) {
+    std.sync.Shared.release_mutex_with<MockFfiDriverState>(move st, { move inner =>
+        let MockFfiDriverState { script, calls: _ } = move inner
+        marrow.kube.ScriptedTransport.close(move script)
+    })
+}
+
+priv fn mock_record_call(
+    state: std.sync.Shared<std.sync.Mutex<MockFfiDriverState>>,
+    cfg: FfiTlsConfig,
+    req: marrow.kube.HttpRequest,
+) {
+    let auth_hdr: Option<str> = match req.header_view("Authorization") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let has_cert = cfg.cluster.auth is .ClientCert { .. }
+    state.with_mutex { mut inner =>
+        inner.calls.push(RecordedFfiCall {
+            backend: cfg.backend.clone(),
+            min_tls_version: cfg.min_tls_version.clone(),
+            has_client_cert: has_cert,
+            method: req.method,
+            path_and_query: req.path_and_query.clone(),
+            auth_header: move auth_hdr,
+        })
+    }
+}
+
+priv layer MockFfiTlsDriver(
+    state: std.sync.Shared<std.sync.Mutex<MockFfiDriverState>>,
+): FfiTlsDriver {
+    fn execute(
+        cfg: FfiTlsConfig,
+        req: marrow.kube.HttpRequest,
+    ) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
+        mock_record_call(state, cfg, req)
+        let sc = state.with_mutex { mut inner => inner.script.share() }
+        defer marrow.kube.ScriptedTransport.close(move sc)
+        provide { marrow.kube.Transport.Scripted(sc) } {
+            marrow.kube.Transport.request(req)?
+        }
+    }
+
+    fn open_stream(
+        cfg: FfiTlsConfig,
+        req: marrow.kube.HttpRequest,
+    ) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
+        mock_record_call(state, cfg, req)
+        let sc = state.with_mutex { mut inner => inner.script.share() }
+        defer marrow.kube.ScriptedTransport.close(move sc)
+        provide { marrow.kube.Transport.Scripted(sc) } {
+            marrow.kube.Transport.open_stream(req)?
+        }
+    }
+
+    fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
+        let sc = state.with_mutex { mut inner => inner.script.share() }
+        defer marrow.kube.ScriptedTransport.close(move sc)
+        provide { marrow.kube.Transport.Scripted(sc) } {
+            marrow.kube.Transport.read_stream(id)?
+        }
+    }
+
+    fn close_stream(id: u64) {
+        let sc = state.with_mutex { mut inner => inner.script.share() }
+        defer marrow.kube.ScriptedTransport.close(move sc)
+        provide { marrow.kube.Transport.Scripted(sc) } {
+            marrow.kube.Transport.close_stream(id)
+        }
+    }
+}
+
+test "AC-606: validate_ffitls_config accepts mTLS ClientCert, CA PEM, opt-in insecure, and backends" {
+    let mtls_cluster = marrow.kube.ClusterConfig {
+        server_url: "https://k8s.prod.internal:6443",
+        ca_pem: .Some(SAMPLE_CERT_PEM),
+        auth: marrow.kube.AuthConfig.ClientCert {
+            cert_pem: SAMPLE_CERT_PEM,
+            key_pem: SAMPLE_KEY_PEM,
+        },
+        insecure_skip_tls_verify: false,
+    }
+    let cfg_rustls = FfiTlsConfig.from_cluster(mtls_cluster, .Rustls)
+    validate_ffitls_config(cfg_rustls)?
+    assert cfg_rustls.backend.as_str() == "rustls"
+
+    let cfg_openssl = FfiTlsConfig.from_cluster(mtls_cluster, .OpenSsl)
+        .with_min_tls_version("1.2")
+        .with_alpn_protocols(["h2", "http/1.1"])
+    validate_ffitls_config(cfg_openssl)?
+    assert cfg_openssl.backend.as_str() == "openssl"
+
+    // EC private key PEM + Custom backend accepted.
+    let ec_cluster = marrow.kube.ClusterConfig {
+        server_url: "https://k8s.prod.internal:6443",
+        auth: marrow.kube.AuthConfig.ClientCert {
+            cert_pem: SAMPLE_CERT_PEM,
+            key_pem: SAMPLE_EC_KEY_PEM,
+        },
+    }
+    let cfg_custom = FfiTlsConfig.from_cluster(ec_cluster, .Custom("boringssl"))
+    validate_ffitls_config(cfg_custom)?
+    assert cfg_custom.backend.as_str() == "boringssl"
+
+    // Explicit opt-in insecure_skip_tls_verify + verify_hostname: false accepted.
+    let insecure_cluster = marrow.kube.ClusterConfig {
+        server_url: "https://127.0.0.1:6443",
+        insecure_skip_tls_verify: true,
+    }
+    let cfg_insecure = FfiTlsConfig.from_cluster(insecure_cluster, .Rustls)
+        .with_verify_hostname(false)
+    validate_ffitls_config(cfg_insecure)?
+}
+
+test "AC-606: validate_ffitls_config rejects bad URLs, malformed PEMs, bad TLS version, and silent hostname bypass" {
+    // Empty URL
+    let r_empty = try validate_ffitls_config(FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig.new(""),
+        .Rustls,
+    ))
+    assert r_empty is .Err(.InvalidUrl { .. })
+
+    // Invalid scheme
+    let r_scheme = try validate_ffitls_config(FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig.new("grpc://k8s.local:6443"),
+        .Rustls,
+    ))
+    assert r_scheme is .Err(.InvalidUrl { .. })
+
+    // Unsupported TLS version
+    let r_tls = try validate_ffitls_config(
+        FfiTlsConfig.from_cluster(marrow.kube.ClusterConfig.new("https://k8s.local:6443"), .Rustls)
+            .with_min_tls_version("1.1"),
+    )
+    assert r_tls is .Err(.TlsError { .. })
+
+    // Empty Custom backend name
+    let r_custom = try validate_ffitls_config(FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig.new("https://k8s.local:6443"),
+        .Custom("   "),
+    ))
+    assert r_custom is .Err(.TlsError { .. })
+
+    // verify_hostname: false without explicit insecure_skip_tls_verify: true
+    let r_host = try validate_ffitls_config(
+        FfiTlsConfig.from_cluster(marrow.kube.ClusterConfig.new("https://k8s.local:6443"), .Rustls)
+            .with_verify_hostname(false),
+    )
+    assert r_host is .Err(.TlsError { .. })
+
+    // Malformed CA PEM
+    let r_ca = try validate_ffitls_config(FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig {
+            server_url: "https://k8s.local:6443",
+            ca_pem: .Some("not-a-pem-cert"),
+        },
+        .Rustls,
+    ))
+    assert r_ca is .Err(.TlsError { .. })
+
+    // Malformed ClientCert cert_pem
+    let r_cert = try validate_ffitls_config(FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig {
+            server_url: "https://k8s.local:6443",
+            auth: marrow.kube.AuthConfig.ClientCert {
+                cert_pem: "BAD-CERT",
+                key_pem: SAMPLE_KEY_PEM,
+            },
+        },
+        .Rustls,
+    ))
+    assert r_cert is .Err(.TlsError { .. })
+
+    // Malformed ClientCert key_pem
+    let r_key = try validate_ffitls_config(FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig {
+            server_url: "https://k8s.local:6443",
+            auth: marrow.kube.AuthConfig.ClientCert {
+                cert_pem: SAMPLE_CERT_PEM,
+                key_pem: "BAD-KEY",
+            },
+        },
+        .Rustls,
+    ))
+    assert r_key is .Err(.TlsError { .. })
+}
+
+test "AC-606: FfiTls layer drops directly into marrow.kube.Api.Live for mTLS CRUD and streaming Watch" {
+    let state = mock_ffi_driver_state_new()
+    defer release_mock_ffi_driver_state(move state)
+
+    let w1_json = "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\",\"resourceVersion\":\"10\"},\"spec\":{\"replicas\":3}}"
+    let w1_patched = "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\",\"resourceVersion\":\"11\"},\"spec\":{\"replicas\":3},\"status\":{\"ready\":3}}"
+    let watch_line1 = "{\"type\":\"ADDED\",\"object\":${w1_json}}\n"
+    let watch_line2 = "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"resourceVersion\":\"12\"}}}\n"
+
+    state.with_mutex { mut inner =>
+        inner.script.push_response(marrow.kube.HttpResponse.new(201u16, w1_json))
+        inner.script.push_response(marrow.kube.HttpResponse.new(200u16, w1_json))
+        inner.script.push_response(marrow.kube.HttpResponse.new(200u16, w1_patched))
+        inner.script.push_response(marrow.kube.HttpResponse.new(200u16, "{\"status\":\"Success\"}"))
+        inner.script.push_stream(
+            200u16,
+            [marrow.kube.HttpHeader.new("Content-Type", "application/json")],
+            [std.bytes.of_str(watch_line1), std.bytes.of_str(watch_line2)],
+        )
+    }
+
+    let mtls_cfg = FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig {
+            server_url: "https://k8s.prod.internal:6443",
+            ca_pem: .Some(SAMPLE_CERT_PEM),
+            auth: marrow.kube.AuthConfig.ClientCert {
+                cert_pem: SAMPLE_CERT_PEM,
+                key_pem: SAMPLE_KEY_PEM,
+            },
+        },
+        .Rustls,
+    )
+
+    provide { MockFfiTlsDriver(state) } {
+        provide { FfiTls(mtls_cfg), marrow.kube.Api.Live } {
+            let initial = StubWidget {
+                type_meta: marrow.core.TypeMeta.new("apps.marrow.io/v1", "Widget"),
+                metadata: marrow.core.ObjectMeta.named("default", "w1"),
+                spec: StubWidgetSpec { replicas: 3 },
+            }
+            let created = marrow.kube.create<StubWidget>("default", initial)?
+            assert created.metadata.name == "w1"
+            assert created.metadata.resource_version == "10"
+
+            let fetched = marrow.kube.get<StubWidget>("default", "w1")?
+            assert fetched.spec.replicas == 3
+
+            let updated = marrow.kube.patch_status<StubWidget>(
+                "default",
+                "w1",
+                marrow.core.PatchType.Merge,
+                "{\"status\":{\"ready\":3}}",
+            )?
+            assert updated.status == .Some(StubWidgetStatus { ready: 3 })
+
+            marrow.kube.delete<StubWidget>("default", "w1", marrow.kube.DeleteOptions.new())?
+
+            // Streaming Watch over FfiTlsDriver.
+            let wh = marrow.kube.watch<StubWidget>("default", marrow.kube.WatchOptions.new())?
+            defer marrow.kube.WatchHandle.close(move wh)
+            let ev1 = wh.next_typed<StubWidget>()?
+            assert ev1 is .Some(.Added(_))
+            let ev2 = wh.next_typed<StubWidget>()?
+            assert ev2 == .Some(.Bookmark { resource_version: "12" })
+            let ev3 = wh.next_typed<StubWidget>()?
+            assert ev3.is_none()
+        }
+    }
+
+    state.with_mutex { mut inner =>
+        assert inner.calls.len() == 5u64
+        for i in 0..inner.calls.len() {
+            assert inner.calls[i].backend == .Rustls
+            assert inner.calls[i].min_tls_version == "1.3"
+            assert inner.calls[i].has_client_cert
+            // mTLS uses client cert in FfiTlsConfig, not an Authorization header.
+            assert inner.calls[i].auth_header.is_none()
+        }
+        assert inner.script.active_stream_count() == 0u64
+    }
+}
+
+test "AC-606: FfiTls injects Bearer and Basic Authorization headers and rejects invalid config eagerly" {
+    let state = mock_ffi_driver_state_new()
+    defer release_mock_ffi_driver_state(move state)
+
+    state.with_mutex { mut inner =>
+        inner.script.push_response(marrow.kube.HttpResponse.new(200u16, "{}"))
+        inner.script.push_response(marrow.kube.HttpResponse.new(200u16, "{}"))
+    }
+
+    let bearer_cfg = FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig {
+            server_url: "https://k8s.local:6443",
+            auth: marrow.kube.AuthConfig.BearerToken("token-abc"),
+        },
+        .OpenSsl,
+    )
+    let basic_cfg = FfiTlsConfig.from_cluster(
+        marrow.kube.ClusterConfig {
+            server_url: "https://k8s.local:6443",
+            auth: marrow.kube.AuthConfig.Basic { username: "admin", password: "secret" },
+        },
+        .Rustls,
+    )
+
+    provide { MockFfiTlsDriver(state) } {
+        provide { FfiTls(bearer_cfg) } {
+            let _ = marrow.kube.Transport.request(marrow.kube.HttpRequest.new(.Get, "/healthz"))?
+        }
+        provide { FfiTls(basic_cfg) } {
+            let _ = marrow.kube.Transport.request(marrow.kube.HttpRequest.new(.Get, "/readyz"))?
+        }
+
+        // Eager config validation failure when providing FfiTls with invalid TLS version.
+        let bad_cfg = FfiTlsConfig.from_cluster(
+            marrow.kube.ClusterConfig.new("https://k8s.local:6443"),
+            .Rustls,
+        ).with_min_tls_version("1.0")
+        let err_res = try {
+            provide { FfiTls(bad_cfg) } {
+                let _ = marrow.kube.Transport.request(marrow.kube.HttpRequest.new(.Get, "/healthz"))?
+            }
+        }
+        assert err_res is .Err(.TlsError { .. })
+    }
+
+    state.with_mutex { mut inner =>
+        assert inner.calls.len() == 2u64
+        assert inner.calls[0].auth_header == .Some("Bearer token-abc")
+        // base64("admin:secret") == "YWRtaW46c2VjcmV0"
+        assert inner.calls[1].auth_header == .Some("Basic YWRtaW46c2VjcmV0")
+    }
+}

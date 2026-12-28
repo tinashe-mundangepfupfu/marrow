@@ -1,0 +1,630 @@
+namespace marrow.verify
+
+/// Universal operator correctness invariants verified automatically by `marrow.verify`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum InvariantKind {
+    /// After convergence, re-reconciling an active resource issues `0` mutating API calls.
+    Idempotency,
+    /// Under fair scheduling after faults cease, an active resource reaches `Ready=True` with
+    /// `status.observedGeneration == metadata.generation`.
+    Convergence,
+    /// After deletion, bounded fair reconciliation cleans up and removes finalizers so the
+    /// object is completely purged from the API server (no finalizer deadlock).
+    FinalizerTermination,
+    /// Active children always carry a valid `ownerReferences` entry pointing to their owner's
+    /// UID, and zero orphaned children remain after owner deletion and GC.
+    NoOrphanedChildren,
+    /// Under `409 Conflict` injection during reconciliation, `.spec` is never corrupted and
+    /// convergence still holds once conflicts cease.
+    ConflictSafety,
+}
+
+/// Returns the canonical lowercase identifier for `k`.
+pub fn InvariantKind.as_str(k: InvariantKind) -> str {
+    match k {
+        .Idempotency => "Idempotency"
+        .Convergence => "Convergence"
+        .FinalizerTermination => "FinalizerTermination"
+        .NoOrphanedChildren => "NoOrphanedChildren"
+        .ConflictSafety => "ConflictSafety"
+    }
+}
+
+/// Parses a canonical invariant name into an `InvariantKind`.
+pub fn InvariantKind.parse(s: str) -> Option<InvariantKind> {
+    if s == "Idempotency" {
+        .Some(.Idempotency)
+    } else if s == "Convergence" {
+        .Some(.Convergence)
+    } else if s == "FinalizerTermination" {
+        .Some(.FinalizerTermination)
+    } else if s == "NoOrphanedChildren" {
+        .Some(.NoOrphanedChildren)
+    } else if s == "ConflictSafety" {
+        .Some(.ConflictSafety)
+    } else {
+        .None
+    }
+}
+
+/// Opt-in configuration toggling each of the 5 universal operator invariants.
+@derive(std.Eq, std.Show, Copy)
+pub struct InvariantSuite {
+    /// Check zero-write idempotency after convergence.
+    pub idempotency: bool = true,
+    /// Check convergence to `Ready=True` with `observedGeneration == generation`.
+    pub convergence: bool = true,
+    /// Check bounded deletion and finalizer removal after `UserDelete`.
+    pub finalizer_termination: bool = true,
+    /// Check `ownerReferences` on active children and zero orphans after deletion.
+    pub no_orphaned_children: bool = true,
+    /// Check `.spec` preservation and recovery after `409 Conflict` faults.
+    pub conflict_safety: bool = true,
+}
+
+impl std.Default for InvariantSuite {
+    fn default() -> InvariantSuite {
+        InvariantSuite.all()
+    }
+}
+
+/// Returns an `InvariantSuite` with all 5 universal invariants enabled.
+pub fn InvariantSuite.all() -> InvariantSuite {
+    InvariantSuite {
+        idempotency: true,
+        convergence: true,
+        finalizer_termination: true,
+        no_orphaned_children: true,
+        conflict_safety: true,
+    }
+}
+
+/// Returns an `InvariantSuite` enabling only `Convergence` and `Idempotency`.
+pub fn InvariantSuite.minimal() -> InvariantSuite {
+    InvariantSuite {
+        idempotency: true,
+        convergence: true,
+        finalizer_termination: false,
+        no_orphaned_children: false,
+        conflict_safety: false,
+    }
+}
+
+/// Returns an `InvariantSuite` enabling only a single invariant `kind`.
+pub fn InvariantSuite.only(kind: InvariantKind) -> InvariantSuite {
+    InvariantSuite {
+        idempotency: kind is .Idempotency,
+        convergence: kind is .Convergence,
+        finalizer_termination: kind is .FinalizerTermination,
+        no_orphaned_children: kind is .NoOrphanedChildren,
+        conflict_safety: kind is .ConflictSafety,
+    }
+}
+
+/// Enables or disables `Idempotency` checking on `suite`.
+pub fn InvariantSuite.with_idempotency(move suite: InvariantSuite, enabled: bool) -> InvariantSuite {
+    suite.idempotency = enabled
+    suite
+}
+
+/// Enables or disables `Convergence` checking on `suite`.
+pub fn InvariantSuite.with_convergence(move suite: InvariantSuite, enabled: bool) -> InvariantSuite {
+    suite.convergence = enabled
+    suite
+}
+
+/// Enables or disables `FinalizerTermination` checking on `suite`.
+pub fn InvariantSuite.with_finalizer_termination(move suite: InvariantSuite, enabled: bool) -> InvariantSuite {
+    suite.finalizer_termination = enabled
+    suite
+}
+
+/// Enables or disables `NoOrphanedChildren` checking on `suite`.
+pub fn InvariantSuite.with_no_orphaned_children(move suite: InvariantSuite, enabled: bool) -> InvariantSuite {
+    suite.no_orphaned_children = enabled
+    suite
+}
+
+/// Enables or disables `ConflictSafety` checking on `suite`.
+pub fn InvariantSuite.with_conflict_safety(move suite: InvariantSuite, enabled: bool) -> InvariantSuite {
+    suite.conflict_safety = enabled
+    suite
+}
+
+/// Returns the ordered list of invariants enabled in `suite`.
+pub fn InvariantSuite.enabled_list(suite: InvariantSuite) -> Vec<InvariantKind> {
+    let out: Vec<InvariantKind> = []
+    if suite.idempotency {
+        out.push(.Idempotency)
+    }
+    if suite.convergence {
+        out.push(.Convergence)
+    }
+    if suite.finalizer_termination {
+        out.push(.FinalizerTermination)
+    }
+    if suite.no_orphaned_children {
+        out.push(.NoOrphanedChildren)
+    }
+    if suite.conflict_safety {
+        out.push(.ConflictSafety)
+    }
+    out
+}
+
+/// Deterministic cluster event or fault action explored by the verification harness.
+@derive(std.Eq, std.Show, Copy)
+pub enum Action {
+    /// Enqueue and execute one reconcile step for the primary resource.
+    Reconcile,
+    /// Apply a user `.spec` update selected by `version` (modulo `spec_variants.len()`).
+    UserSpecUpdate {
+        /// Index selecting a variant from `ModelSpec.spec_variants`.
+        version: u64,
+    },
+    /// Issue a Kubernetes delete on the primary resource.
+    UserDelete,
+    /// Delete an owned child resource selected by `index` to test self-healing.
+    ChildDeleted {
+        /// Index selecting a child resource from the current child list.
+        index: u64,
+    },
+    /// Inject a `409 Conflict` API error during a reconcile pass.
+    InjectConflict409,
+    /// Inject a `410 Gone` API error during a reconcile pass.
+    InjectGone410,
+    /// Inject a `503 ServiceUnavailable` API error during a reconcile pass.
+    InjectTransient503,
+    /// Deliver duplicate reconcile notifications back-to-back.
+    DuplicateDelivery,
+    /// Advance the deterministic virtual clock by `delta_ms` milliseconds.
+    AdvanceClockMs(u64),
+}
+
+/// Formats `a` as a concise human-readable action description.
+pub fn Action.render(a: Action) -> str {
+    match a {
+        .Reconcile => "Reconcile"
+        .UserSpecUpdate { version } => "UserSpecUpdate(version=${version})"
+        .UserDelete => "UserDelete"
+        .ChildDeleted { index } => "ChildDeleted(index=${index})"
+        .InjectConflict409 => "InjectConflict409"
+        .InjectGone410 => "InjectGone410"
+        .InjectTransient503 => "InjectTransient503"
+        .DuplicateDelivery => "DuplicateDelivery"
+        .AdvanceClockMs(ms) => "AdvanceClockMs(${ms}ms)"
+    }
+}
+
+/// Encodes `a` into a compact token fragment used by `mv1_` deterministic replay tokens.
+pub fn Action.encode_code(a: Action) -> str {
+    match a {
+        .Reconcile => "R"
+        .UserSpecUpdate { version } => "U${version}"
+        .UserDelete => "D"
+        .ChildDeleted { index } => "C${index}"
+        .InjectConflict409 => "F409"
+        .InjectGone410 => "F410"
+        .InjectTransient503 => "F503"
+        .DuplicateDelivery => "DUP"
+        .AdvanceClockMs(ms) => "T${ms}"
+    }
+}
+
+/// Decodes a compact `mv1_` action fragment back into an `Action`.
+pub fn Action.decode_code(s: str) -> Option<Action> {
+    if s == "R" {
+        return .Some(.Reconcile)
+    }
+    if s == "D" {
+        return .Some(.UserDelete)
+    }
+    if s == "F409" {
+        return .Some(.InjectConflict409)
+    }
+    if s == "F410" {
+        return .Some(.InjectGone410)
+    }
+    if s == "F503" {
+        return .Some(.InjectTransient503)
+    }
+    if s == "DUP" {
+        return .Some(.DuplicateDelivery)
+    }
+    if s.starts_with("U") && s.len() > 1 {
+        let num_str = std.text.get_view(s, 1, s.len()) ?? ""
+        let parsed: Option<u64> = try std.num.parse_u64(num_str)
+        if parsed is .Some(v) {
+            return .Some(.UserSpecUpdate { version: v })
+        }
+        return .None
+    }
+    if s.starts_with("C") && s.len() > 1 {
+        let num_str = std.text.get_view(s, 1, s.len()) ?? ""
+        let parsed: Option<u64> = try std.num.parse_u64(num_str)
+        if parsed is .Some(idx) {
+            return .Some(.ChildDeleted { index: idx })
+        }
+        return .None
+    }
+    if s.starts_with("T") && s.len() > 1 {
+        let num_str = std.text.get_view(s, 1, s.len()) ?? ""
+        let parsed: Option<u64> = try std.num.parse_u64(num_str)
+        if parsed is .Some(ms) {
+            return .Some(.AdvanceClockMs(ms))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Encodes `seed` and `actions` into a deterministic `mv1_<seed>_<codes>` replay token.
+pub fn encode_replay_token(seed: u64, actions: [Action]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("mv1_")
+    out.push_u64(seed)
+    out.push_byte('_')
+    for i in 0..actions.len {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(actions[i].encode_code())
+    }
+    out.to_str() catch { std.Malformed { .. } => "mv1_${seed}_" }
+}
+
+/// Decodes a deterministic `mv1_<seed>_<codes>` replay token into `(seed, actions)`.
+pub fn decode_replay_token(token: str) -> Option<(u64, Vec<Action>)> {
+    if !token.starts_with("mv1_") {
+        return .None
+    }
+    let rest: str = ""
+    rest.push(std.text.get_view(token, 4, token.len()) ?? "")
+    let sep_idx: Option<u64> = try rest.find("_")
+    let .Some(sep) = sep_idx else { return .None }
+    let seed_str: str = ""
+    seed_str.push(std.text.get_view(rest, 0, sep) ?? "")
+    let seed_opt: Option<u64> = try std.num.parse_u64(seed_str)
+    let .Some(seed) = seed_opt else { return .None }
+    let body: str = ""
+    body.push(std.text.get_view(rest, sep + 1, rest.len()) ?? "")
+    let actions: Vec<Action> = []
+    if !body.is_empty() {
+        let parts = body.split(",")
+        for i in 0..parts.len() {
+            let .Some(act) = Action.decode_code(parts[i]) else { return .None }
+            actions.push(act)
+        }
+    }
+    .Some((seed, move actions))
+}
+
+/// Configuration controlling deterministic model exploration, quiescing, and counterexample
+/// shrinking.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    /// Total number of trials (canonical scenarios plus seeded random traces).
+    pub trials: u64 = 32,
+    /// Maximum number of explored actions per randomized trial.
+    pub max_steps: u64 = 16,
+    /// Maximum number of fair reconcile steps allowed to reach quiescence after faults cease.
+    pub max_quiesce_steps: u64 = 12,
+    /// Optional virtual time horizon for successful, periodic apply timers after faults cease.
+    /// By default every timer is drained. Retries and cleanup always run to completion or step limit.
+    pub periodic_horizon: Option<std.time.Duration> = .None,
+    /// Deterministic PRNG seed for reproducible exploration.
+    pub seed: u64 = 0x5eed_cafe,
+    /// Maximum number of trace evaluations permitted during counterexample shrinking.
+    pub shrink_budget: u64 = 200,
+    /// Universal invariants checked after each trace.
+    pub invariants: InvariantSuite = InvariantSuite.all(),
+    /// Optional fallback child GVR if not specified on `ModelSpec`.
+    pub child_gvr: Option<marrow.core.Gvr> = .None,
+    /// Whether the primary resource registers an isolated `/status` subresource.
+    pub has_status_subresource: bool = true,
+    /// Base virtual-clock advance step in milliseconds for `AdvanceClockMs` actions.
+    pub clock_step_ms: u64 = 1000,
+}
+
+impl std.Default for Config {
+    fn default() -> Config {
+        Config.default()
+    }
+}
+
+/// Returns the default `Config` (`32` trials, `16` max steps, all 5 invariants enabled).
+pub fn Config.default() -> Config {
+    Config {
+        trials: 32,
+        max_steps: 16,
+        max_quiesce_steps: 12,
+        seed: 0x5eed_cafe,
+        shrink_budget: 200,
+        invariants: InvariantSuite.all(),
+        child_gvr: .None,
+        has_status_subresource: true,
+        clock_step_ms: 1000,
+    }
+}
+
+/// Returns a faster `Config` (`12` trials, `10` max steps) suited for tight unit-test loops.
+pub fn Config.quick() -> Config {
+    Config {
+        trials: 12,
+        max_steps: 10,
+        max_quiesce_steps: 10,
+        seed: 0x5eed_cafe,
+        shrink_budget: 120,
+        invariants: InvariantSuite.all(),
+        child_gvr: .None,
+        has_status_subresource: true,
+        clock_step_ms: 1000,
+    }
+}
+
+/// Sets the trial count on `config`.
+pub fn Config.with_trials(move config: Config, trials: u64) -> Config {
+    config.trials = if trials == 0 { 1 } else { trials }
+    config
+}
+
+/// Sets `max_steps` on `config`.
+pub fn Config.with_max_steps(move config: Config, max_steps: u64) -> Config {
+    config.max_steps = if max_steps == 0 { 1 } else { max_steps }
+    config
+}
+
+/// Sets `max_quiesce_steps` on `config`.
+pub fn Config.with_max_quiesce_steps(move config: Config, max_quiesce_steps: u64) -> Config {
+    config.max_quiesce_steps = if max_quiesce_steps == 0 { 1 } else { max_quiesce_steps }
+    config
+}
+
+/// Bounds periodic scheduling during fair quiescence. Successful apply timers due within the
+/// horizon still run. A zero horizon checks convergence at the current clock instant.
+pub fn Config.with_periodic_horizon(move config: Config, horizon: std.time.Duration) -> Config {
+    config.periodic_horizon = .Some(if horizon.ns < 0 { std.time.nanos(0) } else { horizon })
+    config
+}
+
+/// Sets the deterministic exploration `seed` on `config`.
+pub fn Config.with_seed(move config: Config, seed: u64) -> Config {
+    config.seed = seed
+    config
+}
+
+/// Sets `shrink_budget` on `config`.
+pub fn Config.with_shrink_budget(move config: Config, shrink_budget: u64) -> Config {
+    config.shrink_budget = shrink_budget
+    config
+}
+
+/// Replaces the `InvariantSuite` on `config`.
+pub fn Config.with_invariants(move config: Config, invariants: InvariantSuite) -> Config {
+    config.invariants = invariants
+    config
+}
+
+/// Sets the fallback `child_gvr` on `config`.
+pub fn Config.with_child_gvr(move config: Config, child_gvr: marrow.core.Gvr) -> Config {
+    config.child_gvr = .Some(child_gvr.clone())
+    config
+}
+
+/// Sets `has_status_subresource` on `config`.
+pub fn Config.with_has_status_subresource(move config: Config, enabled: bool) -> Config {
+    config.has_status_subresource = enabled
+    config
+}
+
+/// Sets `clock_step_ms` on `config`.
+pub fn Config.with_clock_step_ms(move config: Config, clock_step_ms: u64) -> Config {
+    config.clock_step_ms = if clock_step_ms == 0 { 1 } else { clock_step_ms }
+    config
+}
+
+/// Declarative specification of a controller model under verification.
+@derive(std.Eq, std.Show)
+pub struct ModelSpec {
+    /// Human-readable controller name used in reports and workqueue metrics.
+    pub controller_name: str,
+    /// Primary resource GroupVersionResource managed by the controller.
+    pub gvr: marrow.core.Gvr,
+    /// Optional owned child resource GroupVersionResource verified for `OwnerReference` and GC.
+    pub child_gvr: Option<marrow.core.Gvr> = .None,
+    /// Namespace and name of the primary object under test.
+    pub key: marrow.core.NamespacedName,
+    /// Raw JSON representation of the initial seeded primary object.
+    pub initial_json: str,
+    /// Optional list of JSON payloads (either full objects with `"spec"` or bare `.spec` objects)
+    /// applied on `Action.UserSpecUpdate`.
+    pub spec_variants: Vec<str> = [],
+    /// Whether the primary resource exposes an isolated `/status` subresource.
+    pub has_status_subresource: bool = true,
+    /// Whether the optional child resource exposes an isolated `/status` subresource.
+    pub child_has_status: bool = false,
+}
+
+/// Constructs a `ModelSpec` for a controller managing `gvr` at `key` seeded with `initial_json`.
+pub fn ModelSpec.new(
+    controller_name: str,
+    gvr: marrow.core.Gvr,
+    key: marrow.core.NamespacedName,
+    initial_json: str,
+) -> ModelSpec {
+    ModelSpec {
+        controller_name: controller_name.clone(),
+        gvr: gvr.clone(),
+        child_gvr: .None,
+        key: key.clone(),
+        initial_json: initial_json.clone(),
+        spec_variants: [],
+        has_status_subresource: true,
+        child_has_status: false,
+    }
+}
+
+/// Configures the owned `child_gvr` checked by `NoOrphanedChildren` and `ChildDeleted`.
+pub fn ModelSpec.with_child_gvr(move spec: ModelSpec, child_gvr: marrow.core.Gvr) -> ModelSpec {
+    spec.child_gvr = .Some(child_gvr.clone())
+    spec
+}
+
+/// Configures JSON spec variants applied during `Action.UserSpecUpdate`.
+pub fn ModelSpec.with_spec_variants(move spec: ModelSpec, variants: Vec<str>) -> ModelSpec {
+    spec.spec_variants = variants.clone()
+    spec
+}
+
+/// Configures whether the primary resource has an isolated `/status` subresource.
+pub fn ModelSpec.with_has_status_subresource(move spec: ModelSpec, enabled: bool) -> ModelSpec {
+    spec.has_status_subresource = enabled
+    spec
+}
+
+/// Configures whether the child resource has an isolated `/status` subresource.
+pub fn ModelSpec.with_child_has_status(move spec: ModelSpec, enabled: bool) -> ModelSpec {
+    spec.child_has_status = enabled
+    spec
+}
+
+/// Minimized counterexample produced when an operator invariant is violated.
+@derive(std.Eq, std.Show)
+pub struct Counterexample {
+    /// Universal invariant that was violated.
+    pub invariant: InvariantKind,
+    /// Diagnostic explanation of the observed failure.
+    pub detail: str,
+    /// Minimal reproducing sequence of cluster/fault actions.
+    pub actions: Vec<Action>,
+    /// Number of actions in the original failing trace before shrinking.
+    pub initial_len: u64,
+    /// Number of actions remaining after automatic shrinking.
+    pub shrunk_len: u64,
+    /// Deterministic exploration seed associated with this failure.
+    pub seed: u64,
+    /// Deterministic `mv1_` replay token reproducing this exact counterexample via `replay_trace`.
+    pub replay_token: str,
+}
+
+/// Formats `ce` into a compact, actionable diagnostic report with numbered steps and replay hint.
+pub fn Counterexample.render(ce: Counterexample) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("VIOLATED ")
+    out.push_str(ce.invariant.as_str())
+    out.push_str(": ")
+    out.push_str(ce.detail)
+    out.push_str("\n  shrunk: ")
+    out.push_u64(ce.shrunk_len)
+    out.push_str("/")
+    out.push_u64(ce.initial_len)
+    out.push_str(" action(s), seed=")
+    out.push_u64(ce.seed)
+    out.push_str("\n  trace:")
+    if ce.actions.is_empty() {
+        out.push_str("\n    0. (initial state + fair quiesce)")
+    } else {
+        for i in 0..ce.actions.len() {
+            out.push_str("\n    ")
+            out.push_u64(i + 1)
+            out.push_str(". ")
+            out.push_str(ce.actions[i].render())
+        }
+    }
+    out.push_str("\n  replay: replay_trace(spec, \"")
+    out.push_str(ce.replay_token)
+    out.push_str("\", config)")
+    out.to_str() catch { std.Malformed { .. } => "VIOLATED ${ce.invariant.as_str()}" }
+}
+
+/// Verification verdict returned by `run_trace`, `verify_model`, `shrink_actions`, and
+/// `replay_trace`.
+@derive(std.Eq, std.Show)
+pub enum Verdict {
+    /// All enabled invariants held across every explored trial and step.
+    Proved {
+        /// Number of trials executed.
+        trials_run: u64,
+        /// Total number of actions executed across all trials.
+        total_steps: u64,
+        /// Invariants verified during the run.
+        invariants_checked: Vec<InvariantKind>,
+    },
+    /// At least one invariant failed, carrying its minimized `Counterexample`.
+    Violated(Counterexample),
+}
+
+/// Returns `true` iff `v` is `Verdict.Proved`.
+pub fn Verdict.is_proved(v: Verdict) -> bool {
+    v is .Proved { .. }
+}
+
+/// Returns `true` iff `v` is `Verdict.Violated`.
+pub fn Verdict.is_violated(v: Verdict) -> bool {
+    v is .Violated(_)
+}
+
+/// Returns the cloned `Counterexample` if `v` is `.Violated`, or `.None` if proved.
+pub fn Verdict.counterexample(v: Verdict) -> Option<Counterexample> {
+    match v {
+        .Violated(ce) => .Some(ce.clone())
+        .Proved { .. } => .None
+    }
+}
+
+/// Renders `v` as a concise human-readable summary or counterexample trace.
+pub fn Verdict.render(v: Verdict) -> str {
+    match v {
+        .Proved { trials_run, total_steps, invariants_checked } => {
+            let names: Vec<str> = []
+            for i in 0..invariants_checked.len() {
+                names.push(invariants_checked[i].as_str())
+            }
+            let inv_str = std.text.join(names, ", ")
+            "PROVED (${trials_run} trials, ${total_steps} steps; invariants: ${inv_str})"
+        }
+        .Violated(ce) => ce.render()
+    }
+}
+
+/// Asserts inside a `test` block that `v` is `Verdict.Proved`, failing with the rendered
+/// minimized counterexample otherwise.
+pub fn Verdict.assert_proved(v: Verdict) needs { std.test.Asserts } {
+    if v is .Proved { .. } {
+        assert true
+    } else {
+        std.test.fail_msg(v.render())
+    }
+}
+
+/// Result of a mutation-verification gate verifying that a deliberate bug breaks the expected
+/// invariant.
+@derive(std.Eq, std.Show)
+pub struct MutationResult {
+    /// Human-readable label identifying the injected bug / mutant.
+    pub mutant_name: str,
+    /// Invariant that the mutant is expected to violate.
+    pub expected_invariant: InvariantKind,
+    /// `true` iff `verdict` is `.Violated` with `ce.invariant == expected_invariant`.
+    pub caught: bool,
+    /// Full underlying verification verdict.
+    pub verdict: Verdict,
+}
+
+/// Renders `r` into a concise pass/fail mutation report.
+pub fn MutationResult.render(r: MutationResult) -> str {
+    if r.caught {
+        "CAUGHT mutant '${r.mutant_name}' (expected ${r.expected_invariant.as_str()})\n${r.verdict.render()}"
+    } else {
+        "MISSED mutant '${r.mutant_name}' (expected ${r.expected_invariant.as_str()})\n${r.verdict.render()}"
+    }
+}
+
+/// Asserts inside a `test` block that mutant `r` was caught under its expected invariant.
+pub fn MutationResult.assert_caught(r: MutationResult) needs { std.test.Asserts } {
+    if r.caught {
+        assert true
+    } else {
+        std.test.fail_msg(r.render())
+    }
+}

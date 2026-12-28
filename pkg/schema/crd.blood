@@ -1,0 +1,582 @@
+namespace marrow.schema
+
+/// Kubernetes CustomResourceDefinition resource scope.
+@derive(std.Eq, std.Show, Copy)
+pub enum ResourceScope {
+    /// Resources live inside a Kubernetes namespace (`scope: Namespaced`).
+    Namespaced,
+    /// Resources exist at the cluster level without a namespace (`scope: Cluster`).
+    Cluster,
+}
+
+/// Returns the Kubernetes YAML string for `s` (`"Namespaced"` or `"Cluster"`).
+pub fn ResourceScope.as_str(s: ResourceScope) -> str {
+    match s {
+        .Namespaced => "Namespaced"
+        .Cluster => "Cluster"
+    }
+}
+
+/// Kubernetes `additionalPrinterColumns` column value type.
+@derive(std.Eq, std.Show, Copy)
+pub enum ColumnType {
+    /// String column (`type: string`).
+    String,
+    /// Integer column (`type: integer`).
+    Integer,
+    /// Floating-point numeric column (`type: number`).
+    Number,
+    /// Boolean column (`type: boolean`).
+    Boolean,
+    /// RFC 3339 timestamp rendered as elapsed age by `kubectl` (`type: date`).
+    Date,
+}
+
+/// Returns the Kubernetes `additionalPrinterColumns` type string for `ct`.
+pub fn ColumnType.as_str(ct: ColumnType) -> str {
+    match ct {
+        .String => "string"
+        .Integer => "integer"
+        .Number => "number"
+        .Boolean => "boolean"
+        .Date => "date"
+    }
+}
+
+/// Kubernetes `additionalPrinterColumns` entry shown by `kubectl get`.
+@derive(std.Eq, std.Show)
+pub struct PrinterColumn {
+    /// Column header displayed in `kubectl get`.
+    pub name: str,
+    /// Value type rendered by `kubectl`.
+    pub col_type: ColumnType,
+    /// JSONPath expression starting with `'.'` (for example `".spec.schedule"`).
+    pub json_path: str,
+    /// Optional human-readable column description.
+    pub description: str = "",
+    /// Optional OpenAPI format (for example `"date-time"` or `"int32"`).
+    pub format: str = "",
+    /// Column visibility priority (`0` = default table, `> 0` = `-o wide`).
+    pub priority: u32 = 0,
+}
+
+/// Constructs a `PrinterColumn` with `priority: 0`.
+pub fn PrinterColumn.new(name: str, col_type: ColumnType, json_path: str) -> PrinterColumn {
+    PrinterColumn {
+        name: name.clone(),
+        col_type: col_type,
+        json_path: json_path.clone(),
+    }
+}
+
+/// Sets the optional `description` on `c`.
+pub fn PrinterColumn.description(move c: PrinterColumn, text: str) -> PrinterColumn {
+    c.description = text.clone()
+    c
+}
+
+/// Sets the optional `format` on `c`.
+pub fn PrinterColumn.format(move c: PrinterColumn, fmt: str) -> PrinterColumn {
+    c.format = fmt.clone()
+    c
+}
+
+/// Sets the `priority` on `c` (`0` = default output, `1` = wide output).
+pub fn PrinterColumn.priority(move c: PrinterColumn, prio: u32) -> PrinterColumn {
+    c.priority = prio
+    c
+}
+
+/// Kubernetes `/scale` subresource JSONPath configuration.
+@derive(std.Eq, std.Show)
+pub struct ScaleSubresource {
+    /// JSONPath to desired replicas (for example `".spec.replicas"`).
+    pub spec_replicas_path: str,
+    /// JSONPath to current replicas (for example `".status.replicas"`).
+    pub status_replicas_path: str,
+    /// Optional JSONPath to serialized label selector (for example `".status.selector"`).
+    pub label_selector_path: str = "",
+}
+
+/// Constructs a `ScaleSubresource` with `spec_replicas_path` and `status_replicas_path`.
+pub fn ScaleSubresource.new(spec_replicas_path: str, status_replicas_path: str) -> ScaleSubresource {
+    ScaleSubresource {
+        spec_replicas_path: spec_replicas_path.clone(),
+        status_replicas_path: status_replicas_path.clone(),
+    }
+}
+
+/// Sets the optional `label_selector_path` on `s`.
+pub fn ScaleSubresource.label_selector_path(move s: ScaleSubresource, path: str) -> ScaleSubresource {
+    s.label_selector_path = path.clone()
+    s
+}
+
+/// Kubernetes CRD `subresources` configuration (`/status` and optional `/scale`).
+@derive(std.Eq, std.Show)
+pub struct Subresources {
+    /// Whether the `/status` subresource is enabled (`status: {}`).
+    pub status: bool = false,
+    /// Optional `/scale` subresource configuration.
+    pub scale: Option<ScaleSubresource> = .None,
+}
+
+/// Constructs an empty `Subresources` configuration with neither `/status` nor `/scale`.
+pub fn Subresources.new() -> Subresources {
+    Subresources {}
+}
+
+/// Single version definition inside a Kubernetes `CustomResourceDefinition`.
+@derive(std.Eq)
+pub struct CrdVersion {
+    /// Version name (DNS-1123 label such as `"v1"` or `"v1beta1"`).
+    pub name: str,
+    /// Whether this version is served by the Kubernetes API server.
+    pub served: bool = true,
+    /// Whether this version is the persisted storage version (exactly one per CRD).
+    pub storage: bool = true,
+    /// Marks this version as deprecated (`deprecated: true`).
+    pub deprecated: bool = false,
+    /// Custom warning returned to clients calling a deprecated version.
+    pub deprecation_warning: str = "",
+    /// OpenAPI v3 structural schema for the resource's `.spec` field.
+    pub spec_schema: Schema,
+    /// Optional OpenAPI v3 structural schema for the resource's `.status` field.
+    pub status_schema: Option<Schema> = .None,
+    /// Enabled subresources (`/status`, `/scale`).
+    pub subresources: Subresources = Subresources.new(),
+    /// Additional `kubectl get` printer columns.
+    pub printer_columns: Vec<PrinterColumn> = [],
+}
+
+/// Constructs a `CrdVersion` defaulting to `served: true` and `storage: true`.
+pub fn CrdVersion.new(name: str, move spec_schema: Schema) -> CrdVersion {
+    CrdVersion {
+        name: name.clone(),
+        served: true,
+        storage: true,
+        spec_schema: move spec_schema,
+    }
+}
+
+/// Sets whether `v` is the CRD storage version.
+pub fn CrdVersion.storage(move v: CrdVersion, enabled: bool) -> CrdVersion {
+    v.storage = enabled
+    v
+}
+
+/// Sets whether `v` is served by the Kubernetes API server.
+pub fn CrdVersion.served(move v: CrdVersion, enabled: bool) -> CrdVersion {
+    v.served = enabled
+    v
+}
+
+/// Marks `v` as deprecated with optional `warning` text.
+pub fn CrdVersion.deprecated(move v: CrdVersion, warning: str) -> CrdVersion {
+    v.deprecated = true
+    v.deprecation_warning = warning.clone()
+    v
+}
+
+/// Attaches a `.status` schema to `v` and automatically enables the `/status` subresource.
+pub fn CrdVersion.status(move v: CrdVersion, move status_schema: Schema) -> CrdVersion {
+    v.status_schema = .Some(move status_schema)
+    v.subresources.status = true
+    v
+}
+
+/// Disables the `/status` subresource while preserving any attached `status_schema`.
+pub fn CrdVersion.without_status_subresource(move v: CrdVersion) -> CrdVersion {
+    v.subresources.status = false
+    v
+}
+
+/// Configures the `/scale` subresource on `v`.
+pub fn CrdVersion.scale(move v: CrdVersion, move scale: ScaleSubresource) -> CrdVersion {
+    v.subresources.scale = .Some(move scale)
+    v
+}
+
+/// Appends a default-priority (`0`) `kubectl` printer column to `v`.
+pub fn CrdVersion.column(move v: CrdVersion, name: str, col_type: ColumnType, json_path: str) -> CrdVersion {
+    v.printer_columns.push(PrinterColumn.new(name, col_type, json_path))
+    v
+}
+
+/// Appends a wide-output (`priority: 1`) `kubectl` printer column to `v`.
+pub fn CrdVersion.wide_column(move v: CrdVersion, name: str, col_type: ColumnType, json_path: str) -> CrdVersion {
+    v.printer_columns.push(PrinterColumn.new(name, col_type, json_path).priority(1))
+    v
+}
+
+/// Appends a custom `PrinterColumn` to `v`.
+pub fn CrdVersion.printer_column(move v: CrdVersion, move col: PrinterColumn) -> CrdVersion {
+    v.printer_columns.push(move col)
+    v
+}
+
+/// Declarative model of a Kubernetes `apiextensions.k8s.io/v1` `CustomResourceDefinition`.
+@derive(std.Eq)
+pub struct CrdSpec {
+    /// API group name (DNS-1123 subdomain such as `"batch.marrow.io"`).
+    pub group: str,
+    /// Plural resource name (DNS-1123 label such as `"cronjobs"`).
+    pub plural: str,
+    /// Singular resource name (defaults to ASCII lowercase of `kind`).
+    pub singular: str,
+    /// Resource kind in PascalCase (for example `"CronJob"`).
+    pub kind: str,
+    /// List kind name (defaults to `"${kind}List"`).
+    pub list_kind: str,
+    /// Short aliases accepted by `kubectl` (for example `["cj"]`).
+    pub short_names: Vec<str> = [],
+    /// Grouped categories (for example `["all"]`).
+    pub categories: Vec<str> = [],
+    /// Namespaced or Cluster resource scope.
+    pub scope: ResourceScope = .Namespaced,
+    /// Labels attached to `metadata.labels`.
+    pub labels: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Annotations attached to `metadata.annotations`.
+    pub annotations: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Served/stored API versions for this CRD.
+    pub versions: Vec<CrdVersion> = [],
+}
+
+priv fn ascii_lowercase_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Constructs a `CrdSpec` for `(group, kind, plural)` with `singular` lowercased from `kind`,
+/// `list_kind` set to `"${kind}List"`, and `scope: .Namespaced`.
+pub fn CrdSpec.new(group: str, kind: str, plural: str) -> CrdSpec {
+    CrdSpec {
+        group: group.clone(),
+        plural: plural.clone(),
+        singular: ascii_lowercase_str(kind),
+        kind: kind.clone(),
+        list_kind: "${kind}List",
+    }
+}
+
+/// Sets `scope` (`.Namespaced` or `.Cluster`) on `c`.
+pub fn CrdSpec.scope(move c: CrdSpec, s: ResourceScope) -> CrdSpec {
+    c.scope = s
+    c
+}
+
+/// Overrides the auto-populated `singular` name on `c`.
+pub fn CrdSpec.singular(move c: CrdSpec, s: str) -> CrdSpec {
+    c.singular = s.clone()
+    c
+}
+
+/// Overrides the auto-populated `list_kind` name on `c`.
+pub fn CrdSpec.list_kind(move c: CrdSpec, s: str) -> CrdSpec {
+    c.list_kind = s.clone()
+    c
+}
+
+/// Sets `spec.names.shortNames` on `c`.
+pub fn CrdSpec.short_names(move c: CrdSpec, move names: Vec<str>) -> CrdSpec {
+    c.short_names = move names
+    c
+}
+
+/// Sets `spec.names.categories` on `c`.
+pub fn CrdSpec.categories(move c: CrdSpec, move cats: Vec<str>) -> CrdSpec {
+    c.categories = move cats
+    c
+}
+
+/// Adds or replaces label `(k, v)` on `c.labels`.
+pub fn CrdSpec.label(move c: CrdSpec, k: str, v: str) -> CrdSpec {
+    c.labels.set(k, v)
+    c
+}
+
+/// Adds or replaces annotation `(k, v)` on `c.annotations`.
+pub fn CrdSpec.annotation(move c: CrdSpec, k: str, v: str) -> CrdSpec {
+    c.annotations.set(k, v)
+    c
+}
+
+/// Appends a `CrdVersion` to `c.versions`.
+pub fn CrdSpec.version(move c: CrdSpec, move v: CrdVersion) -> CrdSpec {
+    c.versions.push(move v)
+    c
+}
+
+/// Returns the canonical Kubernetes CRD metadata name `"${c.plural}.${c.group}"`.
+pub fn CrdSpec.crd_name(c: CrdSpec) -> str {
+    "${c.plural}.${c.group}"
+}
+
+/// Returns the `marrow.core.Gvr` for `c` at API version `ver`.
+pub fn CrdSpec.gvr(c: CrdSpec, ver: str) -> marrow.core.Gvr {
+    marrow.core.Gvr.new(c.group, ver, c.plural)
+}
+
+/// Returns the `marrow.core.Gvk` for `c` at API version `ver`.
+pub fn CrdSpec.gvk(c: CrdSpec, ver: str) -> marrow.core.Gvk {
+    marrow.core.Gvk.new(c.group, ver, c.kind)
+}
+
+priv fn validate_kind_ident(s: str, path: str, label: str) fails { Error } {
+    let hint = "use a PascalCase ASCII alphanumeric identifier starting with an uppercase letter (for example 'CronJob')"
+    if s.is_empty() {
+        fail Error.new(path, "$label must not be empty", hint)
+    }
+    let first = s.byte(0)
+    if !(first >= 'A' && first <= 'Z') {
+        fail Error.new(path, "$label '${s}' must start with an uppercase ASCII letter", hint)
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !ok {
+            fail Error.new(path, "$label '${s}' must contain only ASCII alphanumeric characters", hint)
+        }
+    }
+}
+
+priv fn validate_json_path_str(p: str, path: str, example: str) fails { Error } {
+    if p.len() < 2 || p.byte(0) != '.' {
+        fail Error.new(
+            path,
+            "JSONPath '${p}' must start with '.' followed by a field path",
+            "provide a JSONPath starting with '.' (for example '${example}')",
+        )
+    }
+}
+
+priv fn validate_string_map_keys(m: marrow.core.StringMap, prefix: str) fails { Error } {
+    let keys = m.sorted_keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        marrow.core.validate_qualified_name(k) catch {
+            err => fail Error.new("${prefix}.${k}", err.reason, err.hint)
+        }
+    }
+}
+
+/// Validates all structural, naming, version, subresource, printer column, and schema constraints
+/// of `c`.
+pub fn CrdSpec.validate(c: CrdSpec) fails { Error } {
+    marrow.core.validate_dns1123_subdomain(c.group) catch {
+        err => fail Error.new("crd.group", err.reason, err.hint)
+    }
+    marrow.core.validate_dns1123_label(c.plural) catch {
+        err => fail Error.new("crd.plural", err.reason, err.hint)
+    }
+    validate_kind_ident(c.kind, "crd.kind", "kind")?
+    marrow.core.validate_dns1123_label(c.singular) catch {
+        err => fail Error.new("crd.singular", err.reason, err.hint)
+    }
+    validate_kind_ident(c.list_kind, "crd.listKind", "listKind")?
+
+    for i in 0..c.short_names.len() {
+        marrow.core.validate_dns1123_label(c.short_names[i]) catch {
+            err => fail Error.new("crd.shortNames[${i}]", err.reason, err.hint)
+        }
+    }
+    for i in 0..c.categories.len() {
+        marrow.core.validate_dns1123_label(c.categories[i]) catch {
+            err => fail Error.new("crd.categories[${i}]", err.reason, err.hint)
+        }
+    }
+
+    validate_string_map_keys(c.labels, "crd.metadata.labels")?
+    validate_string_map_keys(c.annotations, "crd.metadata.annotations")?
+
+    if c.versions.is_empty() {
+        fail Error.new(
+            "crd.versions",
+            "CRD must define at least one version",
+            "add a version with .version(CrdVersion.new(\"v1\", move spec))",
+        )
+    }
+
+    let seen_versions: Set<str> = Set.new<str>()
+    let storage_versions: Vec<str> = []
+
+    for i in 0..c.versions.len() {
+        let v = c.versions[i]
+        marrow.core.validate_dns1123_label(v.name) catch {
+            err => fail Error.new("crd.versions[${i}].name", err.reason, err.hint)
+        }
+        let vname: str = v.name.clone()
+        if !seen_versions.insert(move vname) {
+            fail Error.new(
+                "crd.versions[${i}].name",
+                "duplicate version name '${v.name}'",
+                "each CRD version must have a distinct name",
+            )
+        }
+        if v.storage {
+            storage_versions.push(v.name.clone())
+        }
+
+        validate_schema_at(v.spec_schema, "crd.versions.${v.name}.spec", 0)?
+        if v.status_schema is .Some(st) {
+            validate_schema_at(st, "crd.versions.${v.name}.status", 0)?
+        }
+
+        if v.subresources.scale is .Some(sc) {
+            validate_json_path_str(
+                sc.spec_replicas_path,
+                "crd.versions.${v.name}.subresources.scale.specReplicasPath",
+                ".spec.replicas",
+            )?
+            validate_json_path_str(
+                sc.status_replicas_path,
+                "crd.versions.${v.name}.subresources.scale.statusReplicasPath",
+                ".status.replicas",
+            )?
+            if !sc.label_selector_path.is_empty() {
+                validate_json_path_str(
+                    sc.label_selector_path,
+                    "crd.versions.${v.name}.subresources.scale.labelSelectorPath",
+                    ".status.selector",
+                )?
+            }
+        }
+
+        for j in 0..v.printer_columns.len() {
+            let col = v.printer_columns[j]
+            if col.name.trim().is_empty() {
+                fail Error.new(
+                    "crd.versions.${v.name}.printerColumns[${j}].name",
+                    "printer column name must not be empty",
+                    "provide a non-empty column header name",
+                )
+            }
+            validate_json_path_str(
+                col.json_path,
+                "crd.versions.${v.name}.printerColumns[${j}].jsonPath",
+                ".spec.schedule",
+            )?
+        }
+    }
+
+    if storage_versions.is_empty() {
+        fail Error.new(
+            "crd.versions",
+            "expected exactly 1 storage version, found 0",
+            "mark one version with .storage(true)",
+        )
+    }
+    if storage_versions.len() > 1 {
+        let joined = std.text.join(storage_versions, ", ")
+        fail Error.new(
+            "crd.versions",
+            "expected exactly 1 storage version, found ${storage_versions.len()} (${joined})",
+            "set .storage(false) on older versions",
+        )
+    }
+}
+
+priv fn write_crd_version_yaml(mut out: std.bytes.Bytes, v: CrdVersion) fails { Error } {
+    out.push_str("    - name: ")
+    write_yaml_str(mut out, v.name)
+    out.push_byte('\n')
+    write_yaml_kv_bool(mut out, 6, "served", v.served)
+    write_yaml_kv_bool(mut out, 6, "storage", v.storage)
+    if v.deprecated {
+        write_yaml_kv_bool(mut out, 6, "deprecated", true)
+        if !v.deprecation_warning.is_empty() {
+            write_yaml_kv_str(mut out, 6, "deprecationWarning", v.deprecation_warning)
+        }
+    }
+
+    if !v.printer_columns.is_empty() {
+        write_yaml_key_header(mut out, 6, "additionalPrinterColumns")
+        for i in 0..v.printer_columns.len() {
+            let col = v.printer_columns[i]
+            write_indent(mut out, 8)
+            out.push_str("- name: ")
+            write_yaml_str(mut out, col.name)
+            out.push_byte('\n')
+            write_yaml_kv_str(mut out, 10, "type", col.col_type.as_str())
+            if !col.description.is_empty() {
+                write_yaml_kv_str(mut out, 10, "description", col.description)
+            }
+            if !col.format.is_empty() {
+                write_yaml_kv_str(mut out, 10, "format", col.format)
+            }
+            if col.priority > 0 {
+                write_yaml_kv_u64(mut out, 10, "priority", col.priority.to_u64())
+            }
+            write_yaml_kv_str(mut out, 10, "jsonPath", col.json_path)
+        }
+    }
+
+    write_yaml_key_header(mut out, 6, "schema")
+    write_yaml_key_header(mut out, 8, "openAPIV3Schema")
+    write_yaml_kv_str(mut out, 10, "type", "object")
+    write_yaml_key_header(mut out, 10, "properties")
+    write_yaml_key_header(mut out, 12, "apiVersion")
+    write_yaml_kv_str(mut out, 14, "type", "string")
+    write_yaml_key_header(mut out, 12, "kind")
+    write_yaml_kv_str(mut out, 14, "type", "string")
+    write_yaml_key_header(mut out, 12, "metadata")
+    write_yaml_kv_str(mut out, 14, "type", "object")
+    write_yaml_key_header(mut out, 12, "spec")
+    write_schema_yaml(mut out, v.spec_schema, 14, "crd.versions.${v.name}.spec", 0)?
+    if v.status_schema is .Some(st) {
+        write_yaml_key_header(mut out, 12, "status")
+        write_schema_yaml(mut out, st, 14, "crd.versions.${v.name}.status", 0)?
+    }
+
+    let has_subresources = v.subresources.status || v.subresources.scale.is_some()
+    if has_subresources {
+        write_yaml_key_header(mut out, 6, "subresources")
+        if v.subresources.status {
+            write_indent(mut out, 8)
+            out.push_str("status: {}\n")
+        }
+        if v.subresources.scale is .Some(sc) {
+            write_yaml_key_header(mut out, 8, "scale")
+            write_yaml_kv_str(mut out, 10, "specReplicasPath", sc.spec_replicas_path)
+            write_yaml_kv_str(mut out, 10, "statusReplicasPath", sc.status_replicas_path)
+            if !sc.label_selector_path.is_empty() {
+                write_yaml_kv_str(mut out, 10, "labelSelectorPath", sc.label_selector_path)
+            }
+        }
+    }
+}
+
+/// Validates `c` and renders it as a deterministic Kubernetes `apiextensions.k8s.io/v1`
+/// `CustomResourceDefinition` YAML document.
+pub fn CrdSpec.to_yaml(c: CrdSpec) -> str fails { Error } {
+    c.validate()?
+    let out = std.bytes.Bytes.with_capacity(512)
+    write_yaml_kv_str(mut out, 0, "apiVersion", "apiextensions.k8s.io/v1")
+    write_yaml_kv_str(mut out, 0, "kind", "CustomResourceDefinition")
+    write_yaml_key_header(mut out, 0, "metadata")
+    write_yaml_kv_str(mut out, 2, "name", c.crd_name())
+    write_yaml_string_map(mut out, 2, "labels", c.labels)
+    write_yaml_string_map(mut out, 2, "annotations", c.annotations)
+
+    write_yaml_key_header(mut out, 0, "spec")
+    write_yaml_kv_str(mut out, 2, "group", c.group)
+    write_yaml_key_header(mut out, 2, "names")
+    write_yaml_kv_str(mut out, 4, "kind", c.kind)
+    write_yaml_kv_str(mut out, 4, "listKind", c.list_kind)
+    write_yaml_kv_str(mut out, 4, "plural", c.plural)
+    write_yaml_kv_str(mut out, 4, "singular", c.singular)
+    write_yaml_str_list(mut out, 4, "shortNames", c.short_names)
+    write_yaml_str_list(mut out, 4, "categories", c.categories)
+    write_yaml_kv_str(mut out, 2, "scope", c.scope.as_str())
+    write_yaml_key_header(mut out, 2, "versions")
+    for i in 0..c.versions.len() {
+        write_crd_version_yaml(mut out, c.versions[i])?
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => fail Error.new("crd", "emitted YAML is not valid UTF-8", "check string fields for valid UTF-8")
+    }
+}

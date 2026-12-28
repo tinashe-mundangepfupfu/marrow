@@ -1,0 +1,179 @@
+namespace marrow.kube
+
+@derive(std.Eq, std.Show, std.Default, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WidgetSpec {
+    replicas: u64 = 1,
+    image: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Default, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WidgetStatus {
+    ready_replicas: u64 = 0,
+    phase: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestWidget {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: WidgetSpec = WidgetSpec {},
+    @std.Json(omit_empty)
+    status: Option<WidgetStatus> = .None,
+}
+
+impl Resource for TestWidget {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("apps.marrow.io", "v1", "Widget")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("apps.marrow.io", "v1", "widgets")
+    }
+    fn is_namespaced() -> bool {
+        true
+    }
+    fn meta(obj: TestWidget) -> view marrow.core.ObjectMeta {
+        obj.metadata
+    }
+}
+
+priv fn make_widget(ns: str, name: str, replicas: u64, image: str) -> TestWidget {
+    TestWidget {
+        type_meta: marrow.core.TypeMeta.new("apps.marrow.io/v1", "Widget"),
+        metadata: marrow.core.ObjectMeta.named(ns, name),
+        spec: WidgetSpec { replicas: replicas, image: image.clone() },
+        status: .None,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy, std.Json)
+priv struct ClusterPolicySpec {
+    enforced: bool = true,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestClusterPolicy {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: ClusterPolicySpec = ClusterPolicySpec {},
+}
+
+impl Resource for TestClusterPolicy {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("policy.marrow.io", "v1", "ClusterPolicy")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("policy.marrow.io", "v1", "clusterpolicies")
+    }
+    fn is_namespaced() -> bool {
+        false
+    }
+    fn meta(obj: TestClusterPolicy) -> view marrow.core.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// Sample `caps: []` reconciler declaring ONLY narrow `ReadApi` + `StatusApi` capabilities!
+priv fn narrow_status_reconciler(ns: str, name: str) -> WidgetStatus needs { ReadApi, StatusApi } fails { Error } {
+    let cur_opt = read_get_opt<TestWidget>(ns, name)?
+    let .Some(cur) = cur_opt else {
+        return WidgetStatus { ready_replicas: 0, phase: "Missing" }
+    }
+    let patch_body = "{\"status\":{\"readyReplicas\":${cur.spec.replicas},\"phase\":\"Ready\"}}"
+    let updated = status_patch<TestWidget>(ns, name, .Merge, patch_body)?
+    updated.status ?? WidgetStatus {}
+}
+
+test "AC-208 fine-grained capability services ReadApi, WriteApi, StatusApi, WatchApi, and SplitApi" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+        .with_resource(Resource.gvr<TestClusterPolicy>(), ResourceOptions.cluster_scoped())
+    defer cluster.close()
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster), SplitApi.FromApi } {
+        let _ = std.sys.Clock.now()
+        // Reconciler sees missing widget cleanly via ReadApi.
+        let st_missing = narrow_status_reconciler("default", "web")?
+        assert st_missing.phase == "Missing"
+
+        // Create via narrow WriteApi, watch via narrow WatchApi.
+        let w = watch_open<TestWidget>("default", WatchOptions.new())?
+        defer watch_close(move w)
+
+        let created = write_create<TestWidget>("default", make_widget("default", "web", 3, "nginx:1.25"))?
+        assert created.metadata.name == "web"
+        assert created.metadata.generation == 1
+
+        // Narrow reconciler updates ONLY `/status` using `ReadApi` + `StatusApi`.
+        let st_ready = narrow_status_reconciler("default", "web")?
+        assert st_ready == WidgetStatus { ready_replicas: 3, phase: "Ready" }
+
+        // Read back via ReadApi and verify generation stayed 1 and spec stayed intact.
+        let fetched = read_get<TestWidget>("default", "web")?
+        assert fetched.metadata.generation == 1
+        assert fetched.spec.replicas == 3
+        assert fetched.status == .Some(WidgetStatus { ready_replicas: 3, phase: "Ready" })
+
+        let listed = read_list<TestWidget>("default", ListOptions.new())?
+        assert listed.len() == 1
+
+        // Update status via status_update.
+        let mut_copy = fetched.clone()
+        mut_copy.status = .Some(WidgetStatus { ready_replicas: 2, phase: "Degraded" })
+        let st_updated = status_update<TestWidget>(mut_copy)?
+        assert st_updated.status == .Some(WidgetStatus { ready_replicas: 2, phase: "Degraded" })
+        assert st_updated.metadata.generation == 1
+
+        // Patch & update & apply & delete via WriteApi.
+        let patched = write_patch<TestWidget>("default", "web", .Merge, "{\"spec\":{\"replicas\":4}}")?
+        assert patched.spec.replicas == 4
+        assert patched.metadata.generation == 2
+
+        let up_obj = patched.clone()
+        up_obj.spec.image = "nginx:1.26"
+        let updated = write_update<TestWidget>(up_obj)?
+        assert updated.spec.image == "nginx:1.26"
+        assert updated.metadata.generation == 3
+
+        let applied = write_apply<TestWidget>(
+            "default",
+            "web-ssa",
+            marrow.core.ApplyOptions.new("ctrl-a"),
+            make_widget("default", "web-ssa", 2, "busybox"),
+        )?
+        assert applied.metadata.name == "web-ssa"
+
+        // Narrow WatchApi receives typed Added / Modified events.
+        let .Some(ev1) = watch_try_next_typed<TestWidget>(mut w)? else { assert false }
+        assert ev1 is .Added(_)
+
+        write_delete<TestWidget>("default", "web-ssa", DeleteOptions.new())?
+        assert (read_get_opt<TestWidget>("default", "web-ssa")?).is_none()
+
+        // Cluster-scoped resource ignores passed namespace.
+        let cp = TestClusterPolicy {
+            type_meta: marrow.core.TypeMeta.new("policy.marrow.io/v1", "ClusterPolicy"),
+            metadata: marrow.core.ObjectMeta.cluster_scoped("strict-tls"),
+            spec: ClusterPolicySpec { enforced: true },
+        }
+        let created_cp = create<TestClusterPolicy>("ignored-ns", cp)?
+        assert created_cp.metadata.ns.is_empty()
+        let fetched_cp = get<TestClusterPolicy>("ignored-ns", "strict-tls")?
+        assert fetched_cp.spec.enforced
+    }
+
+    // Verify RBAC ResourceGrant descriptors.
+    let gvr = Resource.gvr<TestWidget>()
+    let rg_read = ResourceGrant.read(gvr)
+    assert rg_read.verbs == ["get", "list"]
+    let rg_write = ResourceGrant.write(gvr)
+    assert rg_write.verbs == ["create", "update", "patch", "delete"]
+    let rg_status = ResourceGrant.status(gvr)
+    assert rg_status.gvr.resource == "widgets/status"
+    assert rg_status.verbs == ["get", "update", "patch"]
+    let rg_watch = ResourceGrant.watch(gvr)
+    assert rg_watch.verbs == ["watch"]
+}

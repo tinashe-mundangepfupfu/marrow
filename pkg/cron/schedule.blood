@@ -1,0 +1,450 @@
+namespace marrow.cron
+
+priv const ALL_MINUTES_MASK: u64 = (1u64 << 60u64) - 1u64
+priv const ALL_HOURS_MASK: u32 = (1u32 << 24u32) - 1u32
+priv const ALL_DOM_MASK: u32 = ((1u32 << 31u32) - 1u32) << 1u32
+priv const ALL_MONTHS_MASK: u16 = ((1u16 << 12u16) - 1u16) << 1u16
+priv const ALL_DOW_MASK: u8 = (1u8 << 7u8) - 1u8
+
+/// Maximum forward search horizon for `Schedule.next_after` (4 years + leap margin = 1465 days).
+priv const MAX_SEARCH_DAYS: u64 = 1465u64
+priv const SECS_PER_MINUTE: u64 = 60u64
+priv const SECS_PER_HOUR: u64 = 3600u64
+priv const SECS_PER_DAY: u64 = 86400u64
+
+/// Parse failure returned by `Schedule.parse`.
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    /// Cron expression was empty or whitespace-only.
+    Empty,
+    /// Expression did not contain exactly 5 whitespace-separated fields (or a known `@alias`).
+    InvalidFieldCount,
+    /// A numeric value inside a cron field was missing or contained non-digit bytes.
+    InvalidNumber,
+    /// A parsed value or range fell outside the valid bounds for its cron field.
+    OutOfRange,
+    /// A `/step` suffix was missing, zero, non-numeric, or malformed.
+    InvalidStep,
+}
+
+/// Compact bitmask representation of a standard 5-field UTC cron schedule.
+///
+/// Field bit positions:
+/// - `minutes`: bits `0..=59`
+/// - `hours`: bits `0..=23`
+/// - `days_of_month`: bits `1..=31`
+/// - `months`: bits `1..=12`
+/// - `days_of_week`: bits `0..=6` (`0` = Sunday .. `6` = Saturday)
+@derive(Copy, std.Eq, std.Show)
+pub struct Schedule {
+    /// Allowed minutes of the hour (bits `0..=59`).
+    pub minutes: u64,
+    /// Allowed hours of the day in UTC (bits `0..=23`).
+    pub hours: u32,
+    /// Allowed days of the month (bits `1..=31`).
+    pub days_of_month: u32,
+    /// Allowed months of the year (bits `1..=12`).
+    pub months: u16,
+    /// Allowed days of the week (bits `0..=6`, `0` = Sunday).
+    pub days_of_week: u8,
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn parse_dec_slice(s: str, start: u64, end: u64) -> u64 fails { Error } {
+    if start >= end {
+        fail .InvalidNumber
+    }
+    let acc: u64 = 0
+    for i in start..end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail .InvalidNumber
+        }
+        let digit = (b - '0').to_u64()
+        if acc > 10000u64 {
+            fail .OutOfRange
+        }
+        acc = acc * 10u64 + digit
+    }
+    acc
+}
+
+priv fn find_byte_in_range(s: str, start: u64, end: u64, needle: u8) -> Option<u64> {
+    for i in start..end {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_cron_field(
+    s: str,
+    start: u64,
+    end: u64,
+    min_val: u64,
+    max_val: u64,
+    allow_sunday_seven: bool,
+) -> u64 fails { Error } {
+    if start >= end {
+        fail .InvalidNumber
+    }
+    let max_input = if allow_sunday_seven { 7u64 } else { max_val }
+    let mask: u64 = 0
+    let pos = start
+
+    while pos <= end {
+        let comma_pos = find_byte_in_range(s, pos, end, ',')
+        let tok_end = match comma_pos {
+            .Some(idx) => idx
+            .None => end
+        }
+        if pos >= tok_end {
+            fail .InvalidNumber
+        }
+
+        // Split optional `/step` suffix.
+        let slash_opt = find_byte_in_range(s, pos, tok_end, '/')
+        let has_step = slash_opt.is_some()
+        let (base_end, step): (u64, u64) = match slash_opt {
+            .Some(si) => {
+                // Reject multiple `/` characters in the same item.
+                if find_byte_in_range(s, si + 1u64, tok_end, '/').is_some() {
+                    fail .InvalidStep
+                }
+                let step_val = parse_dec_slice(s, si + 1u64, tok_end) catch {
+                    _ => fail .InvalidStep
+                }
+                if step_val == 0u64 {
+                    fail .InvalidStep
+                }
+                (si, step_val)
+            }
+            .None => (tok_end, 1u64)
+        }
+
+        if pos >= base_end {
+            fail .InvalidNumber
+        }
+
+        let (lo, hi): (u64, u64) = if (base_end - pos) == 1u64 && s.byte(pos) == '*' {
+            (min_val, max_val)
+        } else {
+            let dash_opt = find_byte_in_range(s, pos, base_end, '-')
+            match dash_opt {
+                .Some(di) => {
+                    if find_byte_in_range(s, di + 1u64, base_end, '-').is_some() {
+                        fail .InvalidNumber
+                    }
+                    let a = parse_dec_slice(s, pos, di)?
+                    let b = parse_dec_slice(s, di + 1u64, base_end)?
+                    if a < min_val || a > max_input || b < min_val || b > max_input || a > b {
+                        fail .OutOfRange
+                    }
+                    (a, b)
+                }
+                .None => {
+                    let v = parse_dec_slice(s, pos, base_end)?
+                    if v < min_val || v > max_input {
+                        fail .OutOfRange
+                    }
+                    if has_step {
+                        let effective_hi = if v > max_val { v } else { max_val }
+                        (v, effective_hi)
+                    } else {
+                        (v, v)
+                    }
+                }
+            }
+        }
+
+        let cur = lo
+        while cur <= hi {
+            let bit = if allow_sunday_seven && cur == 7u64 { 0u64 } else { cur }
+            mask = mask | (1u64 << bit)
+            cur += step
+        }
+
+        match comma_pos {
+            .Some(idx) => {
+                pos = idx + 1u64
+                if pos == end {
+                    // Trailing comma is invalid.
+                    fail .InvalidNumber
+                }
+            }
+            .None => break
+        }
+    }
+
+    if mask == 0u64 {
+        fail .OutOfRange
+    }
+    mask
+}
+
+/// Parses a 5-field UTC cron expression (`minute hour dom month dow`) or shorthand alias
+/// (`@every_minute`, `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly`,
+/// `@annually`) with zero heap allocations.
+pub fn Schedule.parse(expr: str) -> Schedule fails { Error } {
+    let n = expr.len()
+    let start: u64 = 0
+    while start < n && is_ascii_ws(expr.byte(start)) {
+        start += 1u64
+    }
+    let end = n
+    while end > start && is_ascii_ws(expr.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if start == end {
+        fail .Empty
+    }
+
+    let trimmed = expr[start..end]
+    if trimmed == "@every_minute" {
+        return Schedule {
+            minutes: ALL_MINUTES_MASK,
+            hours: ALL_HOURS_MASK,
+            days_of_month: ALL_DOM_MASK,
+            months: ALL_MONTHS_MASK,
+            days_of_week: ALL_DOW_MASK,
+        }
+    }
+    if trimmed == "@hourly" {
+        return Schedule {
+            minutes: 1u64,
+            hours: ALL_HOURS_MASK,
+            days_of_month: ALL_DOM_MASK,
+            months: ALL_MONTHS_MASK,
+            days_of_week: ALL_DOW_MASK,
+        }
+    }
+    if trimmed == "@daily" || trimmed == "@midnight" {
+        return Schedule {
+            minutes: 1u64,
+            hours: 1u32,
+            days_of_month: ALL_DOM_MASK,
+            months: ALL_MONTHS_MASK,
+            days_of_week: ALL_DOW_MASK,
+        }
+    }
+    if trimmed == "@weekly" {
+        return Schedule {
+            minutes: 1u64,
+            hours: 1u32,
+            days_of_month: ALL_DOM_MASK,
+            months: ALL_MONTHS_MASK,
+            days_of_week: 1u8,
+        }
+    }
+    if trimmed == "@monthly" {
+        return Schedule {
+            minutes: 1u64,
+            hours: 1u32,
+            days_of_month: 1u32 << 1u32,
+            months: ALL_MONTHS_MASK,
+            days_of_week: ALL_DOW_MASK,
+        }
+    }
+    if trimmed == "@yearly" || trimmed == "@annually" {
+        return Schedule {
+            minutes: 1u64,
+            hours: 1u32,
+            days_of_month: 1u32 << 1u32,
+            months: 1u16 << 1u16,
+            days_of_week: ALL_DOW_MASK,
+        }
+    }
+
+    // Scan exactly 5 whitespace-separated field spans without allocating.
+    let f_starts: [u64; 5] = [0, 0, 0, 0, 0]
+    let f_ends: [u64; 5] = [0, 0, 0, 0, 0]
+    let count: u64 = 0
+    let p = start
+
+    while p < end {
+        while p < end && is_ascii_ws(expr.byte(p)) {
+            p += 1u64
+        }
+        if p >= end {
+            break
+        }
+        let fs = p
+        while p < end && !is_ascii_ws(expr.byte(p)) {
+            p += 1u64
+        }
+        if count >= 5u64 {
+            fail .InvalidFieldCount
+        }
+        f_starts[count] = fs
+        f_ends[count] = p
+        count += 1u64
+    }
+
+    if count != 5u64 {
+        fail .InvalidFieldCount
+    }
+
+    let min_mask = parse_cron_field(expr, f_starts[0], f_ends[0], 0u64, 59u64, false)?
+    let hour_mask = parse_cron_field(expr, f_starts[1], f_ends[1], 0u64, 23u64, false)?
+    let dom_mask = parse_cron_field(expr, f_starts[2], f_ends[2], 1u64, 31u64, false)?
+    let month_mask = parse_cron_field(expr, f_starts[3], f_ends[3], 1u64, 12u64, false)?
+    let dow_mask = parse_cron_field(expr, f_starts[4], f_ends[4], 0u64, 6u64, true)?
+
+    Schedule {
+        minutes: min_mask,
+        hours: hour_mask.to_u32(),
+        days_of_month: dom_mask.to_u32(),
+        months: month_mask.to_u16(),
+        days_of_week: dow_mask.to_u8(),
+    }
+}
+
+priv fn weekday_to_cron_dow(w: std.time.Weekday) -> u8 {
+    match w {
+        .Sun => 0u8
+        .Mon => 1u8
+        .Tue => 2u8
+        .Wed => 3u8
+        .Thu => 4u8
+        .Fri => 5u8
+        .Sat => 6u8
+    }
+}
+
+priv fn matches_day(schedule: Schedule, day_of_epoch: i64) -> bool {
+    if day_of_epoch < std.time.CIVIL_MIN_DAY || day_of_epoch > std.time.CIVIL_MAX_DAY {
+        return false
+    }
+    let d = std.time.civil_from_days(day_of_epoch)
+    let m_bit = 1u16 << d.month.to_u16()
+    if (schedule.months & m_bit) == 0u16 {
+        return false
+    }
+    let dom_bit = 1u32 << d.day.to_u32()
+    let dow_bit = 1u8 << weekday_to_cron_dow(std.time.weekday(d))
+
+    let dom_restricted = schedule.days_of_month != ALL_DOM_MASK
+    let dow_restricted = schedule.days_of_week != ALL_DOW_MASK
+
+    let dom_hit = (schedule.days_of_month & dom_bit) != 0u32
+    let dow_hit = (schedule.days_of_week & dow_bit) != 0u8
+
+    if dom_restricted && dow_restricted {
+        dom_hit || dow_hit
+    } else {
+        dom_hit && dow_hit
+    }
+}
+
+/// Returns `true` iff the UTC minute corresponding to `epoch_secs` matches `schedule`.
+///
+/// Pure integer UTC calendar evaluation with zero heap allocations.
+pub fn Schedule.matches_epoch_secs(schedule: Schedule, epoch_secs: u64) -> bool {
+    let day = (epoch_secs / SECS_PER_DAY).to_i64()
+    if !matches_day(schedule, day) {
+        return false
+    }
+    let rem = epoch_secs % SECS_PER_DAY
+    let hour = (rem / SECS_PER_HOUR).to_u32()
+    if (schedule.hours & (1u32 << hour)) == 0u32 {
+        return false
+    }
+    let minute = (rem % SECS_PER_HOUR) / SECS_PER_MINUTE
+    (schedule.minutes & (1u64 << minute)) != 0u64
+}
+
+/// Computes the next UTC minute boundary strictly after `after_epoch_secs` that matches
+/// `schedule`, bounded to 4 years (plus leap margin). Returns `.None` if no tick exists within
+/// the horizon.
+///
+/// Fast-forwards by day and hour when those fields do not match, performing zero heap allocations.
+pub fn Schedule.next_after(schedule: Schedule, after_epoch_secs: u64) -> Option<u64> {
+    let next_min_idx = (after_epoch_secs / SECS_PER_MINUTE) + 1u64
+    let cur = next_min_idx * SECS_PER_MINUTE
+    let max_span = MAX_SEARCH_DAYS * SECS_PER_DAY
+    let limit = if std.u64.MAX - cur < max_span { std.u64.MAX } else { cur + max_span }
+
+    while cur <= limit {
+        let day = (cur / SECS_PER_DAY).to_i64()
+        if !matches_day(schedule, day) {
+            let next_day = ((cur / SECS_PER_DAY) + 1u64) * SECS_PER_DAY
+            if next_day <= cur || next_day > limit {
+                return .None
+            }
+            cur = next_day
+            continue
+        }
+
+        let rem = cur % SECS_PER_DAY
+        let hour = (rem / SECS_PER_HOUR).to_u32()
+        if (schedule.hours & (1u32 << hour)) == 0u32 {
+            let next_hour = ((cur / SECS_PER_HOUR) + 1u64) * SECS_PER_HOUR
+            if next_hour <= cur || next_hour > limit {
+                return .None
+            }
+            cur = next_hour
+            continue
+        }
+
+        let minute = (rem % SECS_PER_HOUR) / SECS_PER_MINUTE
+        if (schedule.minutes & (1u64 << minute)) != 0u64 {
+            return .Some(cur)
+        }
+
+        if std.u64.MAX - cur < SECS_PER_MINUTE {
+            return .None
+        }
+        cur += SECS_PER_MINUTE
+    }
+
+    .None
+}
+
+/// Computes the most recent UTC minute boundary at or before `at_or_before_secs` that matches
+/// `schedule`, bounded to 4 years (plus leap margin) and never below `0`.
+///
+/// Performs zero heap allocations.
+pub fn Schedule.prev_at_or_before(schedule: Schedule, at_or_before_secs: u64) -> Option<u64> {
+    let cur = (at_or_before_secs / SECS_PER_MINUTE) * SECS_PER_MINUTE
+    let max_span = MAX_SEARCH_DAYS * SECS_PER_DAY
+    let floor = if cur > max_span { cur - max_span } else { 0u64 }
+
+    while true {
+        let day = (cur / SECS_PER_DAY).to_i64()
+        if !matches_day(schedule, day) {
+            let day_start = (cur / SECS_PER_DAY) * SECS_PER_DAY
+            if day_start == 0u64 || day_start <= floor {
+                return .None
+            }
+            cur = day_start - SECS_PER_MINUTE
+            continue
+        }
+
+        let rem = cur % SECS_PER_DAY
+        let hour = (rem / SECS_PER_HOUR).to_u32()
+        if (schedule.hours & (1u32 << hour)) == 0u32 {
+            let hour_start = (cur / SECS_PER_HOUR) * SECS_PER_HOUR
+            if hour_start == 0u64 || hour_start <= floor {
+                return .None
+            }
+            cur = hour_start - SECS_PER_MINUTE
+            continue
+        }
+
+        let minute = (rem % SECS_PER_HOUR) / SECS_PER_MINUTE
+        if (schedule.minutes & (1u64 << minute)) != 0u64 {
+            return .Some(cur)
+        }
+
+        if cur == 0u64 || cur <= floor {
+            return .None
+        }
+        cur -= SECS_PER_MINUTE
+    }
+
+    .None
+}

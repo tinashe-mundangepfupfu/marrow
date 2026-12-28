@@ -1,0 +1,242 @@
+namespace marrow.ctrl
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const MAX_JITTER_BPS: u64 = 5000u64
+priv const MAX_BUCKET_BURST: u64 = 1_000_000_000u64
+priv const DEFAULT_JITTER_SEED: u64 = 0x517cc1b727220a95u64
+
+/// Configuration for exponential backoff with deterministic SplitMix64 jitter.
+@derive(std.Eq, std.Show, Copy)
+pub struct BackoffConfig {
+    /// Initial delay used for attempt `1` (doubles on each subsequent attempt).
+    pub base_delay: std.time.Duration = std.time.millis(5),
+    /// Upper bound saturating exponential growth and jitter.
+    pub max_delay: std.time.Duration = std.time.seconds(1000),
+    /// Symmetric jitter magnitude in basis points (`0..=5000`, where `1000` is `+/- 10%`).
+    pub jitter_bps: u64 = 1000,
+    /// Deterministic PRNG seed for reproducible jitter under `caps: []`.
+    pub jitter_seed: u64 = DEFAULT_JITTER_SEED,
+}
+
+impl std.Default for BackoffConfig {
+    fn default() -> BackoffConfig {
+        BackoffConfig {
+            base_delay: std.time.millis(5),
+            max_delay: std.time.seconds(1000),
+            jitter_bps: 1000,
+            jitter_seed: DEFAULT_JITTER_SEED,
+        }
+    }
+}
+
+/// Constructs a `BackoffConfig` with `base_delay`, `max_delay`, and default `+/- 10%` jitter.
+pub fn BackoffConfig.new(base_delay: std.time.Duration, max_delay: std.time.Duration) -> BackoffConfig {
+    BackoffConfig {
+        base_delay: base_delay,
+        max_delay: max_delay,
+        jitter_bps: 1000,
+        jitter_seed: DEFAULT_JITTER_SEED,
+    }
+}
+
+/// Sets `jitter_bps` (clamped at compute time to `0..=5000`) and `jitter_seed` on `config`.
+pub fn BackoffConfig.with_jitter(move config: BackoffConfig, bps: u64, seed: u64) -> BackoffConfig {
+    config.jitter_bps = bps
+    config.jitter_seed = seed
+    config
+}
+
+/// Combined per-key exponential backoff and global token-bucket rate-limiter configuration.
+@derive(std.Eq, std.Show, Copy)
+pub struct RateLimiterConfig {
+    /// Per-key exponential backoff settings.
+    pub backoff: BackoffConfig = BackoffConfig {},
+    /// Sustained refill rate in tokens per second (`0` disables token-bucket throttling).
+    pub bucket_qps: u64 = 10,
+    /// Maximum burst tokens available in the token bucket (`0` disables token-bucket throttling).
+    pub bucket_burst: u64 = 100,
+}
+
+impl std.Default for RateLimiterConfig {
+    fn default() -> RateLimiterConfig {
+        RateLimiterConfig {
+            backoff: std.Default.default(),
+            bucket_qps: 10,
+            bucket_burst: 100,
+        }
+    }
+}
+
+/// Constructs a `RateLimiterConfig` with explicit backoff and token-bucket limits.
+pub fn RateLimiterConfig.new(
+    backoff: BackoffConfig,
+    bucket_qps: u64,
+    bucket_burst: u64,
+) -> RateLimiterConfig {
+    RateLimiterConfig {
+        backoff: backoff,
+        bucket_qps: bucket_qps,
+        bucket_burst: bucket_burst,
+    }
+}
+
+/// Returns a deterministic zero-jitter configuration suitable for fast unit tests.
+pub fn RateLimiterConfig.fast_for_tests() -> RateLimiterConfig {
+    RateLimiterConfig {
+        backoff: BackoffConfig {
+            base_delay: std.time.millis(10),
+            max_delay: std.time.seconds(1),
+            jitter_bps: 0,
+            jitter_seed: DEFAULT_JITTER_SEED,
+        },
+        bucket_qps: 0,
+        bucket_burst: 0,
+    }
+}
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z0 = x + 0x9e3779b97f4a7c15u64
+    let z1 = (z0 ^ (z0 >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31)
+}
+
+priv fn duration_to_u64_ns(d: std.time.Duration) -> u64 {
+    if d.ns <= 0 { 0u64 } else { d.ns.to_u64() }
+}
+
+/// Computes the overflow-safe exponential backoff duration for `attempt` (`1`-indexed) with
+/// deterministic SplitMix64 jitter bounded by `+/- jitter_bps` and capped at `config.max_delay`.
+pub fn compute_backoff(config: BackoffConfig, attempt: u64, step_nonce: u64) -> std.time.Duration {
+    let base_ns = duration_to_u64_ns(config.base_delay)
+    let max_ns = duration_to_u64_ns(config.max_delay)
+    if base_ns == 0 || max_ns == 0 {
+        return std.time.nanos(0)
+    }
+
+    let raw_ns = if base_ns >= max_ns {
+        max_ns
+    } else {
+        let shift = if attempt > 0 { attempt - 1 } else { 0 }
+        let clamped_shift = std.num.min<u64>(shift, 62u64)
+        let cur = base_ns
+        let half_max = max_ns / 2u64
+        for _ in 0..clamped_shift {
+            if cur >= half_max {
+                cur = max_ns
+                break
+            }
+            cur = cur * 2u64
+        }
+        std.num.min<u64>(cur, max_ns)
+    }
+
+    if config.jitter_bps == 0 {
+        return std.time.nanos(raw_ns)
+    }
+
+    let bps = std.num.min<u64>(config.jitter_bps, MAX_JITTER_BPS)
+    let spread = (raw_ns / 10000u64) * bps + ((raw_ns % 10000u64) * bps) / 10000u64
+    if spread == 0 {
+        return std.time.nanos(raw_ns)
+    }
+
+    let h0 = splitmix64(config.jitter_seed ^ attempt)
+    let h = splitmix64(h0 ^ step_nonce)
+    let window = spread * 2u64 + 1u64
+    let offset = h % window
+    let jittered = if offset >= spread {
+        let delta = offset - spread
+        if delta >= max_ns - raw_ns { max_ns } else { raw_ns + delta }
+    } else {
+        let delta = spread - offset
+        if delta >= raw_ns { 0u64 } else { raw_ns - delta }
+    }
+    std.time.nanos(std.num.min<u64>(jittered, max_ns))
+}
+
+/// Pure nanosecond-resolution token bucket supporting deterministic virtual clocks (`SimClock`
+/// and `std.sys.Clock.Test`) with zero floating-point arithmetic.
+@derive(std.Eq, std.Show, Copy)
+pub struct TokenBucket {
+    priv qps: u64,
+    priv burst: u64,
+    priv tokens_units: u64,
+    priv last_ns: u64,
+    priv initialized: bool,
+}
+
+/// Constructs a `TokenBucket` refilling at `qps` tokens/second with maximum `burst` capacity.
+/// Setting either `qps == 0` or `burst == 0` disables throttling (all reservations return `0ns`).
+pub fn TokenBucket.new(qps: u64, burst: u64) -> TokenBucket {
+    let eff_burst = std.num.min<u64>(burst, MAX_BUCKET_BURST)
+    TokenBucket {
+        qps: qps,
+        burst: eff_burst,
+        tokens_units: eff_burst * NS_PER_SEC,
+        last_ns: 0,
+        initialized: false,
+    }
+}
+
+/// Returns `true` when throttling is enabled (`qps > 0 && burst > 0`).
+pub fn TokenBucket.is_enabled(b: TokenBucket) -> bool {
+    b.qps > 0 && b.burst > 0
+}
+
+/// Reserves one token at virtual or monotonic timestamp `now_ns`, returning the delay the caller
+/// must wait before executing (`0ns` if a burst token is immediately available).
+pub fn TokenBucket.reserve_at(mut b: TokenBucket, now_ns: u64) -> std.time.Duration {
+    if b.qps == 0 || b.burst == 0 {
+        return std.time.nanos(0)
+    }
+    let cap_units = b.burst * NS_PER_SEC
+    if !b.initialized {
+        b.last_ns = now_ns
+        b.tokens_units = cap_units
+        b.initialized = true
+    }
+
+    if now_ns > b.last_ns {
+        let dt = now_ns - b.last_ns
+        let missing = cap_units - b.tokens_units
+        if missing > 0 {
+            let max_dt_to_fill = (missing + b.qps - 1u64) / b.qps
+            if dt >= max_dt_to_fill {
+                b.tokens_units = cap_units
+            } else {
+                b.tokens_units = std.num.min<u64>(cap_units, b.tokens_units + dt * b.qps)
+            }
+        }
+        b.last_ns = now_ns
+    }
+
+    if b.tokens_units >= NS_PER_SEC {
+        b.tokens_units = b.tokens_units - NS_PER_SEC
+        let wait_ns = if b.last_ns > now_ns { b.last_ns - now_ns } else { 0u64 }
+        return std.time.nanos(wait_ns)
+    }
+
+    let deficit = NS_PER_SEC - b.tokens_units
+    let step_ns = (deficit + b.qps - 1u64) / b.qps
+    b.tokens_units = 0
+    let max_u64 = std.u64.MAX
+    let reserved_at = if step_ns > max_u64 - b.last_ns { max_u64 } else { b.last_ns + step_ns }
+    b.last_ns = reserved_at
+    let total_wait = if reserved_at > now_ns { reserved_at - now_ns } else { 0u64 }
+    let clamped = std.num.min<u64>(total_wait, std.i64.MAX.to_u64())
+    std.time.nanos(clamped)
+}
+
+/// Reserves one token using the ambient `std.sys.Clock`.
+pub fn TokenBucket.reserve(mut b: TokenBucket) -> std.time.Duration needs { std.sys.Clock } {
+    b.reserve_at(std.sys.Clock.now())
+}
+
+/// Resets the bucket back to full burst capacity at `now_ns`.
+pub fn TokenBucket.reset_at(mut b: TokenBucket, now_ns: u64) {
+    b.tokens_units = b.burst * NS_PER_SEC
+    b.last_ns = now_ns
+    b.initialized = true
+}

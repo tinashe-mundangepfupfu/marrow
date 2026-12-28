@@ -1,0 +1,519 @@
+namespace marrow.schema
+
+priv struct JsonObjectEntry {
+    priv key: str,
+    priv raw_val: str,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(a: str, lower_lit: str) -> bool {
+    if a.len() != lower_lit.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != lower_lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_yaml_reserved_word(s: str) -> bool {
+    ascii_eq_ignore_case(s, "null")
+        || ascii_eq_ignore_case(s, "true")
+        || ascii_eq_ignore_case(s, "false")
+        || ascii_eq_ignore_case(s, "yes")
+        || ascii_eq_ignore_case(s, "no")
+        || ascii_eq_ignore_case(s, "on")
+        || ascii_eq_ignore_case(s, "off")
+        || ascii_eq_ignore_case(s, "y")
+        || ascii_eq_ignore_case(s, "n")
+        || ascii_eq_ignore_case(s, ".nan")
+        || ascii_eq_ignore_case(s, ".inf")
+        || ascii_eq_ignore_case(s, "+.inf")
+        || ascii_eq_ignore_case(s, "-.inf")
+        || s == "~"
+        || s == "="
+        || s == "---"
+        || s == "..."
+}
+
+priv fn is_numeric_or_date_byte(b: u8) -> bool {
+    is_ascii_digit(b)
+        || (b >= 'a' && b <= 'f')
+        || (b >= 'A' && b <= 'F')
+        || b == 'x'
+        || b == 'X'
+        || b == 'o'
+        || b == 'O'
+        || b == '_'
+        || b == '.'
+        || b == ':'
+        || b == '+'
+        || b == '-'
+        || b == 'T'
+        || b == 't'
+        || b == 'Z'
+        || b == 'z'
+}
+
+priv fn looks_numeric_or_date(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    let starts_num = is_ascii_digit(first)
+        || ((first == '+' || first == '-') && s.len() > 1 && (is_ascii_digit(s.byte(1)) || s.byte(1) == '.'))
+        || (first == '.' && s.len() > 1 && is_ascii_digit(s.byte(1)))
+    if !starts_num {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_numeric_or_date_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_yaml_leading_indicator(b: u8) -> bool {
+    b == '-'
+        || b == '?'
+        || b == ':'
+        || b == ','
+        || b == '['
+        || b == ']'
+        || b == '{'
+        || b == '}'
+        || b == '#'
+        || b == '&'
+        || b == '*'
+        || b == '!'
+        || b == '|'
+        || b == '>'
+        || b == '\''
+        || b == '"'
+        || b == '%'
+        || b == '@'
+        || b == '`'
+        || b == '\\'
+        || b == '+'
+}
+
+priv fn is_yaml_special_anywhere(b: u8) -> bool {
+    b == '"'
+        || b == '\''
+        || b == '\\'
+        || b == '#'
+        || b == '{'
+        || b == '}'
+        || b == '['
+        || b == ']'
+        || b == ','
+        || b == '&'
+        || b == '*'
+        || b == '!'
+        || b == '|'
+        || b == '>'
+        || b == '%'
+        || b == '@'
+        || b == '`'
+}
+
+priv fn needs_yaml_quotes(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first <= ' ' || last <= ' ' {
+        return true
+    }
+    if is_yaml_leading_indicator(first) {
+        return true
+    }
+    if is_yaml_reserved_word(s) || looks_numeric_or_date(s) {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+        if is_yaml_special_anywhere(b) {
+            return true
+        }
+        if b == ':' && (i + 1 == s.len() || s.byte(i + 1) == ' ' || s.byte(i + 1) == '\t') {
+            return true
+        }
+        if b == '?' && (i + 1 == s.len() || s.byte(i + 1) == ' ' || s.byte(i + 1) == '\t') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn write_yaml_double_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0 {
+            out.push_str("\\0")
+        } else if b < 0x20 || b == 0x7f {
+            out.push_str("\\x")
+            out.push_byte(hex_nibble((b >> 4) & 0x0f))
+            out.push_byte(hex_nibble(b & 0x0f))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_yaml_str(mut out: std.bytes.Bytes, s: str) {
+    if needs_yaml_quotes(s) {
+        write_yaml_double_quoted(mut out, s)
+    } else {
+        out.push_str(s)
+    }
+}
+
+priv fn write_indent(mut out: std.bytes.Bytes, indent: u64) {
+    for _ in 0..indent {
+        out.push_byte(' ')
+    }
+}
+
+priv fn write_yaml_kv_str(mut out: std.bytes.Bytes, indent: u64, key: str, val: str) {
+    write_indent(mut out, indent)
+    write_yaml_str(mut out, key)
+    out.push_str(": ")
+    write_yaml_str(mut out, val)
+    out.push_byte('\n')
+}
+
+priv fn write_yaml_kv_bool(mut out: std.bytes.Bytes, indent: u64, key: str, val: bool) {
+    write_indent(mut out, indent)
+    write_yaml_str(mut out, key)
+    if val {
+        out.push_str(": true\n")
+    } else {
+        out.push_str(": false\n")
+    }
+}
+
+priv fn write_yaml_kv_i64(mut out: std.bytes.Bytes, indent: u64, key: str, val: i64) {
+    write_indent(mut out, indent)
+    write_yaml_str(mut out, key)
+    out.push_str(": ")
+    out.push_i64(val)
+    out.push_byte('\n')
+}
+
+priv fn write_yaml_kv_u64(mut out: std.bytes.Bytes, indent: u64, key: str, val: u64) {
+    write_indent(mut out, indent)
+    write_yaml_str(mut out, key)
+    out.push_str(": ")
+    out.push_u64(val)
+    out.push_byte('\n')
+}
+
+priv fn write_yaml_key_header(mut out: std.bytes.Bytes, indent: u64, key: str) {
+    write_indent(mut out, indent)
+    write_yaml_str(mut out, key)
+    out.push_str(":\n")
+}
+
+priv fn write_yaml_str_list(mut out: std.bytes.Bytes, indent: u64, key: str, items: [str]) {
+    if items.len == 0 {
+        return
+    }
+    write_yaml_key_header(mut out, indent, key)
+    for i in 0..items.len {
+        write_indent(mut out, indent + 2)
+        out.push_str("- ")
+        write_yaml_str(mut out, items[i])
+        out.push_byte('\n')
+    }
+}
+
+priv fn write_yaml_string_map(mut out: std.bytes.Bytes, indent: u64, key: str, m: marrow.core.StringMap) {
+    if m.is_empty() {
+        return
+    }
+    write_yaml_key_header(mut out, indent, key)
+    let keys = m.sorted_keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if m.get_view(k) is .Some(v) {
+            write_yaml_kv_str(mut out, indent + 2, k, v)
+        }
+    }
+}
+
+priv fn validate_json_value(raw: str, path: str, hint: str) fails { Error } {
+    if raw.trim().is_empty() {
+        fail Error.new(path, "JSON value must not be empty", hint)
+    }
+    let c = std.json.Cursor.new(raw)
+    c.skip_value() catch {
+        err => fail Error.new(path, "invalid JSON value: ${err.format()}", hint)
+    }
+    if !c.at_end() {
+        fail Error.new(path, "unexpected trailing characters after JSON value", hint)
+    }
+}
+
+priv fn cursor_is_empty_array(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let probe = c
+    let next = probe.next_elem()?
+    next.is_none()
+}
+
+priv fn cursor_is_empty_object(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let probe = c
+    let next = probe.next_field()?
+    next.is_none()
+}
+
+priv fn collect_sorted_json_entries(c: std.json.Cursor, path: str) -> Vec<JsonObjectEntry> fails { Error } {
+    let entries: Vec<JsonObjectEntry> = []
+    let iter = c
+    while true {
+        let f_opt = iter.next_field() catch {
+            err => fail Error.new(path, "invalid JSON object: ${err.format()}", "provide valid JSON")
+        }
+        let .Some(f) = f_opt else { break }
+        let k = f.key_str() catch {
+            err => fail Error.new(path, "invalid JSON object key: ${err.format()}", "provide valid JSON")
+        }
+        let raw_bytes = f.value.raw() catch {
+            err => fail Error.new(path, "invalid JSON field value: ${err.format()}", "provide valid JSON")
+        }
+        let raw_val = std.text.from_utf8_slice(raw_bytes) catch {
+            std.Malformed { .. } => fail Error.new(path, "JSON value is not valid UTF-8", "provide valid UTF-8 JSON")
+        }
+        entries.push(JsonObjectEntry { key: move k, raw_val: move raw_val })
+    }
+    entries.sort_by { a, b =>
+        if a.key < b.key {
+            .Less
+        } else if a.key > b.key {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    entries
+}
+
+priv fn write_json_scalar_or_empty(mut out: std.bytes.Bytes, c: std.json.Cursor, path: str) -> bool fails { Error } {
+    let kind = c.kind() catch {
+        err => fail Error.new(path, "invalid JSON value: ${err.format()}", "provide valid JSON")
+    }
+    match kind {
+        .Null => {
+            out.push_str("null")
+            true
+        }
+        .Bool => {
+            let b = c.as_bool() catch {
+                err => fail Error.new(path, "invalid JSON boolean: ${err.format()}", "provide valid JSON")
+            }
+            if b { out.push_str("true") } else { out.push_str("false") }
+            true
+        }
+        .Number => {
+            let raw_bytes = c.raw() catch {
+                err => fail Error.new(path, "invalid JSON number: ${err.format()}", "provide valid JSON")
+            }
+            out.push_bytes(raw_bytes)
+            true
+        }
+        .Str => {
+            let s = c.as_str() catch {
+                err => fail Error.new(path, "invalid JSON string: ${err.format()}", "provide valid JSON")
+            }
+            write_yaml_str(mut out, s)
+            true
+        }
+        .Array => {
+            let empty = cursor_is_empty_array(c) catch {
+                err => fail Error.new(path, "invalid JSON array: ${err.format()}", "provide valid JSON")
+            }
+            if empty {
+                out.push_str("[]")
+                true
+            } else {
+                false
+            }
+        }
+        .Object => {
+            let empty = cursor_is_empty_object(c) catch {
+                err => fail Error.new(path, "invalid JSON object: ${err.format()}", "provide valid JSON")
+            }
+            if empty {
+                out.push_str("{}")
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn write_json_block_body(mut out: std.bytes.Bytes, c: std.json.Cursor, indent: u64, path: str, depth: u64) fails { Error } {
+    if depth > MAX_SCHEMA_DEPTH {
+        fail Error.new(path, "JSON value nesting exceeds MAX_SCHEMA_DEPTH (64)", "simplify nested default or enum JSON values")
+    }
+    let kind = c.kind() catch {
+        err => fail Error.new(path, "invalid JSON value: ${err.format()}", "provide valid JSON")
+    }
+    match kind {
+        .Array => {
+            let iter = c
+            while true {
+                let elem_opt = iter.next_elem() catch {
+                    err => fail Error.new(path, "invalid JSON array element: ${err.format()}", "provide valid JSON")
+                }
+                let .Some(elem) = elem_opt else { break }
+                write_json_seq_item(mut out, elem, indent, path, depth + 1)?
+            }
+        }
+        .Object => {
+            let entries = collect_sorted_json_entries(c, path)?
+            for i in 0..entries.len() {
+                write_json_kv_yaml(mut out, indent, entries[i].key, entries[i].raw_val, path, depth + 1)?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn write_json_seq_item(mut out: std.bytes.Bytes, c: std.json.Cursor, indent: u64, path: str, depth: u64) fails { Error } {
+    if depth > MAX_SCHEMA_DEPTH {
+        fail Error.new(path, "JSON value nesting exceeds MAX_SCHEMA_DEPTH (64)", "simplify nested default or enum JSON values")
+    }
+    let kind = c.kind() catch {
+        err => fail Error.new(path, "invalid JSON value: ${err.format()}", "provide valid JSON")
+    }
+    let is_inline = match kind {
+        .Null => true
+        .Bool => true
+        .Number => true
+        .Str => true
+        .Array => cursor_is_empty_array(c) catch {
+            err => fail Error.new(path, "invalid JSON array: ${err.format()}", "provide valid JSON")
+        }
+        .Object => cursor_is_empty_object(c) catch {
+            err => fail Error.new(path, "invalid JSON object: ${err.format()}", "provide valid JSON")
+        }
+    }
+    write_indent(mut out, indent)
+    if is_inline {
+        out.push_str("- ")
+        let _ = write_json_scalar_or_empty(mut out, c, path)?
+        out.push_byte('\n')
+        return
+    }
+    match kind {
+        .Object => {
+            out.push_str("- ")
+            let entries = collect_sorted_json_entries(c, path)?
+            for i in 0..entries.len() {
+                let k = entries[i].key
+                let rv = entries[i].raw_val
+                if i == 0 {
+                    write_yaml_str(mut out, k)
+                    let vc = std.json.Cursor.new(rv)
+                    out.push_byte(':')
+                    if write_json_scalar_or_empty_after_colon(mut out, vc, path)? {
+                        out.push_byte('\n')
+                    } else {
+                        out.push_byte('\n')
+                        write_json_block_body(mut out, vc, indent + 4, path, depth + 1)?
+                    }
+                } else {
+                    write_json_kv_yaml(mut out, indent + 2, k, rv, path, depth + 1)?
+                }
+            }
+        }
+        .Array => {
+            out.push_str("-\n")
+            write_json_block_body(mut out, c, indent + 2, path, depth + 1)?
+        }
+        _ => {}
+    }
+}
+
+priv fn write_json_scalar_or_empty_after_colon(mut out: std.bytes.Bytes, c: std.json.Cursor, path: str) -> bool fails { Error } {
+    let kind = c.kind() catch {
+        err => fail Error.new(path, "invalid JSON value: ${err.format()}", "provide valid JSON")
+    }
+    let is_inline = match kind {
+        .Null => true
+        .Bool => true
+        .Number => true
+        .Str => true
+        .Array => cursor_is_empty_array(c) catch {
+            err => fail Error.new(path, "invalid JSON array: ${err.format()}", "provide valid JSON")
+        }
+        .Object => cursor_is_empty_object(c) catch {
+            err => fail Error.new(path, "invalid JSON object: ${err.format()}", "provide valid JSON")
+        }
+    }
+    if !is_inline {
+        return false
+    }
+    out.push_byte(' ')
+    let _ = write_json_scalar_or_empty(mut out, c, path)?
+    true
+}
+
+priv fn write_json_kv_yaml(mut out: std.bytes.Bytes, indent: u64, key: str, raw_json: str, path: str, depth: u64) fails { Error } {
+    if depth > MAX_SCHEMA_DEPTH {
+        fail Error.new(path, "JSON value nesting exceeds MAX_SCHEMA_DEPTH (64)", "simplify nested default or enum JSON values")
+    }
+    write_indent(mut out, indent)
+    write_yaml_str(mut out, key)
+    out.push_byte(':')
+    let c = std.json.Cursor.new(raw_json)
+    if write_json_scalar_or_empty_after_colon(mut out, c, path)? {
+        out.push_byte('\n')
+    } else {
+        out.push_byte('\n')
+        write_json_block_body(mut out, c, indent + 2, path, depth + 1)?
+    }
+}
+
+priv fn write_json_enum_yaml(mut out: std.bytes.Bytes, indent: u64, key: str, raw_items: [str], path: str) fails { Error } {
+    if raw_items.len == 0 {
+        return
+    }
+    write_yaml_key_header(mut out, indent, key)
+    for i in 0..raw_items.len {
+        let c = std.json.Cursor.new(raw_items[i])
+        write_json_seq_item(mut out, c, indent + 2, path, 0)?
+    }
+}

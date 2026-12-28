@@ -1,0 +1,515 @@
+namespace marrow.ctrl
+
+priv struct PerCrRequeueState {
+    counts: Map<str, u64>,
+    completed_order: Vec<str>,
+}
+
+priv struct PerCrTracker {
+    state: std.sync.Shared<std.sync.Mutex<PerCrRequeueState>>,
+}
+
+priv fn per_cr_tracker_new() -> PerCrTracker {
+    PerCrTracker {
+        state: std.sync.Shared.new_mutex<PerCrRequeueState>(PerCrRequeueState {
+            counts: Map.new<str, u64>(),
+            completed_order: [],
+        }),
+    }
+}
+
+priv fn per_cr_tracker_close(move t: PerCrTracker) {
+    let PerCrTracker { state } = move t
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer PerCrRequeueHandler(tracker: PerCrTracker): ReconcileHandler {
+    fn finalizer_name() -> Option<str> { .None }
+
+    fn apply_raw(obj_json: str, _now_rfc3339: str) -> RawApplyResult fails { Error } {
+        let w = std.json.decode<TestWidget>(obj_json) catch {
+            err => fail Error.decode("PerCrRequeueHandler", err.format())
+        }
+        let name = w.metadata.name.clone()
+        let call_num = tracker.state.with_mutex { mut st =>
+            let n = (st.counts.lookup(name) ?? 0u64) + 1u64
+            st.counts.insert(name.clone(), n)
+            if n >= 2u64 {
+                st.completed_order.push(name.clone())
+            }
+            n
+        }
+        let outcome: marrow.core.ReconcileOutcome = if call_num == 1u64 {
+            if name == "slow-cr" {
+                .RequeueAfter(std.time.millis(40))
+            } else {
+                .RequeueAfter(std.time.millis(5))
+            }
+        } else {
+            .Done
+        }
+        RawApplyResult { outcome: outcome, updated_status_json: .None }
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { Error } {
+        .Cleaned
+    }
+}
+
+test "IMP-01 Informer.sync_once populates RawCache and ApiCached serves get and list with zero upstream reads" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let _ = cluster.seed<TestWidget>("ns1", make_widget("ns1", "b", "img:1", 1))?
+        let _ = cluster.seed<TestWidget>("ns1", make_widget("ns1", "a", "img:2", 1))?
+        let _ = cluster.seed<TestWidget>("ns2", make_widget("ns2", "c", "img:3", 1))?
+
+        let raw_cache = RawCache.new()
+        defer RawCache.close(move raw_cache)
+
+        let store = Store.new<TestWidget>()
+        let inf = Informer.new<TestWidget>(ReflectorConfig.new(), move store)
+            .with_raw_cache(raw_cache.share())
+        defer Informer.close(move inf)
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let synced = inf.sync_once()?
+            assert synced == 3
+        }
+
+        assert raw_cache.is_synced(gvr, "")
+        assert raw_cache.is_synced(gvr, "ns1")
+        assert raw_cache.is_synced(gvr, "ns2")
+        assert raw_cache.len(gvr) == 3
+
+        cluster.reset_counters()
+        raw_cache.reset_stats()
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiCached(raw_cache),
+        } {
+            let got_a = marrow.kube.get<TestWidget>("ns1", "a")?
+            assert got_a.metadata.name == "a"
+            assert got_a.spec.image == "img:2"
+
+            // Missing item in synced scope returns 404 from cache with 0 upstream API calls
+            let missing_res = try marrow.kube.get<TestWidget>("ns1", "does-not-exist")
+            let .Err(nf_err) = missing_res else { assert false; return }
+            assert nf_err.is_not_found()
+
+            // Unfiltered cluster-wide list served in deterministic sorted order
+            let all = marrow.kube.list<TestWidget>("", marrow.kube.ListOptions.new())?
+            assert all.items.len() == 3
+            assert all.items[0].metadata.ns == "ns1"
+            assert all.items[0].metadata.name == "a"
+            assert all.items[1].metadata.ns == "ns1"
+            assert all.items[1].metadata.name == "b"
+            assert all.items[2].metadata.ns == "ns2"
+            assert all.items[2].metadata.name == "c"
+            assert !all.metadata.resource_version.is_empty()
+
+            // Unfiltered namespaced list served from cluster-synced cache
+            let ns1_list = marrow.kube.list<TestWidget>("ns1", marrow.kube.ListOptions.new())?
+            assert ns1_list.items.len() == 2
+            assert ns1_list.items[0].metadata.name == "a"
+            assert ns1_list.items[1].metadata.name == "b"
+        }
+
+        assert cluster.read_count() == 0
+        assert raw_cache.hits() == 4
+        assert raw_cache.misses() == 0
+
+        raw_cache.reset_stats()
+        assert raw_cache.hits() == 0
+        assert raw_cache.misses() == 0
+    }
+}
+
+test "IMP-01 ApiCached write-through consistency for create, update, patch_status, and delete with/without finalizers" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let raw_cache = RawCache.new()
+        defer RawCache.close(move raw_cache)
+
+        let store = Store.new<TestWidget>()
+        let inf = Informer.new<TestWidget>(ReflectorConfig.new().with_ns("default"), move store)
+            .with_raw_cache(raw_cache.share())
+        defer Informer.close(move inf)
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let synced = inf.sync_once()?
+            assert synced == 0
+        }
+
+        cluster.reset_counters()
+        raw_cache.reset_stats()
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiCached(raw_cache),
+        } {
+            // 1. Create writes through immediately
+            let created = marrow.kube.create<TestWidget>(
+                "default",
+                make_widget("default", "w1", "v1", 1),
+            )?
+            assert created.metadata.name == "w1"
+            let got1 = marrow.kube.get<TestWidget>("default", "w1")?
+            assert got1.spec.image == "v1"
+            assert cluster.read_count() == 0
+
+            // 2. Update writes through immediately
+            let updated_in = got1.clone()
+            updated_in.spec.image = "v2"
+            let _ = marrow.kube.update<TestWidget>(updated_in)?
+            let got2 = marrow.kube.get<TestWidget>("default", "w1")?
+            assert got2.spec.image == "v2"
+            assert cluster.read_count() == 0
+
+            // 3. Patch status writes through immediately
+            let _ = marrow.kube.patch_status<TestWidget>(
+                "default",
+                "w1",
+                .Merge,
+                "{\"status\":{\"readyReplicas\":5,\"observedGeneration\":2}}",
+            )?
+            let got3 = marrow.kube.get<TestWidget>("default", "w1")?
+            assert got3.status.ready_replicas == 5
+            assert cluster.read_count() == 0
+
+            // 4. Delete without finalizers evicts immediately from cache
+            marrow.kube.delete<TestWidget>("default", "w1", marrow.kube.DeleteOptions.new())?
+            let after_del = try marrow.kube.get<TestWidget>("default", "w1")
+            let .Err(del_err) = after_del else { assert false; return }
+            assert del_err.is_not_found()
+            assert cluster.read_count() == 0
+
+            // 5. Delete WITH finalizers retains cached entry until watch update/deletion arrives
+            let w_fin = make_widget("default", "w-fin", "v1", 1)
+            w_fin.metadata = w_fin.metadata.with_finalizer("demo.marrow.io/keep")
+            let _ = marrow.kube.create<TestWidget>("default", w_fin)?
+            marrow.kube.delete<TestWidget>("default", "w-fin", marrow.kube.DeleteOptions.new())?
+
+            // Still present in cache (not prematurely evicted) with 0 upstream reads
+            let still_cached = marrow.kube.get<TestWidget>("default", "w-fin")?
+            assert still_cached.metadata.has_finalizer("demo.marrow.io/keep")
+            assert cluster.read_count() == 0
+        }
+
+        // Now verify real cluster has deletionTimestamp set, and informer watch updates RawCache
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let live = marrow.kube.get<TestWidget>("default", "w-fin")?
+            assert live.metadata.is_deleting()
+            let applied = inf.apply_watch_event(marrow.kube.WatchEvent.Modified(live))
+            assert applied
+        }
+
+        cluster.reset_counters()
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiCached(raw_cache),
+        } {
+            let cached_deleting = marrow.kube.get<TestWidget>("default", "w-fin")?
+            assert cached_deleting.metadata.is_deleting()
+            assert cluster.read_count() == 0
+        }
+    }
+}
+
+test "IMP-01 ApiCached falls back to upstream when unsynced or filtered by selector or limit" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let w1 = make_widget("ns1", "w1", "img:1", 1)
+        w1.metadata.set_label("tier", "frontend")
+        let w2 = make_widget("ns1", "w2", "img:2", 1)
+        w2.metadata.set_label("tier", "backend")
+        let w3 = make_widget("ns2", "w3", "img:3", 1)
+
+        let _ = cluster.seed<TestWidget>("ns1", w1)?
+        let _ = cluster.seed<TestWidget>("ns1", w2)?
+        let _ = cluster.seed<TestWidget>("ns2", w3)?
+
+        let raw_cache = RawCache.new()
+        defer RawCache.close(move raw_cache)
+
+        // 1. Unsynced cache falls through on get and list
+        cluster.reset_counters()
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiCached(raw_cache),
+        } {
+            let got = marrow.kube.get<TestWidget>("ns1", "w1")?
+            assert got.metadata.name == "w1"
+            let all = marrow.kube.list<TestWidget>("ns1", marrow.kube.ListOptions.new())?
+            assert all.items.len() == 2
+        }
+        assert cluster.read_count() == 2
+        assert raw_cache.hits() == 0
+        assert raw_cache.misses() == 2
+
+        // 2. Sync ONLY ns1 -> ns1 hits cache, ns2 and cluster-wide list miss
+        let store = Store.new<TestWidget>()
+        let inf = Informer.new<TestWidget>(ReflectorConfig.new().with_ns("ns1"), move store)
+            .with_raw_cache(raw_cache.share())
+        defer Informer.close(move inf)
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let n = inf.sync_once()?
+            assert n == 2
+        }
+        assert raw_cache.is_synced(gvr, "ns1")
+        assert !raw_cache.is_synced(gvr, "ns2")
+        assert !raw_cache.is_synced(gvr, "")
+
+        cluster.reset_counters()
+        raw_cache.reset_stats()
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiCached(raw_cache),
+        } {
+            // ns1 get -> hit
+            let _ = marrow.kube.get<TestWidget>("ns1", "w1")?
+            assert cluster.read_count() == 0
+
+            // ns2 get -> miss (falls through to upstream)
+            let got_ns2 = marrow.kube.get<TestWidget>("ns2", "w3")?
+            assert got_ns2.metadata.name == "w3"
+            assert cluster.read_count() == 1
+
+            // label selector on synced ns1 -> miss (falls through to upstream)
+            let filtered = marrow.kube.list<TestWidget>(
+                "ns1",
+                marrow.kube.ListOptions.new().with_label_selector("tier=frontend"),
+            )?
+            assert filtered.items.len() == 1
+            assert filtered.items[0].metadata.name == "w1"
+            assert cluster.read_count() == 2
+
+            // paginated limit on synced ns1 -> miss (falls through to upstream)
+            let paged = marrow.kube.list<TestWidget>(
+                "ns1",
+                marrow.kube.ListOptions.new().with_limit(1),
+            )?
+            assert paged.items.len() == 1
+            assert cluster.read_count() == 3
+
+            let _ = marrow.kube.list<TestWidget>(
+                "ns1",
+                marrow.kube.ListOptions.new().with_resource_version("1"),
+            )?
+            assert cluster.read_count() == 4
+        }
+        assert raw_cache.hits() == 1
+        assert raw_cache.misses() == 4
+    }
+}
+
+test "IMP-01 watch Added, Modified, and Deleted events propagate into RawCache via Informer" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let raw_cache = RawCache.new()
+        defer RawCache.close(move raw_cache)
+
+        let store = Store.new<TestWidget>()
+        let inf = Informer.new<TestWidget>(ReflectorConfig.new().with_ns("default"), move store)
+            .with_raw_cache(raw_cache.share())
+        defer Informer.close(move inf)
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let n = inf.sync_once()?
+            assert n == 0
+
+            let w = marrow.kube.watch<TestWidget>(
+                "default",
+                marrow.kube.WatchOptions.from_resource_version(inf.last_rv()),
+            )?
+            defer marrow.kube.WatchHandle.close(move w)
+
+            // Mutate cluster directly (bypassing ApiCached)
+            let created = marrow.kube.create<TestWidget>(
+                "default",
+                make_widget("default", "watched", "v1", 1),
+            )?
+            let stepped1 = inf.watch_step(mut w)?
+            assert stepped1
+
+            let mod_in = created.clone()
+            mod_in.spec.image = "v2"
+            let _ = marrow.kube.update<TestWidget>(mod_in)?
+            let stepped2 = inf.watch_step(mut w)?
+            assert stepped2
+
+            // Check RawCache reflects Modified via ApiCached with 0 upstream reads
+            cluster.reset_counters()
+            provide {
+                marrow.kube.Api.Memory(cluster),
+                ApiCached(raw_cache),
+            } {
+                let got = marrow.kube.get<TestWidget>("default", "watched")?
+                assert got.spec.image == "v2"
+                assert cluster.read_count() == 0
+            }
+
+            // Now delete in cluster and step Deleted event into informer
+            marrow.kube.delete<TestWidget>("default", "watched", marrow.kube.DeleteOptions.new())?
+            let stepped3 = inf.watch_step(mut w)?
+            assert stepped3
+        }
+
+        cluster.reset_counters()
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            ApiCached(raw_cache),
+        } {
+            let after = try marrow.kube.get<TestWidget>("default", "watched")
+            let .Err(err) = after else { assert false; return }
+            assert err.is_not_found()
+            assert cluster.read_count() == 0
+        }
+        assert raw_cache.len(gvr) == 0
+    }
+}
+
+test "IMP-01 Controller.run_workers honors per-CR RequeueAfter delays without dropping delays" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+        if !vm_virtual_clock {
+            return
+        }
+
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "slow-cr", "v1", 1))?
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "fast-cr", "v1", 1))?
+
+        let tracker = per_cr_tracker_new()
+        defer per_cr_tracker_close(move tracker)
+        let metrics = MetricsRegistry.new()
+        defer MetricsRegistry.close(move metrics)
+
+        let cfg = ControllerConfig.new("requeue-ctrl")
+            .with_concurrency(2)
+            .with_queue_config(RateLimiterConfig.fast_for_tests())
+        let ctrl = Controller.new<TestWidget>(cfg).with_metrics(metrics)
+        defer Controller.close(move ctrl)
+
+        ctrl.enqueue(marrow.core.NamespacedName.new("default", "slow-cr"))
+        ctrl.enqueue(marrow.core.NamespacedName.new("default", "fast-cr"))
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            PerCrRequeueHandler(tracker),
+        } {
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+            let cancel_tok = cancel_src.token()
+            scope {
+                let runner = fork {
+                    ctrl.run_workers(cancel_tok)
+                }
+                let slept = (try std.tasks.sleep(std.time.millis(100))).is_ok()
+                cancel_src.cancel()
+                runner.join_ok()
+                assert slept
+            }
+        }
+
+        assert metrics.reconcile_count("requeue-ctrl", "requeue_after") == 2
+        assert metrics.reconcile_count("requeue-ctrl", "ok") == 2
+        tracker.state.with_mutex { mut st =>
+            assert st.completed_order.len() == 2
+            // fast-cr (5ms RequeueAfter) must finish its 2nd pass before slow-cr (40ms RequeueAfter)!
+            assert st.completed_order[0] == "fast-cr"
+            assert st.completed_order[1] == "slow-cr"
+        }
+    }
+}
+
+test "IMP-01 default informer relists upstream after out-of-band changes through ApiCached" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let cache = RawCache.new()
+        defer RawCache.close(move cache)
+        let inf = Informer.new<TestWidget>(ReflectorConfig.new().with_ns("ns"), Store.new<TestWidget>())
+            .with_raw_cache(cache.share())
+        defer Informer.close(move inf)
+
+        provide { marrow.kube.Api.Memory(cluster), ApiCached(cache) } {
+            assert inf.sync_once()? == 0
+            let _ = marrow.kube.create<TestWidget>("other", make_widget("other", "unwatched", "v1", 1))?
+            assert cache.len(gvr) == 0
+            let _ = cluster.seed<TestWidget>("ns", make_widget("ns", "new", "v1", 1))?
+            cluster.reset_counters()
+            assert inf.sync_once()? == 1
+            let got = marrow.kube.get<TestWidget>("ns", "new")?
+            assert got.metadata.name == "new"
+            assert cluster.read_count() == 1
+        }
+    }
+}
+
+test "IMP-01 selector-bound informers never publish a partial scope or mutate shared cache" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let cache = RawCache.new()
+        defer RawCache.close(move cache)
+        let selected = make_widget("ns", "a", "v1", 1)
+        selected.metadata.set_label("tier", "frontend")
+        let _ = cluster.seed<TestWidget>("ns", selected)?
+        let _ = cluster.seed<TestWidget>("ns", make_widget("ns", "b", "v2", 1))?
+        let configs = [
+            ReflectorConfig.new().with_ns("ns").with_label_selector("tier=frontend"),
+            ReflectorConfig.new().with_ns("ns").with_field_selector("metadata.name=a"),
+        ]
+        provide { marrow.kube.Api.Memory(cluster), ApiCached(cache) } {
+            for i in 0..configs.len() {
+                let inf = Informer.new<TestWidget>(configs[i], Store.new<TestWidget>())
+                    .with_raw_cache(cache.share())
+                defer Informer.close(move inf)
+                assert inf.sync_once()? == 1
+                assert inf.has_synced()
+                assert !cache.is_synced(gvr, "ns")
+                let got = marrow.kube.get<TestWidget>("ns", "b")?
+                assert got.metadata.name == "b"
+                assert inf.apply_watch_event(marrow.kube.WatchEvent.Modified(selected.clone()))
+                assert cache.len(gvr) == 0
+            }
+        }
+    }
+}

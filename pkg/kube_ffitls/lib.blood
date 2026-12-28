@@ -1,0 +1,40 @@
+namespace marrow.kube.ffitls
+
+/// Read-only runtime capability reporting metadata about the active native TLS backend.
+pub shareable service NativeTlsInfo {
+    /// Returns the runtime version string reported by the native TLS library.
+    fn backend_version() -> str;
+}
+
+/// Returns the Marrow `kube_ffitls` package version.
+pub fn version() -> str {
+    marrow.kube.version()
+}
+
+/// Returns the underlying native `libcurl` runtime version string (for example
+/// `"libcurl/8.7.1 ..."`).
+pub fn backend_version() -> str needs { NativeTlsInfo } {
+    NativeTlsInfo.backend_version()
+}
+
+/// Constructs an audited native-TLS `FfiTlsConfig` for `cluster` targeting the
+/// `libcurl` OpenSSL/LibreSSL backend (`FfiTlsBackend.OpenSsl`).
+///
+/// Configures `min_tls_version: "1.2"` (enforcing TLS 1.2+ while automatically negotiating
+/// TLS 1.3 whenever supported by both peer and native SSL library, avoiding `CURLE_NOT_BUILT_IN`
+/// on macOS LibreSSL 3.3.6), `alpn_protocols: ["http/1.1"]`, and `verify_hostname: true`
+/// unless `cluster.insecure_skip_tls_verify` is explicitly `true`, in which case hostname
+/// verification is also disabled to match kubeconfig semantics.
+pub fn build_ffitls_config(
+    cluster: marrow.kube.ClusterConfig,
+) -> marrow.kube.http.FfiTlsConfig {
+    let config = marrow.kube.http.FfiTlsConfig.from_cluster(
+        cluster,
+        marrow.kube.http.FfiTlsBackend.OpenSsl,
+    ).with_min_tls_version("1.2")
+    if cluster.insecure_skip_tls_verify {
+        config.with_verify_hostname(false)
+    } else {
+        config
+    }
+}

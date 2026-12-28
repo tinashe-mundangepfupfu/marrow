@@ -1,0 +1,16 @@
+Package {
+    name: "marrow_example_cronjob"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_cron", caps: [] }
+        Dep { name: "marrow_schema", caps: [] }
+        Dep { name: "marrow_kube", caps: [] }
+        Dep { name: "marrow_ctrl", caps: [] }
+        Dep { name: "marrow_webhook", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "marrow_verify", caps: [] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

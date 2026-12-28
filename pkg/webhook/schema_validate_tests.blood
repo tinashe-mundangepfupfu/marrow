@@ -1,0 +1,112 @@
+namespace marrow.webhook
+
+priv fn sample_cronjob_spec_schema() -> marrow.schema.Schema {
+    marrow.schema.Schema.object()
+        .req("schedule", marrow.schema.Schema.string().min_len(5).max_len(64).immutable())
+        .opt("replicas", marrow.schema.Schema.int32().min(1).max(10))
+        .opt("threshold", marrow.schema.Schema.number().min(0).exclusive_minimum().max(100).exclusive_maximum())
+        .opt("concurrencyPolicy", marrow.schema.Schema.string().enum_values(["Allow", "Forbid", "Replace"]))
+        .opt("suspend", marrow.schema.Schema.boolean())
+        .opt("tags", marrow.schema.Schema.array(marrow.schema.Schema.string().min_len(1)).min_items(1).max_items(3).unique_items())
+        .opt("note", marrow.schema.Schema.string().nullable())
+        .opt("annotations", marrow.schema.Schema.map_values(marrow.schema.Schema.string().max_len(16)))
+}
+
+test "AC-504 validate_against_schema accepts valid JSON matching Schema" {
+    let schema = sample_cronjob_spec_schema()
+    let valid = """
+    {
+      "schedule": "*/5 * * * *",
+      "replicas": 3,
+      "threshold": 50.5,
+      "concurrencyPolicy": "Forbid",
+      "suspend": false,
+      "tags": ["nightly", "prod"],
+      "note": null,
+      "annotations": {"team": "platform"}
+    }
+    """
+    let findings = validate_against_schema(schema, valid, .None)?
+    assert findings.is_empty()
+}
+
+test "AC-504 validate_against_schema catches missing required, wrong type, numeric/string/array bounds, enum, and additionalProperties" {
+    let schema = sample_cronjob_spec_schema()
+    let invalid = """
+    {
+      "replicas": 99,
+      "threshold": 0,
+      "concurrencyPolicy": "Unknown",
+      "suspend": "not-a-bool",
+      "tags": ["dup", "dup", "three", "four"],
+      "annotations": {"team": "way-too-long-annotation-value"}
+    }
+    """
+    let findings = validate_against_schema(schema, invalid, .None)?
+    assert findings.len() >= 7
+
+    let joined_paths: Vec<str> = []
+    for i in 0..findings.len() {
+        joined_paths.push(findings[i].path.clone())
+    }
+    assert joined_paths.contains("$.schedule")
+    assert joined_paths.contains("$.replicas")
+    assert joined_paths.contains("$.threshold")
+    assert joined_paths.contains("$.concurrencyPolicy")
+    assert joined_paths.contains("$.suspend")
+    assert joined_paths.contains("$.tags")
+    assert joined_paths.contains("$.annotations.team")
+}
+
+test "AC-504 validate_against_schema enforces .immutable() CEL rule on UPDATE" {
+    let schema = sample_cronjob_spec_schema()
+    let old_spec = "{\"schedule\":\"*/5 * * * *\",\"replicas\":2}"
+    let unchanged_spec = "{\"schedule\":\"*/5 * * * *\",\"replicas\":4}"
+    let mutated_spec = "{\"schedule\":\"0 * * * *\",\"replicas\":2}"
+
+    let ok_findings = validate_against_schema(schema, unchanged_spec, .Some(old_spec.clone()))?
+    assert ok_findings.is_empty()
+
+    let bad_findings = validate_against_schema(schema, mutated_spec, .Some(old_spec))?
+    assert bad_findings.len() == 1
+    assert bad_findings[0].path == "$.schedule"
+    assert bad_findings[0].message.contains("immutable")
+}
+
+test "AC-504 validate_crd_spec_field validates full Kubernetes object .spec and .status directly from CrdSpec" {
+    let spec = sample_cronjob_spec_schema()
+    let status = marrow.schema.Schema.object()
+        .opt("activeCount", marrow.schema.Schema.int32().min(0))
+    let crd = marrow.schema.CrdSpec.new("batch.marrow.io", "CronJob", "cronjobs")
+        .version(marrow.schema.CrdVersion.new("v1", move spec).status(move status))
+
+    let good_obj = """
+    {
+      "apiVersion": "batch.marrow.io/v1",
+      "kind": "CronJob",
+      "metadata": {"name": "nightly", "namespace": "default"},
+      "spec": {"schedule": "*/5 * * * *", "replicas": 2},
+      "status": {"activeCount": 1}
+    }
+    """
+    let ok = validate_crd_spec_field(crd, "v1", good_obj, .None)?
+    assert ok.is_empty()
+
+    let bad_obj = """
+    {
+      "apiVersion": "batch.marrow.io/v1",
+      "kind": "CronJob",
+      "metadata": {"name": "nightly"},
+      "spec": {"schedule": "hi", "replicas": 0},
+      "status": {"activeCount": -5}
+    }
+    """
+    let bad = validate_crd_spec_field(crd, "v1", bad_obj, .None)?
+    assert bad.len() == 3
+    assert bad[0].path == "$.spec.schedule"
+    assert bad[1].path == "$.spec.replicas"
+    assert bad[2].path == "$.status.activeCount"
+
+    // Unknown version fails cleanly
+    assert (try validate_crd_spec_field(crd, "v99", good_obj, .None)).is_err()
+}

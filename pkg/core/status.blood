@@ -1,0 +1,428 @@
+namespace marrow.core
+
+/// Kubernetes `metav1.StatusReason` error classification.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy, std.Json)
+pub enum StatusReason {
+    /// HTTP 400 Bad Request.
+    BadRequest,
+    /// HTTP 401 Unauthorized.
+    Unauthorized,
+    /// HTTP 403 Forbidden.
+    Forbidden,
+    /// HTTP 404 Not Found.
+    NotFound,
+    /// HTTP 409 Conflict (resource already exists).
+    AlreadyExists,
+    /// HTTP 409 Conflict (optimistic concurrency resourceVersion mismatch).
+    Conflict,
+    /// HTTP 410 Gone (watch resourceVersion too old / compacted).
+    Gone,
+    /// HTTP 422 Unprocessable Entity (validation error).
+    Invalid,
+    /// HTTP 429 Too Many Requests (apiserver rate limiting).
+    TooManyRequests,
+    /// HTTP 504 Gateway Timeout / request timeout.
+    Timeout,
+    /// HTTP 500/504 Server Timeout.
+    ServerTimeout,
+    /// HTTP 500 Internal Server Error.
+    InternalError,
+    /// HTTP 503 Service Unavailable.
+    ServiceUnavailable,
+    /// HTTP 405 Method Not Allowed.
+    MethodNotAllowed,
+    /// HTTP 406 Not Acceptable.
+    NotAcceptable,
+    /// HTTP 415 Unsupported Media Type.
+    UnsupportedMediaType,
+    /// HTTP 413 Request Entity Too Large.
+    RequestEntityTooLarge,
+    /// HTTP 410 Expired (continue token or watch bookmark expired).
+    Expired,
+    /// Unrecognized or unspecified reason.
+    Unknown,
+}
+
+/// Parses a Kubernetes `Status.reason` string into a `StatusReason`, returning `.Unknown` for
+/// unrecognized values.
+pub fn StatusReason.parse(s: str) -> StatusReason {
+    if s == "BadRequest" { return .BadRequest }
+    if s == "Unauthorized" { return .Unauthorized }
+    if s == "Forbidden" { return .Forbidden }
+    if s == "NotFound" { return .NotFound }
+    if s == "AlreadyExists" { return .AlreadyExists }
+    if s == "Conflict" { return .Conflict }
+    if s == "Gone" { return .Gone }
+    if s == "Invalid" { return .Invalid }
+    if s == "TooManyRequests" { return .TooManyRequests }
+    if s == "Timeout" { return .Timeout }
+    if s == "ServerTimeout" { return .ServerTimeout }
+    if s == "InternalError" { return .InternalError }
+    if s == "ServiceUnavailable" { return .ServiceUnavailable }
+    if s == "MethodNotAllowed" { return .MethodNotAllowed }
+    if s == "NotAcceptable" { return .NotAcceptable }
+    if s == "UnsupportedMediaType" { return .UnsupportedMediaType }
+    if s == "RequestEntityTooLarge" { return .RequestEntityTooLarge }
+    if s == "Expired" { return .Expired }
+    .Unknown
+}
+
+/// Returns the Kubernetes wire string for `r`.
+pub fn StatusReason.as_str(r: StatusReason) -> str {
+    match r {
+        .BadRequest => "BadRequest"
+        .Unauthorized => "Unauthorized"
+        .Forbidden => "Forbidden"
+        .NotFound => "NotFound"
+        .AlreadyExists => "AlreadyExists"
+        .Conflict => "Conflict"
+        .Gone => "Gone"
+        .Invalid => "Invalid"
+        .TooManyRequests => "TooManyRequests"
+        .Timeout => "Timeout"
+        .ServerTimeout => "ServerTimeout"
+        .InternalError => "InternalError"
+        .ServiceUnavailable => "ServiceUnavailable"
+        .MethodNotAllowed => "MethodNotAllowed"
+        .NotAcceptable => "NotAcceptable"
+        .UnsupportedMediaType => "UnsupportedMediaType"
+        .RequestEntityTooLarge => "RequestEntityTooLarge"
+        .Expired => "Expired"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn reason_for_http_code(code: u16) -> StatusReason {
+    match code {
+        400 => .BadRequest
+        401 => .Unauthorized
+        403 => .Forbidden
+        404 => .NotFound
+        405 => .MethodNotAllowed
+        406 => .NotAcceptable
+        409 => .Conflict
+        410 => .Gone
+        413 => .RequestEntityTooLarge
+        415 => .UnsupportedMediaType
+        422 => .Invalid
+        429 => .TooManyRequests
+        500 => .InternalError
+        503 => .ServiceUnavailable
+        504 => .Timeout
+        _ => .Unknown
+    }
+}
+
+/// Structured Kubernetes API error corresponding to `metav1.Status`.
+@derive(std.Eq, std.Show)
+pub struct StatusError {
+    /// HTTP status code (for example `404`, `409`, `410`, `422`, `429`, `503`).
+    pub code: u16,
+    /// Structured Kubernetes status reason.
+    pub reason: StatusReason,
+    /// Human-readable error message from the apiserver or client.
+    pub message: str,
+    /// Suggested retry delay in seconds (`details.retryAfterSeconds`), if provided.
+    pub retry_after_seconds: Option<u64> = .None,
+    /// Optional resource descriptor (`"kind/name"`, `"name"`, or `"kind"`).
+    pub resource: Option<str> = .None,
+}
+
+/// Constructs a `404 NotFound` `StatusError`.
+pub fn StatusError.not_found(resource: str, message: str) -> StatusError {
+    StatusError {
+        code: 404,
+        reason: .NotFound,
+        message: message.clone(),
+        retry_after_seconds: .None,
+        resource: if resource.is_empty() { .None } else { .Some(resource.clone()) },
+    }
+}
+
+/// Constructs a `409 Conflict` `StatusError`.
+pub fn StatusError.conflict(resource: str, message: str) -> StatusError {
+    StatusError {
+        code: 409,
+        reason: .Conflict,
+        message: message.clone(),
+        retry_after_seconds: .None,
+        resource: if resource.is_empty() { .None } else { .Some(resource.clone()) },
+    }
+}
+
+/// Constructs a `409 AlreadyExists` `StatusError`.
+pub fn StatusError.already_exists(resource: str, message: str) -> StatusError {
+    StatusError {
+        code: 409,
+        reason: .AlreadyExists,
+        message: message.clone(),
+        retry_after_seconds: .None,
+        resource: if resource.is_empty() { .None } else { .Some(resource.clone()) },
+    }
+}
+
+/// Constructs a `410 Gone` `StatusError`.
+pub fn StatusError.gone(message: str) -> StatusError {
+    StatusError {
+        code: 410,
+        reason: .Gone,
+        message: message.clone(),
+        retry_after_seconds: .None,
+        resource: .None,
+    }
+}
+
+/// Constructs a `422 Invalid` `StatusError`.
+pub fn StatusError.invalid(resource: str, message: str) -> StatusError {
+    StatusError {
+        code: 422,
+        reason: .Invalid,
+        message: message.clone(),
+        retry_after_seconds: .None,
+        resource: if resource.is_empty() { .None } else { .Some(resource.clone()) },
+    }
+}
+
+/// Constructs a `429 TooManyRequests` `StatusError`.
+pub fn StatusError.too_many_requests(message: str, retry_after_seconds: Option<u64>) -> StatusError {
+    StatusError {
+        code: 429,
+        reason: .TooManyRequests,
+        message: message.clone(),
+        retry_after_seconds: retry_after_seconds,
+        resource: .None,
+    }
+}
+
+/// Constructs a `503 ServiceUnavailable` `StatusError`.
+pub fn StatusError.service_unavailable(message: str, retry_after_seconds: Option<u64>) -> StatusError {
+    StatusError {
+        code: 503,
+        reason: .ServiceUnavailable,
+        message: message.clone(),
+        retry_after_seconds: retry_after_seconds,
+        resource: .None,
+    }
+}
+
+/// Constructs a `StatusError` from an HTTP status code and message.
+pub fn StatusError.from_http_status(code: u16, message: str) -> StatusError {
+    StatusError {
+        code: code,
+        reason: reason_for_http_code(code),
+        message: message.clone(),
+        retry_after_seconds: .None,
+        resource: .None,
+    }
+}
+
+priv fn status_parse_err(path: str, bad: std.json.Bad) -> MetaParseError {
+    MetaParseError {
+        path: path.clone(),
+        message: bad.format(),
+        hint: "expected a valid Kubernetes metav1.Status JSON object",
+    }
+}
+
+/// Parses a Kubernetes `metav1.Status` JSON payload into a `StatusError`.
+pub fn StatusError.from_k8s_status_json(raw: [u8]) -> StatusError fails { MetaParseError } {
+    let c = std.json.Cursor.new(raw)
+    let p = c.to_pull() catch { err => fail status_parse_err("$", err) }
+    p.enter_object() catch { err => fail status_parse_err("$", err) }
+
+    let code: u16 = 0
+    let reason_str: str = ""
+    let message: str = ""
+    let retry_after: Option<u64> = .None
+    let details_kind: str = ""
+    let details_name: str = ""
+
+    while true {
+        let key_opt = p.next_field_key() catch { err => fail status_parse_err("$", err) }
+        let .Some(key) = key_opt else { break }
+
+        if std.json.key_eq(key, "code") {
+            let k = p.peek_kind() catch { err => fail status_parse_err("$.code", err) }
+            if k is .Null {
+                p.read_null() catch { err => fail status_parse_err("$.code", err) }
+            } else if k is .Number {
+                let n = p.read_u64() catch { err => fail status_parse_err("$.code", err) }
+                if n > 65535 {
+                    fail MetaParseError {
+                        path: "$.code",
+                        message: "HTTP status code exceeds u16 range",
+                        hint: "expected an HTTP status code in 0..=65535",
+                    }
+                }
+                code = n.to_u16()
+            } else {
+                fail MetaParseError {
+                    path: "$.code",
+                    message: "expected numeric HTTP status code",
+                    hint: "metav1.Status.code must be an integer",
+                }
+            }
+        } else if std.json.key_eq(key, "reason") {
+            let k = p.peek_kind() catch { err => fail status_parse_err("$.reason", err) }
+            if k is .Null {
+                p.read_null() catch { err => fail status_parse_err("$.reason", err) }
+            } else if k is .Str {
+                let s = p.read_str() catch { err => fail status_parse_err("$.reason", err) }
+                reason_str = move s
+            } else {
+                fail MetaParseError {
+                    path: "$.reason",
+                    message: "expected string status reason",
+                    hint: "metav1.Status.reason must be a string",
+                }
+            }
+        } else if std.json.key_eq(key, "message") {
+            let k = p.peek_kind() catch { err => fail status_parse_err("$.message", err) }
+            if k is .Null {
+                p.read_null() catch { err => fail status_parse_err("$.message", err) }
+            } else if k is .Str {
+                let s = p.read_str() catch { err => fail status_parse_err("$.message", err) }
+                message = move s
+            } else {
+                fail MetaParseError {
+                    path: "$.message",
+                    message: "expected string status message",
+                    hint: "metav1.Status.message must be a string",
+                }
+            }
+        } else if std.json.key_eq(key, "details") {
+            let k = p.peek_kind() catch { err => fail status_parse_err("$.details", err) }
+            if k is .Null {
+                p.read_null() catch { err => fail status_parse_err("$.details", err) }
+            } else if k is .Object {
+                p.enter_object() catch { err => fail status_parse_err("$.details", err) }
+                while true {
+                    let dk_opt = p.next_field_key() catch { err => fail status_parse_err("$.details", err) }
+                    let .Some(dk) = dk_opt else { break }
+                    if std.json.key_eq(dk, "retryAfterSeconds") {
+                        let vk = p.peek_kind() catch { err => fail status_parse_err("$.details.retryAfterSeconds", err) }
+                        if vk is .Null {
+                            p.read_null() catch { err => fail status_parse_err("$.details.retryAfterSeconds", err) }
+                        } else if vk is .Number {
+                            let secs = p.read_u64() catch { err => fail status_parse_err("$.details.retryAfterSeconds", err) }
+                            retry_after = .Some(secs)
+                        } else {
+                            fail MetaParseError {
+                                path: "$.details.retryAfterSeconds",
+                                message: "expected non-negative integer",
+                                hint: "retryAfterSeconds must be an integer number of seconds",
+                            }
+                        }
+                    } else if std.json.key_eq(dk, "kind") {
+                        let vk = p.peek_kind() catch { err => fail status_parse_err("$.details.kind", err) }
+                        if vk is .Null {
+                            p.read_null() catch { err => fail status_parse_err("$.details.kind", err) }
+                        } else if vk is .Str {
+                            let s = p.read_str() catch { err => fail status_parse_err("$.details.kind", err) }
+                            details_kind = move s
+                        } else {
+                            p.skip_value() catch { err => fail status_parse_err("$.details.kind", err) }
+                        }
+                    } else if std.json.key_eq(dk, "name") {
+                        let vk = p.peek_kind() catch { err => fail status_parse_err("$.details.name", err) }
+                        if vk is .Null {
+                            p.read_null() catch { err => fail status_parse_err("$.details.name", err) }
+                        } else if vk is .Str {
+                            let s = p.read_str() catch { err => fail status_parse_err("$.details.name", err) }
+                            details_name = move s
+                        } else {
+                            p.skip_value() catch { err => fail status_parse_err("$.details.name", err) }
+                        }
+                    } else {
+                        p.skip_value() catch { err => fail status_parse_err("$.details", err) }
+                    }
+                }
+            } else {
+                fail MetaParseError {
+                    path: "$.details",
+                    message: "expected object or null for details",
+                    hint: "metav1.Status.details must be an object",
+                }
+            }
+        } else {
+            p.skip_value() catch { err => fail status_parse_err("$", err) }
+        }
+    }
+
+    if !p.at_end() {
+        fail MetaParseError {
+            path: "$",
+            message: "unexpected trailing data after JSON object",
+            hint: "provide a single valid metav1.Status JSON document",
+        }
+    }
+
+    let parsed_reason = if reason_str.is_empty() {
+        reason_for_http_code(code)
+    } else {
+        let r = StatusReason.parse(reason_str)
+        if r is .Unknown && code != 0 { reason_for_http_code(code) } else { r }
+    }
+
+    let resource: Option<str> = if !details_kind.is_empty() && !details_name.is_empty() {
+        .Some("${details_kind}/${details_name}")
+    } else if !details_name.is_empty() {
+        .Some(move details_name)
+    } else if !details_kind.is_empty() {
+        .Some(move details_kind)
+    } else {
+        .None
+    }
+
+    StatusError {
+        code: code,
+        reason: parsed_reason,
+        message: move message,
+        retry_after_seconds: retry_after,
+        resource: move resource,
+    }
+}
+
+/// Returns `true` when `e` represents a `404 NotFound` error.
+pub fn StatusError.is_not_found(e: StatusError) -> bool {
+    e.code == 404 || (e.reason is .NotFound)
+}
+
+/// Returns `true` when `e` represents a `409 AlreadyExists` error.
+pub fn StatusError.is_already_exists(e: StatusError) -> bool {
+    e.reason is .AlreadyExists
+}
+
+/// Returns `true` when `e` represents a `409 Conflict` optimistic-concurrency error.
+pub fn StatusError.is_conflict(e: StatusError) -> bool {
+    (e.reason is .Conflict) || (e.code == 409 && !(e.reason is .AlreadyExists))
+}
+
+/// Returns `true` when `e` represents a `410 Gone` or `Expired` error.
+pub fn StatusError.is_gone(e: StatusError) -> bool {
+    e.code == 410 || (e.reason is .Gone) || (e.reason is .Expired)
+}
+
+/// Returns `true` when `e` represents a `422 Invalid` validation error.
+pub fn StatusError.is_invalid(e: StatusError) -> bool {
+    e.code == 422 || (e.reason is .Invalid)
+}
+
+/// Returns `true` when `e` represents a `429 TooManyRequests` rate-limit error.
+pub fn StatusError.is_rate_limited(e: StatusError) -> bool {
+    e.code == 429 || (e.reason is .TooManyRequests)
+}
+
+/// Returns `true` when `e` is a transient apiserver error safe to retry with backoff
+/// (`429`, `500`, `503`, `504`, `Timeout`, `ServerTimeout`, `InternalError`, `ServiceUnavailable`).
+pub fn StatusError.is_retryable(e: StatusError) -> bool {
+    e.code == 429
+        || e.code == 500
+        || e.code == 503
+        || e.code == 504
+        || (e.reason is .TooManyRequests)
+        || (e.reason is .Timeout)
+        || (e.reason is .ServerTimeout)
+        || (e.reason is .InternalError)
+        || (e.reason is .ServiceUnavailable)
+}

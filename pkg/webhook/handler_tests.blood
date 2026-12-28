@@ -1,0 +1,184 @@
+namespace marrow.webhook
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestWidgetSpec {
+    pub image: str,
+    pub replicas: i64 = 1,
+    pub tier: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TestWidget {
+    @std.Json(rename: "apiVersion")
+    pub api_version: str,
+    pub kind: str,
+    pub spec: TestWidgetSpec,
+}
+
+priv fn make_review_json(uid: str, op: str, obj_json: str, old_obj_json: Option<str>) -> str {
+    let old_part = if old_obj_json is .Some(o) { ",\"oldObject\":${o}" } else { "" }
+    "{\"apiVersion\":\"admission.k8s.io/v1\",\"kind\":\"AdmissionReview\",\"request\":{\"uid\":\"${uid}\",\"kind\":{\"group\":\"example.io\",\"version\":\"v1\",\"kind\":\"Widget\"},\"resource\":{\"group\":\"example.io\",\"version\":\"v1\",\"resource\":\"widgets\"},\"name\":\"w1\",\"namespace\":\"default\",\"operation\":\"${op}\",\"object\":${obj_json}${old_part}}}"
+}
+
+test "AC-502 handle_validate typed allow with warnings and deny 422 echoing exact uid" {
+    let req_ok = make_review_json(
+        "uid-allow-1",
+        "CREATE",
+        "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx:1.25\",\"replicas\":3,\"tier\":\"gold\"}}",
+        .None,
+    )
+
+    let out_ok = handle_validate<TestWidget>(req_ok) { obj, _old, op =>
+        if op == .Create && obj.spec.replicas <= 5 {
+            ValidationDecision.allow_with_warnings(["replicas <= 5 is recommended"])
+        } else {
+            ValidationDecision.invalid("replicas too high")
+        }
+    }?
+
+    let parsed_ok = parse_admission_review(out_ok)?
+    let .Some(resp_ok) = parsed_ok.response else { assert false; return }
+    assert resp_ok.uid == "uid-allow-1"
+    assert resp_ok.allowed
+    assert resp_ok.warnings.len() == 1
+    assert resp_ok.status.is_none()
+
+    let req_deny = make_review_json(
+        "uid-deny-2",
+        "CREATE",
+        "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx:1.25\",\"replicas\":99,\"tier\":\"gold\"}}",
+        .None,
+    )
+    let out_deny = handle_validate<TestWidget>(req_deny) { obj, _old, _op =>
+        if obj.spec.replicas > 10 {
+            ValidationDecision.invalid("spec.replicas must be <= 10")
+        } else {
+            ValidationDecision.allow()
+        }
+    }?
+    let parsed_deny = parse_admission_review(out_deny)?
+    let .Some(resp_deny) = parsed_deny.response else { assert false; return }
+    assert resp_deny.uid == "uid-deny-2"
+    assert !resp_deny.allowed
+    let .Some(st) = resp_deny.status else { assert false; return }
+    assert st.code == 422u16
+    assert st.reason == "Invalid"
+    assert st.message.contains("<= 10")
+}
+
+test "AC-504 handle_validate_with_schema enforces single-source Schema and immutability" {
+    let schema = marrow.schema.Schema.object()
+        .req("image", marrow.schema.Schema.string().min_len(1).immutable())
+        .req("replicas", marrow.schema.Schema.int32().min(1).max(10))
+
+    let create_ok = make_review_json(
+        "uid-sch-1",
+        "CREATE",
+        "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx:1.25\",\"replicas\":2}}",
+        .None,
+    )
+    let r1 = parse_admission_review(handle_validate_with_schema(create_ok, schema)?)?
+    let .Some(resp1) = r1.response else { assert false; return }
+    assert resp1.uid == "uid-sch-1"
+    assert resp1.allowed
+
+    let update_imm = make_review_json(
+        "uid-sch-2",
+        "UPDATE",
+        "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx:1.26\",\"replicas\":2}}",
+        .Some("{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx:1.25\",\"replicas\":2}}"),
+    )
+    let r2 = parse_admission_review(handle_validate_with_schema(update_imm, schema)?)?
+    let .Some(resp2) = r2.response else { assert false; return }
+    assert resp2.uid == "uid-sch-2"
+    assert !resp2.allowed
+    let .Some(st2) = resp2.status else { assert false; return }
+    assert st2.code == 422u16
+    assert st2.message.contains("$.spec.image")
+    assert st2.message.contains("immutable")
+}
+
+test "AC-503 DX-501 handle_mutate emits base64 RFC 6902 patch and omits patch on zero-op" {
+    let orig_obj = "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx:1.25\",\"replicas\":0,\"tier\":\"\"}}"
+    let req_mut = make_review_json("uid-mut-1", "CREATE", orig_obj, .None)
+
+    let out_mut = handle_mutate<TestWidget>(req_mut) { obj, _op =>
+        let next = obj.clone()
+        if next.spec.replicas == 0 {
+            next.spec.replicas = 3
+        }
+        if next.spec.tier.is_empty() {
+            next.spec.tier = "standard"
+        }
+        next
+    }?
+
+    let parsed = parse_admission_review(out_mut)?
+    let .Some(resp) = parsed.response else { assert false; return }
+    assert resp.uid == "uid-mut-1"
+    assert resp.allowed
+    assert resp.patch_type == .Some("JSONPatch")
+    let .Some(b64) = resp.patch_base64 else { assert false; return }
+    let patch_text = decode_base64(b64)?
+    assert patch_text.contains("\"/spec/replicas\"")
+    assert patch_text.contains("\"/spec/tier\"")
+
+    // Zero-op mutation omits patch and patchType completely
+    let already_defaulted = "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx:1.25\",\"replicas\":3,\"tier\":\"standard\"}}"
+    let req_noop = make_review_json("uid-mut-2", "CREATE", already_defaulted, .None)
+    let out_noop = handle_mutate<TestWidget>(req_noop) { obj, _op => obj.clone() }?
+    let parsed_noop = parse_admission_review(out_noop)?
+    let .Some(resp_noop) = parsed_noop.response else { assert false; return }
+    assert resp_noop.uid == "uid-mut-2"
+    assert resp_noop.allowed
+    assert resp_noop.patch_base64.is_none()
+    assert resp_noop.patch_type.is_none()
+}
+
+test "AC-502 handle_convert converts objects and handle_convert_result reports Failure status" {
+    let conv_req = """
+    {
+      "apiVersion": "apiextensions.k8s.io/v1",
+      "kind": "ConversionReview",
+      "request": {
+        "uid": "conv-101",
+        "desiredAPIVersion": "example.io/v1",
+        "objects": [
+          {"apiVersion": "example.io/v1alpha1", "kind": "Widget", "spec": {"image": "app:1", "replicas": 2, "tier": "basic"}}
+        ]
+      }
+    }
+    """
+
+    let out_ok = handle_convert(conv_req) { raw_obj, desired =>
+        if desired != "example.io/v1" {
+            fail Error.invalid_review("unsupported target version '${desired}'")
+        }
+        let w = std.json.decode<TestWidget>(raw_obj) catch {
+            err => fail Error.decode("object", err.format())
+        }
+        let upgraded = TestWidget {
+            api_version: desired.clone(),
+            kind: w.kind.clone(),
+            spec: w.spec.clone(),
+        }
+        std.json.encode(upgraded)
+    }?
+
+    let parsed = parse_conversion_review(out_ok)?
+    let .Some(resp) = parsed.response else { assert false; return }
+    assert resp.uid == "conv-101"
+    assert resp.result.is_success()
+    assert resp.converted_objects_json.len() == 1
+    assert resp.converted_objects_json[0].contains("\"example.io/v1\"")
+
+    let out_fail = handle_convert_result(conv_req) { _raw_obj, desired =>
+        .Err(Error.invalid_review("cannot convert to '${desired}'"))
+    }?
+    let parsed_fail = parse_conversion_review(out_fail)?
+    let .Some(resp_fail) = parsed_fail.response else { assert false; return }
+    assert resp_fail.uid == "conv-101"
+    assert !resp_fail.result.is_success()
+    assert resp_fail.converted_objects_json.is_empty()
+    assert resp_fail.result.message.contains("cannot convert")
+}

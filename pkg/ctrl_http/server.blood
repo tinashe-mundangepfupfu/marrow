@@ -1,0 +1,463 @@
+namespace marrow.ctrl.http
+
+priv const PROMETHEUS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+priv const TEXT_CONTENT_TYPE: str = "text/plain; charset=utf-8"
+priv const SERVER_CANCEL_POLL_NS: u64 = 20_000_000u64
+
+/// Configuration for the controller liveness (`/healthz`), readiness (`/readyz`), and Prometheus
+/// metrics (`/metrics`) HTTP server (`namespace marrow.ctrl.http`).
+@derive(std.Eq, std.Show)
+pub struct ProbeServerConfig {
+    /// TCP bind address in `"host:port"` format (for example `"0.0.0.0:8081"` or `"127.0.0.1:8081"`).
+    pub bind_addr: str = "0.0.0.0:8081",
+    /// HTTP path serving Kubernetes liveness probes.
+    pub healthz_path: str = "/healthz",
+    /// HTTP path serving Kubernetes readiness probes.
+    pub readyz_path: str = "/readyz",
+    /// HTTP path serving Prometheus text exposition metrics.
+    pub metrics_path: str = "/metrics",
+    /// Whether `/metrics` appends built-in Prometheus `process_*` runtime gauges.
+    pub include_process_metrics: bool = true,
+}
+
+impl std.Default for ProbeServerConfig {
+    fn default() -> ProbeServerConfig {
+        ProbeServerConfig {
+            bind_addr: "0.0.0.0:8081",
+            healthz_path: "/healthz",
+            readyz_path: "/readyz",
+            metrics_path: "/metrics",
+            include_process_metrics: true,
+        }
+    }
+}
+
+/// Returns the default `ProbeServerConfig` (`0.0.0.0:8081`, `/healthz`, `/readyz`, `/metrics`).
+pub fn ProbeServerConfig.default() -> ProbeServerConfig {
+    std.Default.default()
+}
+
+/// Constructs a `ProbeServerConfig` bound to `bind_addr` with standard probe and metrics paths.
+pub fn ProbeServerConfig.new(bind_addr: str) -> ProbeServerConfig {
+    ProbeServerConfig {
+        bind_addr: bind_addr.clone(),
+        healthz_path: "/healthz",
+        readyz_path: "/readyz",
+        metrics_path: "/metrics",
+        include_process_metrics: true,
+    }
+}
+
+/// Overrides the `healthz_path`, `readyz_path`, and `metrics_path` routes on `config`.
+pub fn ProbeServerConfig.with_paths(
+    move config: ProbeServerConfig,
+    healthz_path: str,
+    readyz_path: str,
+    metrics_path: str,
+) -> ProbeServerConfig {
+    config.healthz_path = healthz_path.clone()
+    config.readyz_path = readyz_path.clone()
+    config.metrics_path = metrics_path.clone()
+    config
+}
+
+/// Configures whether `/metrics` appends built-in `process_*` Prometheus gauges.
+pub fn ProbeServerConfig.with_process_metrics(
+    move config: ProbeServerConfig,
+    enabled: bool,
+) -> ProbeServerConfig {
+    config.include_process_metrics = enabled
+    config
+}
+
+/// Pure HTTP response representation returned by `handle_probe_request` without exposing any
+/// `pkg/http` types in `marrow.ctrl.http`'s public API (`AC-UPG-01`).
+@derive(std.Eq, std.Show)
+pub struct ProbeHttpResponse {
+    /// HTTP status code (`200`, `404`, `405`, or `503`).
+    pub status: u16,
+    /// `Content-Type` header value.
+    pub content_type: str,
+    /// UTF-8 response body.
+    pub body: str,
+}
+
+priv fn strip_query(path: str) -> str {
+    let q_idx = try path.find("?")
+    match q_idx {
+        .Ok(i) => "${path[0..i]}"
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn combine_metrics_body(base: str, extra: str) -> str {
+    if extra.is_empty() {
+        return base.clone()
+    }
+    if base.is_empty() {
+        return extra.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + extra.len() + 1u64)
+    out.push_str(base)
+    if !base.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    out.push_str(extra)
+    out.to_str() catch { std.Malformed { .. } => base.clone() }
+}
+
+/// Routes a probe or metrics HTTP request (`method`, `path`) against `probes` and `metrics`,
+/// appending `extra_metrics` (when non-empty) to `/metrics` responses:
+/// - Non-`GET` methods return `405 Method Not Allowed`.
+/// - `config.healthz_path` returns `200 OK` (`"ok\n"`) when all liveness probes pass, else `503`.
+/// - `config.readyz_path` returns `200 OK` (`"ok\n"`) when all readiness probes pass, else `503`.
+/// - `config.metrics_path` returns `200 OK` with `text/plain; version=0.0.4; charset=utf-8` Prometheus text.
+/// - Unknown paths return `404 Not Found`.
+pub fn handle_probe_request_with_extra(
+    config: ProbeServerConfig,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+    extra_metrics: str,
+    method: str,
+    path: str,
+) -> ProbeHttpResponse {
+    if method != "GET" {
+        return ProbeHttpResponse {
+            status: 405u16,
+            content_type: TEXT_CONTENT_TYPE,
+            body: "method not allowed\n",
+        }
+    }
+
+    let clean_path = strip_query(path)
+
+    if clean_path == config.healthz_path {
+        let rep = probes.check_live()
+        if rep.healthy {
+            return ProbeHttpResponse {
+                status: 200u16,
+                content_type: TEXT_CONTENT_TYPE,
+                body: rep.details,
+            }
+        }
+        return ProbeHttpResponse {
+            status: 503u16,
+            content_type: TEXT_CONTENT_TYPE,
+            body: rep.details,
+        }
+    }
+
+    if clean_path == config.readyz_path {
+        let rep = probes.check_ready()
+        if rep.healthy {
+            return ProbeHttpResponse {
+                status: 200u16,
+                content_type: TEXT_CONTENT_TYPE,
+                body: rep.details,
+            }
+        }
+        return ProbeHttpResponse {
+            status: 503u16,
+            content_type: TEXT_CONTENT_TYPE,
+            body: rep.details,
+        }
+    }
+
+    if clean_path == config.metrics_path {
+        let body = combine_metrics_body(metrics.render_prometheus(), extra_metrics)
+        return ProbeHttpResponse {
+            status: 200u16,
+            content_type: PROMETHEUS_CONTENT_TYPE,
+            body: move body,
+        }
+    }
+
+    ProbeHttpResponse {
+        status: 404u16,
+        content_type: TEXT_CONTENT_TYPE,
+        body: "not found\n",
+    }
+}
+
+/// Routes a probe or metrics HTTP request (`method`, `path`) against `probes` and `metrics`:
+/// - Non-`GET` methods return `405 Method Not Allowed`.
+/// - `config.healthz_path` returns `200 OK` (`"ok\n"`) when all liveness probes pass, else `503`.
+/// - `config.readyz_path` returns `200 OK` (`"ok\n"`) when all readiness probes pass, else `503`.
+/// - `config.metrics_path` returns `200 OK` with `text/plain; version=0.0.4; charset=utf-8` Prometheus text.
+/// - Unknown paths return `404 Not Found`.
+pub fn handle_probe_request(
+    config: ProbeServerConfig,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+    method: str,
+    path: str,
+) -> ProbeHttpResponse {
+    handle_probe_request_with_extra(config, probes, metrics, "", method, path)
+}
+
+priv fn method_to_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn parse_ipv4_host(host: str) -> u32 fails { marrow.ctrl.Error } {
+    if host.is_empty() || host == "0.0.0.0" {
+        return http.ANY_ADDR
+    }
+    if host == "localhost" || host == "127.0.0.1" {
+        return http.LOOPBACK
+    }
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        fail marrow.ctrl.Error.invalid_config(
+            "bind_addr",
+            "unsupported IPv4 host '$host'",
+            "use an IPv4 address such as '0.0.0.0:8081' or '127.0.0.1:8081'",
+        )
+    }
+    let acc = 0u64
+    for i in 0..4 {
+        let octet = std.num.parse_u64(parts[i]) catch {
+            _ => fail marrow.ctrl.Error.invalid_config(
+                "bind_addr",
+                "invalid IPv4 octet '${parts[i]}' in '$host'",
+                "each IPv4 octet must be an integer in 0..=255",
+            )
+        }
+        if octet > 255u64 {
+            fail marrow.ctrl.Error.invalid_config(
+                "bind_addr",
+                "IPv4 octet out of range in '$host'",
+                "each IPv4 octet must be in 0..=255",
+            )
+        }
+        acc = (acc << 8) | octet
+    }
+    acc.to_u32()
+}
+
+priv fn parse_bind_addr(bind_addr: str) -> (u32, u16) fails { marrow.ctrl.Error } {
+    let trimmed = bind_addr.trim()
+    let colon_idx = trimmed.find(":") catch {
+        std.NotFound {} => fail marrow.ctrl.Error.invalid_config(
+            "bind_addr",
+            "missing ':port' in bind_addr '$bind_addr'",
+            "specify bind_addr as 'host:port', for example '0.0.0.0:8081'",
+        )
+    }
+    let host = "${trimmed[0..colon_idx]}"
+    let port_str = "${trimmed[(colon_idx + 1)..trimmed.len()]}"
+    let port_u64 = std.num.parse_u64(port_str) catch {
+        _ => fail marrow.ctrl.Error.invalid_config(
+            "bind_addr",
+            "invalid TCP port '$port_str' in bind_addr '$bind_addr'",
+            "port must be an integer in 0..=65535",
+        )
+    }
+    if port_u64 > 65535u64 {
+        fail marrow.ctrl.Error.invalid_config(
+            "bind_addr",
+            "TCP port $port_u64 exceeds 65535",
+            "port must be an integer in 0..=65535",
+        )
+    }
+    let ip = parse_ipv4_host(host)?
+    (ip, port_u64.to_u16())
+}
+
+priv fn register_probe_routes(cfg: ProbeServerConfig, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, cfg.healthz_path, 1u32)?
+    b.add(.Get, cfg.readyz_path, 2u32)?
+    b.add(.Get, cfg.metrics_path, 3u32)?
+}
+
+priv fn dispatch_probe_http(
+    cfg: ProbeServerConfig,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+    extra_metrics: str,
+    mut req: http.Request,
+) -> http.Response {
+    if req.match_status == 404u16 {
+        return http.Response.text(404u16, "not found\n")
+            .with_content_type(TEXT_CONTENT_TYPE)
+    }
+    if req.match_status == 405u16 {
+        let allow = if req.allow.is_empty() { "GET" } else { req.allow.clone() }
+        return http.Response.text(405u16, "method not allowed\n")
+            .with_content_type(TEXT_CONTENT_TYPE)
+            .with_header("Allow", allow)
+    }
+    let method_str = method_to_str(req.method())
+    let path_res = try std.text.from_utf8_slice(req.path())
+    let .Ok(path_str) = path_res else {
+        return http.Response.text(400u16, "bad request\n")
+            .with_content_type(TEXT_CONTENT_TYPE)
+    }
+    let resp = handle_probe_request_with_extra(cfg, probes, metrics, extra_metrics, method_str, path_str)
+    let out = http.Response.text(resp.status, resp.body)
+        .with_content_type(resp.content_type)
+    if resp.status == 405u16 {
+        out.with_header("Allow", "GET")
+    } else {
+        out
+    }
+}
+
+/// Private `http.App` layer bridging `handle_probe_request` onto `pkg/http` without leaking any
+/// `http.*` types into `marrow.ctrl.http`'s public API (`AC-UPG-01`).
+priv layer ProbeApp(
+    cfg: ProbeServerConfig,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_probe_routes(cfg, mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_probe_http(cfg, probes, metrics, "", mut req)
+    }
+}
+
+/// Private `http.App` layer appending `ProcessCollector` gauges onto `/metrics` scrapes when
+/// `cfg.include_process_metrics` is `true`.
+priv layer ProbeAppWithCollector(
+    cfg: ProbeServerConfig,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+): http.App needs { ProcessCollector } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_probe_routes(cfg, mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let extra = if cfg.include_process_metrics && req.match_status != 404u16 && req.match_status != 405u16 {
+            let method_str = method_to_str(req.method())
+            let path_res = try std.text.from_utf8_slice(req.path())
+            if path_res is .Ok(path_str) {
+                if method_str == "GET" && strip_query(path_str) == cfg.metrics_path {
+                    render_process_metrics(ProcessCollector.snapshot())
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        dispatch_probe_http(cfg, probes, metrics, extra, mut req)
+    }
+}
+
+priv fn run_probe_http_loop(
+    config: ProbeServerConfig,
+    cancel: std.tasks.CancelToken,
+) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { marrow.ctrl.Error } {
+    let (addr, port) = parse_bind_addr(config.bind_addr)?
+    let opts = http.ServeOptions {
+        addr: addr,
+        tick_ms: .Some(50u64),
+        drain_ms: 5000u64,
+    }
+
+    let stopped = std.sync.Atomic.new<bool>(false)
+    let server_err: Option<marrow.ctrl.Error> = .None
+
+    scope {
+        let cancel_watcher = fork {
+            while !stopped.load(std.sync.Ordering.SeqCst) && !std.tasks.scope_cancelled() {
+                if cancel.wait_timeout(SERVER_CANCEL_POLL_NS) {
+                    stopped.store(true, std.sync.Ordering.SeqCst)
+                    break
+                }
+            }
+        }
+
+        http.serve_with(port, opts) { _now_ns =>
+            if stopped.load(std.sync.Ordering.SeqCst) || std.tasks.scope_cancelled() {
+                http.TickAction.Stop
+            } else {
+                http.TickAction.Continue
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                server_err = .Some(marrow.ctrl.Error.invalid_config(
+                    "bind_addr",
+                    "probe server I/O error on '${config.bind_addr}': ${kind.message()}",
+                    "ensure the address and port are available and permitted",
+                ))
+            }
+            rc => {
+                server_err = .Some(marrow.ctrl.Error.invalid_config(
+                    "paths",
+                    "probe server route conflict: ${std.text.show(rc)}",
+                    "ensure healthz_path, readyz_path, and metrics_path are distinct paths starting with '/'",
+                ))
+            }
+        }
+
+        stopped.store(true, std.sync.Ordering.SeqCst)
+        cancel_watcher.join_ok()
+    }
+
+    if server_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Serves `/healthz`, `/readyz`, and `/metrics` over HTTP on `config.bind_addr` until `cancel`
+/// fires, draining active connections gracefully before returning.
+///
+/// Satisfied by `provide { std.sys.Host, std.tasks.PoolTasks }` in controller binaries without
+/// exposing any `http.*` types in its public signature (`AC-UPG-01`).
+pub fn serve_probes(
+    config: ProbeServerConfig,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { marrow.ctrl.Error } {
+    provide { ProbeApp(config, probes, metrics) } {
+        run_probe_http_loop(config, cancel)?
+    }
+}
+
+/// Serves `/healthz`, `/readyz`, and `/metrics` over HTTP on `config.bind_addr` until `cancel`
+/// fires, collecting `process_*` Prometheus gauges via the ambient `ProcessCollector` whenever
+/// `config.include_process_metrics` is `true`.
+pub fn serve_probes_with_collector(
+    config: ProbeServerConfig,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+    cancel: std.tasks.CancelToken,
+) needs { ProcessCollector, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { marrow.ctrl.Error } {
+    provide { ProbeAppWithCollector(config, probes, metrics) } {
+        run_probe_http_loop(config, cancel)?
+    }
+}
+
+/// Serves `/healthz`, `/readyz`, and `/metrics` over HTTP on `config.bind_addr` until `cancel`
+/// fires, automatically collecting live OS `process_*` Prometheus gauges via
+/// `ProcessCollector.Live` (`std.sys.Fs`, `std.sys.Process`) whenever
+/// `config.include_process_metrics` is `true`.
+pub fn serve_probes_with_process_metrics(
+    config: ProbeServerConfig,
+    probes: marrow.ctrl.ProbeRegistry,
+    metrics: marrow.ctrl.MetricsRegistry,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { marrow.ctrl.Error } {
+    provide { ProcessCollector.Live } {
+        serve_probes_with_collector(config, probes, metrics, cancel)?
+    }
+}

@@ -1,0 +1,461 @@
+namespace marrow.kube
+
+/// Authentication mechanism for connecting to a Kubernetes API server.
+@derive(std.Eq, std.Show)
+pub enum AuthConfig {
+    /// Unauthenticated requests (for example via local `kubectl proxy`).
+    None,
+    /// HTTP `Authorization: Bearer <token>` authentication.
+    BearerToken(str),
+    /// Mutual TLS client certificate and private key in PEM format.
+    ClientCert { cert_pem: str, key_pem: str },
+    /// HTTP Basic authentication credentials.
+    Basic { username: str, password: str },
+}
+
+/// Pure, transport-agnostic Kubernetes cluster connection configuration parsed from a kubeconfig
+/// YAML document or in-cluster service account credentials.
+///
+/// File-path references (`ca_file`, `client_cert_file`, `client_key_file`, `token_file`) are
+/// preserved verbatim so host I/O layers (`pkg/kube_http`) can resolve them without introducing
+/// `.Fs` capabilities into `pkg/kube`.
+@derive(std.Eq, std.Show)
+pub struct ClusterConfig {
+    /// Kubernetes API server base URL (for example `"https://127.0.0.1:6443"`).
+    pub server_url: str,
+    /// Default namespace from the active kubeconfig context (defaults to `"default"`).
+    pub default_ns: str = "default",
+    /// Inline PEM-encoded cluster CA certificate bundle, if provided.
+    pub ca_pem: Option<str> = .None,
+    /// When `true`, disables TLS certificate verification (development clusters only).
+    pub insecure_skip_tls_verify: bool = false,
+    /// Authentication credentials for API requests.
+    pub auth: AuthConfig = .None,
+    /// Path to a CA certificate file referenced by `certificate-authority`, if any.
+    pub ca_file: Option<str> = .None,
+    /// Path to a client certificate file referenced by `client-certificate`, if any.
+    pub client_cert_file: Option<str> = .None,
+    /// Path to a client private key file referenced by `client-key`, if any.
+    pub client_key_file: Option<str> = .None,
+    /// Path to a bearer token file referenced by `tokenFile`, if any.
+    pub token_file: Option<str> = .None,
+}
+
+/// Constructs a minimal `ClusterConfig` targeting `server_url` with default namespace `"default"`.
+pub fn ClusterConfig.new(server_url: str) -> ClusterConfig {
+    ClusterConfig {
+        server_url: server_url.clone(),
+        default_ns: "default",
+        ca_pem: .None,
+        insecure_skip_tls_verify: false,
+        auth: .None,
+        ca_file: .None,
+        client_cert_file: .None,
+        client_key_file: .None,
+        token_file: .None,
+    }
+}
+
+priv fn base64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    -1
+}
+
+priv fn decode_base64_bytes(field: str, input: str) -> Vec<u8> fails { ConfigError } {
+    let clean: Vec<u8> = Vec.with_capacity<u8>(input.len())
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        clean.push(b)
+    }
+    let n = clean.len()
+    if n == 0 {
+        return []
+    }
+    if (n % 4) != 0 {
+        fail ConfigError.InvalidBase64 {
+            field: field.clone(),
+            detail: "base64 length ($n) must be a multiple of 4",
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let b0 = clean[i]
+        let b1 = clean[i + 1]
+        let b2 = clean[i + 2]
+        let b3 = clean[i + 3]
+        let is_last = (i + 4) == n
+
+        let v0 = base64_val(b0)
+        let v1 = base64_val(b1)
+        if v0 < 0 || v1 < 0 {
+            fail ConfigError.InvalidBase64 {
+                field: field.clone(),
+                detail: "invalid base64 character at offset $i",
+            }
+        }
+        if b2 == '=' {
+            if !is_last || b3 != '=' {
+                fail ConfigError.InvalidBase64 {
+                    field: field.clone(),
+                    detail: "invalid base64 '=' padding placement",
+                }
+            }
+            let byte0 = ((v0 << 2) | (v1 >> 4)).to_u8()
+            out.push(byte0)
+        } else if b3 == '=' {
+            if !is_last {
+                fail ConfigError.InvalidBase64 {
+                    field: field.clone(),
+                    detail: "invalid base64 '=' padding before end of input",
+                }
+            }
+            let v2 = base64_val(b2)
+            if v2 < 0 {
+                fail ConfigError.InvalidBase64 {
+                    field: field.clone(),
+                    detail: "invalid base64 character at offset ${i + 2}",
+                }
+            }
+            let byte0 = ((v0 << 2) | (v1 >> 4)).to_u8()
+            let byte1 = (((v1 & 0x0f) << 4) | (v2 >> 2)).to_u8()
+            out.push(byte0)
+            out.push(byte1)
+        } else {
+            let v2 = base64_val(b2)
+            let v3 = base64_val(b3)
+            if v2 < 0 || v3 < 0 {
+                fail ConfigError.InvalidBase64 {
+                    field: field.clone(),
+                    detail: "invalid base64 character in quartet at offset $i",
+                }
+            }
+            let byte0 = ((v0 << 2) | (v1 >> 4)).to_u8()
+            let byte1 = (((v1 & 0x0f) << 4) | (v2 >> 2)).to_u8()
+            let byte2 = (((v2 & 0x03) << 6) | v3).to_u8()
+            out.push(byte0)
+            out.push(byte1)
+            out.push(byte2)
+        }
+        i += 4
+    }
+    out
+}
+
+priv fn decode_base64_utf8(field: str, input: str) -> str fails { ConfigError } {
+    let bytes = decode_base64_bytes(field, input)?
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail ConfigError.InvalidBase64 {
+            field: field.clone(),
+            detail: "decoded bytes are not valid UTF-8 PEM text",
+        }
+    }
+}
+
+priv fn yaml_opt_str(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<str> {
+    let .Some(val_id) = doc.get(map_id, key) else { return .None }
+    let resolved = doc.resolve(val_id) ?? val_id
+    if doc.is_null(resolved) {
+        return .None
+    }
+    doc.as_str(resolved)
+}
+
+priv fn yaml_opt_bool(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<bool> {
+    let .Some(val_id) = doc.get(map_id, key) else { return .None }
+    let resolved = doc.resolve(val_id) ?? val_id
+    if doc.is_null(resolved) {
+        return .None
+    }
+    doc.as_bool(resolved)
+}
+
+priv fn yaml_resolve(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    doc.resolve(id) ?? id
+}
+
+priv fn validate_server_url(url: str) fails { ConfigError } {
+    if url.is_empty() {
+        fail ConfigError.InvalidUrl {
+            url: "",
+            detail: "cluster server URL must not be empty",
+        }
+    }
+    let has_http = url.starts_with("http://")
+    let has_https = url.starts_with("https://")
+    if !has_http && !has_https {
+        fail ConfigError.InvalidUrl {
+            url: url.clone(),
+            detail: "server URL must start with 'http://' or 'https://'",
+        }
+    }
+    let min_len: u64 = if has_https { 9 } else { 8 }
+    if url.len() < min_len {
+        fail ConfigError.InvalidUrl {
+            url: url.clone(),
+            detail: "server URL is missing host after scheme",
+        }
+    }
+}
+
+/// Parses a Kubernetes kubeconfig YAML document into a `ClusterConfig` (`caps: []`).
+///
+/// When `context_override` is `.Some(name)` (non-empty), selects that context instead of
+/// `current-context`. Decodes inline base64 `*-data` fields (`certificate-authority-data`,
+/// `client-certificate-data`, `client-key-data`) and records file-based credential paths for
+/// downstream host loaders.
+pub fn parse_kubeconfig(yaml_text: str, context_override: Option<str>) -> ClusterConfig fails { ConfigError } {
+    let doc = yaml.parse(yaml_text) catch {
+        err => fail ConfigError.InvalidYaml { detail: std.text.show(err) }
+    }
+    let .Some(raw_root) = doc.root_id() else {
+        fail ConfigError.MissingField {
+            field: "root",
+            hint: "provide a non-empty kubeconfig YAML mapping",
+        }
+    }
+    let root = yaml_resolve(doc, raw_root)
+    if !(doc.kind(root) is .Map) {
+        fail ConfigError.MissingField {
+            field: "root",
+            hint: "kubeconfig root document must be a YAML mapping",
+        }
+    }
+
+    let target_ctx: str = match context_override {
+        .Some(ov) if !ov.is_empty() => ov.clone()
+        _ => {
+            let .Some(cur) = yaml_opt_str(doc, root, "current-context") else {
+                fail ConfigError.MissingField {
+                    field: "current-context",
+                    hint: "set current-context in kubeconfig or pass an explicit context override",
+                }
+            }
+            if cur.is_empty() {
+                fail ConfigError.MissingField {
+                    field: "current-context",
+                    hint: "current-context is empty; pass an explicit context override",
+                }
+            }
+            cur
+        }
+    }
+
+    // Locate target context in `contexts`.
+    let .Some(raw_contexts) = doc.get(root, "contexts") else {
+        fail ConfigError.MissingField {
+            field: "contexts",
+            hint: "kubeconfig must define a 'contexts' list",
+        }
+    }
+    let contexts_id = yaml_resolve(doc, raw_contexts)
+    if !(doc.kind(contexts_id) is .Seq) {
+        fail ConfigError.MissingField {
+            field: "contexts",
+            hint: "'contexts' must be a YAML sequence",
+        }
+    }
+
+    let available: Vec<str> = []
+    let found_ctx_map: Option<yaml.NodeId> = .None
+    let ctx_count = doc.child_count(contexts_id)
+    for i in 0..ctx_count {
+        let .Some(entry_raw) = doc.at(contexts_id, i) else { continue }
+        let entry = yaml_resolve(doc, entry_raw)
+        if !(doc.kind(entry) is .Map) {
+            continue
+        }
+        if yaml_opt_str(doc, entry, "name") is .Some(cname) {
+            if cname == target_ctx {
+                if doc.get(entry, "context") is .Some(csub_raw) {
+                    let csub = yaml_resolve(doc, csub_raw)
+                    if doc.kind(csub) is .Map {
+                        found_ctx_map = .Some(csub)
+                    }
+                }
+            }
+            available.push(move cname)
+        }
+    }
+
+    let .Some(ctx_map) = found_ctx_map else {
+        fail ConfigError.ContextNotFound {
+            name: move target_ctx,
+            available: move available,
+        }
+    }
+
+    let .Some(cluster_name) = yaml_opt_str(doc, ctx_map, "cluster") else {
+        fail ConfigError.MissingField {
+            field: "context.cluster",
+            hint: "selected context '$target_ctx' must specify a 'cluster' name",
+        }
+    }
+    let user_name = yaml_opt_str(doc, ctx_map, "user") ?? ""
+    let default_ns_raw = yaml_opt_str(doc, ctx_map, "namespace") ?? ""
+    let default_ns = if default_ns_raw.is_empty() { "default" } else { default_ns_raw }
+
+    // Locate target cluster in `clusters`.
+    let .Some(raw_clusters) = doc.get(root, "clusters") else {
+        fail ConfigError.MissingField {
+            field: "clusters",
+            hint: "kubeconfig must define a 'clusters' list",
+        }
+    }
+    let clusters_id = yaml_resolve(doc, raw_clusters)
+    if !(doc.kind(clusters_id) is .Seq) {
+        fail ConfigError.MissingField {
+            field: "clusters",
+            hint: "'clusters' must be a YAML sequence",
+        }
+    }
+
+    let found_cluster_map: Option<yaml.NodeId> = .None
+    let cluster_count = doc.child_count(clusters_id)
+    for i in 0..cluster_count {
+        let .Some(entry_raw) = doc.at(clusters_id, i) else { continue }
+        let entry = yaml_resolve(doc, entry_raw)
+        if !(doc.kind(entry) is .Map) {
+            continue
+        }
+        if yaml_opt_str(doc, entry, "name") is .Some(name) {
+            if name == cluster_name {
+                if doc.get(entry, "cluster") is .Some(sub_raw) {
+                    let sub = yaml_resolve(doc, sub_raw)
+                    if doc.kind(sub) is .Map {
+                        found_cluster_map = .Some(sub)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(cluster_map) = found_cluster_map else {
+        fail ConfigError.ClusterNotFound { name: move cluster_name }
+    }
+
+    let .Some(server_url) = yaml_opt_str(doc, cluster_map, "server") else {
+        fail ConfigError.MissingField {
+            field: "cluster.server",
+            hint: "cluster '$cluster_name' must specify a 'server' URL",
+        }
+    }
+    validate_server_url(server_url)?
+
+    let insecure = yaml_opt_bool(doc, cluster_map, "insecure-skip-tls-verify") ?? false
+    let ca_pem: Option<str> = if yaml_opt_str(doc, cluster_map, "certificate-authority-data") is .Some(b64) {
+        if b64.is_empty() {
+            .None
+        } else {
+            let decoded = decode_base64_utf8("certificate-authority-data", b64)?
+            .Some(move decoded)
+        }
+    } else {
+        .None
+    }
+    let ca_file = yaml_opt_str(doc, cluster_map, "certificate-authority")
+
+    // Locate target user in `users` if `user_name` is non-empty.
+    let auth: AuthConfig = .None
+    let client_cert_file: Option<str> = .None
+    let client_key_file: Option<str> = .None
+    let token_file: Option<str> = .None
+
+    if !user_name.is_empty() {
+        let .Some(raw_users) = doc.get(root, "users") else {
+            fail ConfigError.UserNotFound { name: move user_name }
+        }
+        let users_id = yaml_resolve(doc, raw_users)
+        if !(doc.kind(users_id) is .Seq) {
+            fail ConfigError.UserNotFound { name: move user_name }
+        }
+
+        let found_user_map: Option<yaml.NodeId> = .None
+        let user_count = doc.child_count(users_id)
+        for i in 0..user_count {
+            let .Some(entry_raw) = doc.at(users_id, i) else { continue }
+            let entry = yaml_resolve(doc, entry_raw)
+            if !(doc.kind(entry) is .Map) {
+                continue
+            }
+            if yaml_opt_str(doc, entry, "name") is .Some(name) {
+                if name == user_name {
+                    if doc.get(entry, "user") is .Some(sub_raw) {
+                        let sub = yaml_resolve(doc, sub_raw)
+                        if doc.kind(sub) is .Map {
+                            found_user_map = .Some(sub)
+                        }
+                    } else {
+                        // User entry with empty/missing `user:` map is valid (anonymous user).
+                        found_user_map = .Some(entry)
+                    }
+                    break
+                }
+            }
+        }
+
+        let .Some(user_map) = found_user_map else {
+            fail ConfigError.UserNotFound { name: move user_name }
+        }
+
+        client_cert_file = yaml_opt_str(doc, user_map, "client-certificate")
+        client_key_file = yaml_opt_str(doc, user_map, "client-key")
+        token_file = yaml_opt_str(doc, user_map, "tokenFile")
+
+        let cert_b64 = yaml_opt_str(doc, user_map, "client-certificate-data")
+        let key_b64 = yaml_opt_str(doc, user_map, "client-key-data")
+        let token_opt = yaml_opt_str(doc, user_map, "token")
+        let basic_user = yaml_opt_str(doc, user_map, "username")
+        let basic_pass = yaml_opt_str(doc, user_map, "password") ?? ""
+
+        if cert_b64 is .Some(cb64) {
+            let .Some(kb64) = key_b64 else {
+                fail ConfigError.MissingField {
+                    field: "user.client-key-data",
+                    hint: "client-certificate-data was provided without matching client-key-data",
+                }
+            }
+            let cert_pem = decode_base64_utf8("client-certificate-data", cb64)?
+            let key_pem = decode_base64_utf8("client-key-data", kb64)?
+            auth = AuthConfig.ClientCert { cert_pem: move cert_pem, key_pem: move key_pem }
+        } else if key_b64 is .Some(_) {
+            fail ConfigError.MissingField {
+                field: "user.client-certificate-data",
+                hint: "client-key-data was provided without matching client-certificate-data",
+            }
+        } else if token_opt is .Some(tok) {
+            if !tok.is_empty() {
+                auth = AuthConfig.BearerToken(move tok)
+            }
+        } else if basic_user is .Some(u) {
+            if !u.is_empty() {
+                auth = AuthConfig.Basic { username: move u, password: move basic_pass }
+            }
+        }
+    }
+
+    ClusterConfig {
+        server_url: move server_url,
+        default_ns: move default_ns,
+        ca_pem: move ca_pem,
+        insecure_skip_tls_verify: insecure,
+        auth: move auth,
+        ca_file: move ca_file,
+        client_cert_file: move client_cert_file,
+        client_key_file: move client_key_file,
+        token_file: move token_file,
+    }
+}
+
+/// Convenience alias for `parse_kubeconfig`.
+pub fn ClusterConfig.from_kubeconfig_yaml(yaml_text: str, context_override: Option<str>) -> ClusterConfig fails { ConfigError } {
+    parse_kubeconfig(yaml_text, context_override)?
+}

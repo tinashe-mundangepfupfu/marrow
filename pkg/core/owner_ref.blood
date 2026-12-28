@@ -1,0 +1,51 @@
+namespace marrow.core
+
+/// Kubernetes `metav1.OwnerReference` linking a dependent object to its owning resource.
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OwnerReference {
+    /// API version of the owner (serialized as `"apiVersion"`).
+    pub api_version: str,
+    /// Kind of the owner.
+    pub kind: str,
+    /// Name of the owner.
+    pub name: str,
+    /// UID of the owner.
+    pub uid: str,
+    /// When `Some(true)`, this owner is the managing controller.
+    @std.Json(omit_empty)
+    pub controller: Option<bool> = .None,
+    /// When `Some(true)`, foreground deletion of the owner waits for this dependent.
+    @std.Json(omit_empty)
+    pub block_owner_deletion: Option<bool> = .None,
+}
+
+/// Creates a controller `OwnerReference` with `controller: Some(true)` and
+/// `block_owner_deletion: Some(true)`.
+pub fn OwnerReference.controller_of(gvk: Gvk, name: str, uid: str) -> OwnerReference {
+    OwnerReference {
+        api_version: gvk.api_version(),
+        kind: gvk.kind.clone(),
+        name: name.clone(),
+        uid: uid.clone(),
+        controller: .Some(true),
+        block_owner_deletion: .Some(true),
+    }
+}
+
+/// Creates a controller `OwnerReference` from `gvk` and `owner`'s `ObjectMeta`, failing if `name`
+/// or `uid` is empty.
+pub fn OwnerReference.from_meta(gvk: Gvk, owner: ObjectMeta) -> OwnerReference fails { OwnerRefError } {
+    if owner.name.is_empty() {
+        fail .MissingOwnerName
+    }
+    if owner.uid.is_empty() {
+        fail .MissingOwnerUid
+    }
+    OwnerReference.controller_of(gvk, owner.name, owner.uid)
+}
+
+/// Returns `true` when `r.controller` is `Some(true)`.
+pub fn OwnerReference.is_controller(r: OwnerReference) -> bool {
+    r.controller ?? false
+}

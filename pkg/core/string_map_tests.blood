@@ -1,0 +1,87 @@
+namespace marrow.core
+
+test "StringMap basic CRUD and borrowing view" {
+    let m = StringMap.new()
+    assert m.is_empty()
+    assert m.len() == 0
+    assert !m.contains("app")
+    assert m.get_view("app") is .None
+
+    m.set("app", "cronjob")
+    m.set("tier", "backend")
+    assert !m.is_empty()
+    assert m.len() == 2
+    assert m.contains("app")
+    let .Some(v) = m.get_view("app") else { assert false }
+    assert v == "cronjob"
+
+    m.set("app", "worker")
+    assert m.len() == 2
+    let .Some(v2) = m.get_view("app") else { assert false }
+    assert v2 == "worker"
+
+    let removed = m.remove("tier")
+    assert removed == .Some("backend")
+    assert m.remove("missing") is .None
+    assert m.len() == 1
+}
+
+test "StringMap custom seed equality and selector matching" {
+    let a = StringMap.with_seed_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let b = StringMap.with_seed_bytes([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
+    a.set("z", "1")
+    a.set("a", "2")
+    b.set("a", "2")
+    b.set("z", "1")
+    assert a == b
+
+    let sel = StringMap.new()
+    sel.set("a", "2")
+    assert a.matches_selector(sel)
+    sel.set("z", "999")
+    assert !a.matches_selector(sel)
+    let empty_sel = StringMap.new()
+    assert a.matches_selector(empty_sel)
+}
+
+test "StringMap JSON deterministic sorted output and decode" {
+    let m1 = StringMap.new()
+    m1.set("zeta", "3")
+    m1.set("alpha", "1")
+    m1.set("mid", "2")
+
+    let m2 = StringMap.new()
+    m2.set("mid", "2")
+    m2.set("zeta", "3")
+    m2.set("alpha", "1")
+
+    let j1 = std.json.encode(m1)
+    let j2 = std.json.encode(m2)
+    assert j1 == j2
+    assert j1 == "{\"alpha\":\"1\",\"mid\":\"2\",\"zeta\":\"3\"}"
+
+    let decoded = std.json.decode<StringMap>("{\"zeta\":\"3\",\"alpha\":\"1\",\"mid\":\"2\"}")?
+    assert decoded == m1
+    assert decoded.sorted_keys() == ["alpha", "mid", "zeta"]
+
+    let empty_decoded = std.json.decode<StringMap>("{}")?
+    assert empty_decoded.is_empty()
+    assert std.json.encode(empty_decoded) == "{}"
+
+    let bad = try std.json.decode<StringMap>("{\"a\":123}")
+    assert bad.is_err()
+}
+
+test "StringMap Show and for_each" {
+    let m = StringMap.new()
+    m.set("b", "2")
+    m.set("a", "1")
+    assert std.text.show(m) == "{a: 1, b: 2}"
+    let count: u64 = 0
+    m.for_each { k, v =>
+        assert !k.is_empty()
+        assert !v.is_empty()
+        count += 1
+    }
+    assert count == 2
+}

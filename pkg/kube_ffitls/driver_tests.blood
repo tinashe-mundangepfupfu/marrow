@@ -1,0 +1,563 @@
+namespace marrow.kube.ffitls
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+priv struct StubWidgetSpec {
+    replicas: u64 = 1,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct StubWidget {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: StubWidgetSpec = StubWidgetSpec {},
+}
+
+impl marrow.kube.Resource for StubWidget {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("apps.marrow.io", "v1", "Widget")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("apps.marrow.io", "v1", "widgets")
+    }
+    fn is_namespaced() -> bool {
+        true
+    }
+    fn meta(obj: StubWidget) -> view marrow.core.ObjectMeta {
+        obj.metadata
+    }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn format_chunk(payload: str) -> str {
+    let hex_digits = "0123456789abcdef"
+    let n = payload.len()
+    let rev = std.bytes.Bytes.new()
+    if n == 0 {
+        rev.push_byte('0')
+    } else {
+        let cur = n
+        while cur > 0 {
+            rev.push_byte(hex_digits.byte(cur & 0x0f))
+            cur = cur >> 4
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len() + payload.len() + 4)
+    let rv = rev.view_of()
+    let i = rv.len
+    while i > 0 {
+        i -= 1
+        out.push_byte(rv[i])
+    }
+    out.push_str("\r\n")
+    out.push_str(payload)
+    out.push_str("\r\n")
+    out.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn serve_one_http_response(
+    listener: std.os.Fd,
+    raw_response: str,
+    expect_substr: str,
+) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer close_fd_quiet(move conn)
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..32 {
+        let n = try { std.sys.Net.recv_upto(conn, mut rx, 4096)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0 {
+            break
+        }
+        let text = rx.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+        let has_head = text.contains("\r\n\r\n")
+        let has_body = expect_substr.is_empty() || text.contains(expect_substr)
+        if has_head && has_body {
+            break
+        }
+    }
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str(raw_response).view_of())
+    let _ = try std.sys.Net.shutdown_write(conn)
+    rx.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+test "backend_version reports libcurl runtime and build_ffitls_config applies hardened defaults" {
+    assert !version().is_empty()
+
+    provide { LibcurlDriver } {
+        let ver = backend_version()
+        assert ver.contains("libcurl/")
+    }
+
+    let secure_cluster = marrow.kube.ClusterConfig {
+        server_url: "https://k8s.example.com:6443",
+        ca_pem: .Some("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"),
+        auth: marrow.kube.AuthConfig.ClientCert {
+            cert_pem: "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n",
+            key_pem: "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n",
+        },
+        insecure_skip_tls_verify: false,
+    }
+    let secure_cfg = build_ffitls_config(secure_cluster)
+    assert secure_cfg.backend == marrow.kube.http.FfiTlsBackend.OpenSsl
+    assert secure_cfg.min_tls_version == "1.2"
+    assert secure_cfg.verify_hostname
+    marrow.kube.http.validate_ffitls_config(secure_cfg)?
+
+    let insecure_cluster = marrow.kube.ClusterConfig {
+        server_url: "https://127.0.0.1:6443",
+        insecure_skip_tls_verify: true,
+    }
+    let insecure_cfg = build_ffitls_config(insecure_cluster)
+    assert !insecure_cfg.verify_hostname
+    marrow.kube.http.validate_ffitls_config(insecure_cfg)?
+}
+
+test "LibcurlDriver + FfiTls + Api.Live hermetic loopback GET, POST, headers, and chunked NDJSON watch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let get_body = "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\",\"resourceVersion\":\"5\"},\"spec\":{\"replicas\":4}}"
+        let get_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Marrow-Echo: ok\r\nContent-Length: ${get_body.len()}\r\nConnection: close\r\n\r\n$get_body"
+
+        let post_body = "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w2\",\"namespace\":\"default\",\"resourceVersion\":\"6\"},\"spec\":{\"replicas\":7}}"
+        let post_resp = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${post_body.len()}\r\nConnection: close\r\n\r\n$post_body"
+
+        let watch_line1 = "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w2\",\"namespace\":\"default\",\"resourceVersion\":\"7\"},\"spec\":{\"replicas\":7}}}\n"
+        let watch_line2 = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w2\",\"namespace\":\"default\",\"resourceVersion\":\"8\"},\"spec\":{\"replicas\":9}}}\n"
+        let watch_line3 = "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"resourceVersion\":\"10\"}}}\n"
+        let chunk1 = format_chunk(watch_line1)
+        let chunk2 = format_chunk(watch_line2)
+        let chunk3 = format_chunk(watch_line3)
+        let watch_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n$chunk1$chunk2${chunk3}0\r\n\r\n"
+
+        let cluster = marrow.kube.ClusterConfig {
+            server_url: "http://127.0.0.1:$port",
+            auth: marrow.kube.AuthConfig.BearerToken("ffitls-loopback-token"),
+        }
+        let config = build_ffitls_config(cluster)
+
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+
+        scope {
+            let server_task = fork {
+                let s = captured.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let req1 = serve_one_http_response(listener, get_resp, "") ?? ""
+                let req2 = serve_one_http_response(listener, post_resp, "\"replicas\":7") ?? ""
+                let req3 = serve_one_http_response(listener, watch_resp, "") ?? ""
+                s.with_mutex { mut log =>
+                    log.push(move req1)
+                    log.push(move req2)
+                    log.push(move req3)
+                }
+            }
+            defer std.tasks.Task.join_ok(move server_task)
+
+            provide { LibcurlDriver, marrow.kube.http.FfiTls(config), marrow.kube.Api.Live } {
+                let fetched = marrow.kube.get<StubWidget>("default", "w1")?
+                assert fetched.metadata.name == "w1"
+                assert fetched.spec.replicas == 4
+
+                let to_create = StubWidget {
+                    type_meta: marrow.core.TypeMeta.new("apps.marrow.io/v1", "Widget"),
+                    metadata: marrow.core.ObjectMeta.named("default", "w2"),
+                    spec: StubWidgetSpec { replicas: 7 },
+                }
+                let created = marrow.kube.create<StubWidget>("default", to_create)?
+                assert created.metadata.name == "w2"
+                assert created.metadata.resource_version == "6"
+                assert created.spec.replicas == 7
+
+                let w = marrow.kube.watch<StubWidget>(
+                    "default",
+                    marrow.kube.WatchOptions.from_resource_version("6"),
+                )?
+                defer marrow.kube.WatchHandle.close(move w)
+
+                let ev1 = w.next_typed<StubWidget>()?
+                let .Some(marrow.kube.WatchEvent.Added(added)) = ev1 else { assert false }
+                assert added.metadata.name == "w2"
+                assert added.metadata.resource_version == "7"
+
+                let ev2 = w.next_typed<StubWidget>()?
+                let .Some(marrow.kube.WatchEvent.Modified(modified)) = ev2 else { assert false }
+                assert modified.spec.replicas == 9
+                assert modified.metadata.resource_version == "8"
+
+                let ev3 = w.next_typed<StubWidget>()?
+                let .Some(marrow.kube.WatchEvent.Bookmark { resource_version }) = ev3 else { assert false }
+                assert resource_version == "10"
+
+                let ev4 = w.next_typed<StubWidget>()?
+                assert ev4 is .None
+            }
+        }
+
+        captured.with_mutex { mut log =>
+            assert log.len() == 3
+            assert log[0].contains("GET /apis/apps.marrow.io/v1/namespaces/default/widgets/w1")
+            assert log[0].contains("Authorization: Bearer ffitls-loopback-token")
+            assert log[1].contains("POST /apis/apps.marrow.io/v1/namespaces/default/widgets")
+            assert log[1].contains("Authorization: Bearer ffitls-loopback-token")
+            assert log[1].contains("Content-Type: application/json")
+            assert log[1].contains("\"replicas\":7")
+            assert log[2].contains("watch=true")
+            assert log[2].contains("allowWatchBookmarks=true")
+            assert log[2].contains("Authorization: Bearer ffitls-loopback-token")
+        }
+    }
+}
+
+test "LibcurlDriver maps connection refused to TransportError.ConnectionFailed" {
+    provide { std.sys.Host } {
+        let unused_port: u16 = {
+            let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+            let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+            defer close_fd_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+
+        let cluster = marrow.kube.ClusterConfig.new("http://127.0.0.1:$unused_port")
+        let config = build_ffitls_config(cluster)
+        provide { LibcurlDriver, marrow.kube.http.FfiTls(config), marrow.kube.Api.Live } {
+            let res = try marrow.kube.Api.get(
+                marrow.core.Gvr.core("v1", "namespaces"),
+                "",
+                "default",
+            )
+            let .Err(err) = res else { assert false }
+            match err {
+                .Transport(te) => assert te is .ConnectionFailed { .. }
+                _ => assert false
+            }
+        }
+    }
+}
+
+priv fn run_cmd_ok(
+    program: str,
+    args: Vec<str>,
+) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+priv fn abort_child_quiet(move child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn close_temp_dir_quiet(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    std.r#test.TempDir.close(move tmp) ?? ()
+}
+
+test "Hermetic in-memory mTLS HTTPS GET, watch, min_tls_version, and CA/ClientCert checks via CURLOPT_*_BLOB" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-ffitls-mtls-")?
+        defer close_temp_dir_quiet(move tmp)
+        let dir = tmp.path()
+
+        let ca_key = std.path.join(dir, "ca.key")
+        let ca_crt = std.path.join(dir, "ca.crt")
+        let srv_key = std.path.join(dir, "server.key")
+        let srv_csr = std.path.join(dir, "server.csr")
+        let srv_crt = std.path.join(dir, "server.crt")
+        let srv_ext = std.path.join(dir, "server.ext")
+        let cli_key = std.path.join(dir, "client.key")
+        let cli_csr = std.path.join(dir, "client.csr")
+        let cli_crt = std.path.join(dir, "client.crt")
+        let cli_ext = std.path.join(dir, "client.ext")
+        let srv_py = std.path.join(dir, "server.py")
+
+        std.sys.write_text(srv_ext, "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")?
+        std.sys.write_text(cli_ext, "extendedKeyUsage=clientAuth\n")?
+
+        let ok = run_cmd_ok("openssl", ["genrsa", "-out", ca_key.clone(), "2048"])
+            && run_cmd_ok("openssl", ["req", "-x509", "-new", "-nodes", "-key", ca_key.clone(), "-sha256", "-days", "1", "-subj", "/CN=marrow-test-ca", "-out", ca_crt.clone()])
+            && run_cmd_ok("openssl", ["genrsa", "-out", srv_key.clone(), "2048"])
+            && run_cmd_ok("openssl", ["req", "-new", "-key", srv_key.clone(), "-subj", "/CN=127.0.0.1", "-out", srv_csr.clone()])
+            && run_cmd_ok("openssl", ["x509", "-req", "-in", srv_csr.clone(), "-CA", ca_crt.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial", "-out", srv_crt.clone(), "-days", "1", "-sha256", "-extfile", srv_ext.clone()])
+            && run_cmd_ok("openssl", ["genrsa", "-out", cli_key.clone(), "2048"])
+            && run_cmd_ok("openssl", ["req", "-new", "-key", cli_key.clone(), "-subj", "/CN=marrow-operator", "-out", cli_csr.clone()])
+            && run_cmd_ok("openssl", ["x509", "-req", "-in", cli_csr.clone(), "-CA", ca_crt.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial", "-out", cli_crt.clone(), "-days", "1", "-sha256", "-extfile", cli_ext.clone()])
+        assert ok
+
+        let ca_pem = std.sys.Fs.read_text(ca_crt)?
+        let client_cert_pem = std.sys.Fs.read_text(cli_crt)?
+        let client_key_pem = std.sys.Fs.read_text(cli_key)?
+
+        let py_script = r#"import http.server, json, os, socketserver, ssl, sys
+d = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        cert = self.connection.getpeercert()
+        cn = ""
+        for rdn in cert.get("subject", ()):
+            for k, v in rdn:
+                if k == "commonName":
+                    cn = v
+        if "watch=true" in self.path:
+            l1 = json.dumps({"type": "ADDED", "object": {"apiVersion": "apps.marrow.io/v1", "kind": "Widget", "metadata": {"name": "mtls-w1", "namespace": "default", "resourceVersion": "21"}, "spec": {"replicas": 5}}}) + "\n"
+            l2 = json.dumps({"type": "BOOKMARK", "object": {"apiVersion": "apps.marrow.io/v1", "kind": "Widget", "metadata": {"resourceVersion": "22"}}}) + "\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            # Leave half a frame buffered across at least one cancellation poll.
+            import time
+            for line in (l1[:20], l1[20:], l2):
+                if line == l1[20:]:
+                    time.sleep(1.25)
+                b = line.encode("utf-8")
+                self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
+        body = json.dumps({"apiVersion": "v1", "kind": "NamespaceList", "metadata": {"resourceVersion": "42"}, "items": [{"metadata": {"name": "kube-system"}}, {"metadata": {"name": cn}}]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    def handle_error(self, request, client_address):
+        pass
+
+srv = S(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+ctx.load_cert_chain(os.path.join(d, "server.crt"), os.path.join(d, "server.key"))
+ctx.load_verify_locations(os.path.join(d, "ca.crt"))
+ctx.verify_mode = ssl.CERT_REQUIRED
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+print(f"PORT:{srv.server_address[1]}", flush=True)
+srv.serve_forever()
+"#
+        std.sys.write_text(srv_py, py_script)?
+
+        let srv_cmd = std.sys.command("python3")
+        std.sys.arg(mut srv_cmd, "-u")
+        std.sys.arg(mut srv_cmd, srv_py)
+        std.sys.arg(mut srv_cmd, dir)
+
+        let child = std.sys.spawn_io(srv_cmd, std.sys.SpawnOptions.piped())?
+        defer abort_child_quiet(move child)
+
+        let port_buf = std.bytes.Bytes.with_capacity(64)
+        for _ in 0..20 {
+            let _ = try child.read_stdout_within(mut port_buf, 500_000_000)
+            let s = port_buf.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+            if s.contains("\n") {
+                break
+            }
+        }
+        let port_line = port_buf.to_str()?.trim()
+        assert port_line.starts_with("PORT:")
+        let port_str: view str = port_line[5..port_line.len()]
+        let port = std.num.parse_u64(port_str)?
+
+        let base_url = "https://127.0.0.1:$port"
+
+        // 1. Untrusted CA (no ca_pem) must fail with TransportError.TlsError.
+        let no_ca_cfg = build_ffitls_config(marrow.kube.ClusterConfig {
+            server_url: base_url.clone(),
+            ca_pem: .None,
+            auth: marrow.kube.AuthConfig.ClientCert {
+                cert_pem: client_cert_pem.clone(),
+                key_pem: client_key_pem.clone(),
+            },
+        })
+        provide { LibcurlDriver, marrow.kube.http.FfiTls(no_ca_cfg), marrow.kube.Api.Live } {
+            let r = try marrow.kube.Api.list(
+                marrow.core.Gvr.core("v1", "namespaces"),
+                "",
+                marrow.kube.ListOptions.new(),
+            )
+            let .Err(e) = r else { assert false }
+            match e {
+                .Transport(te) => assert te is .TlsError { .. }
+                _ => assert false
+            }
+        }
+
+        // 2. Missing ClientCert when server enforces CERT_REQUIRED must fail.
+        let no_cert_cfg = build_ffitls_config(marrow.kube.ClusterConfig {
+            server_url: base_url.clone(),
+            ca_pem: .Some(ca_pem.clone()),
+            auth: marrow.kube.AuthConfig.None,
+        })
+        provide { LibcurlDriver, marrow.kube.http.FfiTls(no_cert_cfg), marrow.kube.Api.Live } {
+            let r = try marrow.kube.Api.list(
+                marrow.core.Gvr.core("v1", "namespaces"),
+                "",
+                marrow.kube.ListOptions.new(),
+            )
+            let .Err(e) = r else { assert false }
+            match e {
+                .Transport(te) => assert (te is .TlsError { .. }) || (te is .IoFailed { .. }) || (te is .StreamClosed { .. })
+                _ => assert false
+            }
+        }
+
+        // 3. Full in-memory mTLS (CAINFO_BLOB + SSLCERT_BLOB + SSLKEY_BLOB) GET + streaming watch!
+        let mtls_cfg = build_ffitls_config(marrow.kube.ClusterConfig {
+            server_url: base_url.clone(),
+            ca_pem: .Some(move ca_pem),
+            auth: marrow.kube.AuthConfig.ClientCert {
+                cert_pem: move client_cert_pem,
+                key_pem: move client_key_pem,
+            },
+        })
+        provide { LibcurlDriver, marrow.kube.http.FfiTls(mtls_cfg), marrow.kube.Api.Live } {
+            let ns_list = marrow.kube.Api.list(
+                marrow.core.Gvr.core("v1", "namespaces"),
+                "",
+                marrow.kube.ListOptions.new(),
+            )?
+            assert ns_list.metadata.resource_version == "42"
+            assert ns_list.raw_json.contains("\"kube-system\"")
+            assert ns_list.raw_json.contains("\"marrow-operator\"")
+
+            let w = marrow.kube.watch<StubWidget>(
+                "default",
+                marrow.kube.WatchOptions.from_resource_version("20"),
+            )?
+            defer marrow.kube.WatchHandle.close(move w)
+
+            let ev1 = w.next_typed<StubWidget>()?
+            let .Some(marrow.kube.WatchEvent.Added(added)) = ev1 else { assert false }
+            assert added.metadata.name == "mtls-w1"
+            assert added.spec.replicas == 5
+
+            let ev2 = w.next_typed<StubWidget>()?
+            let .Some(marrow.kube.WatchEvent.Bookmark { resource_version }) = ev2 else { assert false }
+            assert resource_version == "22"
+
+            let ev3 = w.next_typed<StubWidget>()?
+            assert ev3 is .None
+        }
+    }
+}
+
+test "Live mTLS direct HTTPS against kind-marrow-bench (skips gracefully when cluster absent)" {
+    provide { std.sys.Host } {
+        let loaded = try marrow.kube.http.load_kubeconfig(.None, .Some("kind-marrow-bench"))
+        let .Ok(cluster) = loaded else {
+            // Offline CI or workstation without kind-marrow-bench context in ~/.kube/config.
+            assert true
+            return
+        }
+
+        assert cluster.server_url.starts_with("https://")
+        assert cluster.ca_pem.is_some()
+        assert cluster.auth is .ClientCert { .. }
+
+        let config = build_ffitls_config(cluster)
+        provide { LibcurlDriver, marrow.kube.http.FfiTls(config), marrow.kube.Api.Live } {
+            let ns_gvr = marrow.core.Gvr.core("v1", "namespaces")
+            let ns_res = try marrow.kube.Api.list(ns_gvr, "", marrow.kube.ListOptions.new())
+            let ns_list = match ns_res {
+                .Ok(list) => move list
+                .Err(marrow.kube.Error.Transport(te)) => {
+                    // Gracefully skip if kind cluster container is stopped/unreachable.
+                    if te is .ConnectionFailed { .. } || te is .Timeout { .. } || te is .DnsFailed { .. } {
+                        assert true
+                        return
+                    }
+                    assert false
+                    return
+                }
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+
+            assert ns_list.raw_json.contains("\"kube-system\"")
+            assert ns_list.raw_json.contains("\"default\"")
+            assert !ns_list.metadata.resource_version.is_empty()
+
+            let cj_gvr = marrow.core.Gvr.new("batch", "v1", "cronjobs")
+            let cj_list = marrow.kube.Api.list(cj_gvr, "", marrow.kube.ListOptions.new())?
+            assert cj_list.raw_json.contains("\"CronJobList\"")
+            assert !cj_list.metadata.resource_version.is_empty()
+
+            // Verify real direct HTTPS mTLS streaming watch over curl_multi (1s server timeout).
+            let w = marrow.kube.Api.watch(
+                ns_gvr,
+                "",
+                marrow.kube.WatchOptions.from_resource_version(ns_list.metadata.resource_version)
+                    .with_timeout_seconds(1),
+            )?
+            defer marrow.kube.WatchHandle.close(move w)
+            let _ = w.next()?
+        }
+    }
+}
+
+test "Concurrent close defers releasing a stream until its exclusive reader finishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlTls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let table = make_stream_table()
+        defer close_all_streams_and_release(move table)
+        scope {
+            let server = fork {
+                let _ = serve_one_http_response(listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", "") ?? ""
+            }
+            defer std.tasks.Task.join_ok(move server)
+            let config = build_ffitls_config(marrow.kube.ClusterConfig.new("http://127.0.0.1:$port"))
+            let stream = open_native_stream(table, config, marrow.kube.HttpRequest.new(.Get, "/watch"))?
+            let id = stream.into_stream().into_raw_id()
+            // Pause a read after claiming the handle to deterministically exercise both races.
+            let .Some(handle) = claim_stream(table, id) else { assert false }
+            defer return_stream(table, id, handle)
+            let second = try read_native_stream(table, id)
+            assert second is .Err(.ProtocolError { .. })
+            close_native_stream(table, id)
+            close_native_stream(table, id)
+            assert read_native_stream(table, id)? is .Eof
+            assert CurlTls.stream_status(handle) == 200
+        }
+    }
+}
+
+test "Header encoding rejects invalid names and control characters without echoing credentials" {
+    let bad = [
+        marrow.kube.HttpHeader.new("", "secret"),
+        marrow.kube.HttpHeader.new("A:B", "secret"),
+        marrow.kube.HttpHeader.new("A\nB", "secret"),
+        marrow.kube.HttpHeader.new("Authorization", "Bearer secret\r\nX-Test: value"),
+        marrow.kube.HttpHeader.new("Authorization", "secret\r"),
+        marrow.kube.HttpHeader.new("Authorization", "secret\n"),
+        marrow.kube.HttpHeader.new("Authorization", "secret\0"),
+    ]
+    for i in 0..bad.len() {
+        let result = try encode_headers_crlf([bad[i].clone()])
+        let .Err(.ProtocolError { detail }) = result else { assert false }
+        assert !detail.contains("secret")
+    }
+    assert encode_headers_crlf([marrow.kube.HttpHeader.new("X-Test", "a\tb")])? == std.bytes.of_str("X-Test: a\tb\r\n")
+}

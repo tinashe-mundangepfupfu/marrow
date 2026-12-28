@@ -1,0 +1,61 @@
+namespace marrow.kube
+
+test "errors classification predicates and actionable Show formatting" {
+    let nf = Error.from_status(marrow.core.StatusError.not_found("widgets default/w1", "not found"))
+    assert nf.is_not_found()
+    assert !nf.is_already_exists()
+    assert !nf.is_conflict()
+    assert !nf.is_gone()
+    assert !nf.is_invalid()
+    assert !nf.is_rate_limited()
+    assert !nf.is_retryable()
+    assert nf.status_error().is_some()
+    let nf_text = std.text.show(nf)
+    assert nf_text.contains("404")
+    assert nf_text.contains("NotFound")
+    assert nf_text.contains("widgets default/w1")
+
+    let ae = Error.from_status(marrow.core.StatusError.already_exists("widgets default/w1", "exists"))
+    assert ae.is_already_exists()
+    assert !ae.is_conflict()
+
+    let cf = Error.from_status(marrow.core.StatusError.conflict("widgets default/w1", "rv mismatch"))
+    assert cf.is_conflict()
+    assert !cf.is_already_exists()
+
+    let gone = Error.from_status(marrow.core.StatusError.gone("too old rv"))
+    assert gone.is_gone()
+
+    let inv = Error.from_status(marrow.core.StatusError.invalid("widgets default/w1", "bad field"))
+    assert inv.is_invalid()
+
+    let rl = Error.from_status(marrow.core.StatusError.too_many_requests("slow down", .Some(5)))
+    assert rl.is_rate_limited()
+    assert rl.is_retryable()
+    assert std.text.show(rl).contains("retry after 5s")
+
+    let tr_retry = Error.from_transport(TransportError.Timeout { detail: "deadline exceeded" })
+    assert tr_retry.is_retryable()
+    assert tr_retry.status_error().is_none()
+    assert std.text.show(tr_retry).contains("timeout")
+
+    let tr_tls = Error.from_transport(TransportError.TlsError { detail: "bad cert" })
+    assert !tr_tls.is_retryable()
+    assert std.text.show(tr_tls).contains("TLS error")
+
+    let dec = Error.decode("widget", "unexpected EOF")
+    assert !dec.is_retryable()
+    assert std.text.show(dec).contains("widget")
+
+    let bad_req = Error.invalid_request("empty name", "pass metadata.name")
+    assert !bad_req.is_retryable()
+    assert std.text.show(bad_req).contains("pass metadata.name")
+
+    let cfg_err = ConfigError.ContextNotFound {
+        name: "prod",
+        available: ["dev", "staging"],
+    }
+    let cfg_text = std.text.show(cfg_err)
+    assert cfg_text.contains("prod")
+    assert cfg_text.contains("dev, staging")
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "marrow_cli"
+    entry: "marrow.cli.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_schema", caps: [] }
+        Dep { name: "marrow_webhook", caps: [] }
+    ]
+}

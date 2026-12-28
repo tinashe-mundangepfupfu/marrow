@@ -1,0 +1,4 @@
+namespace marrow.ctrl
+
+/// Returns the Marrow controller runtime version.
+pub fn version() -> str { marrow.core.version() }

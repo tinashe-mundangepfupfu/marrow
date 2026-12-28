@@ -1,0 +1,499 @@
+namespace marrow.kube.http
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+priv struct StubWidgetSpec {
+    replicas: u64 = 1,
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+priv struct StubWidgetStatus {
+    ready: u64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct StubWidget {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: StubWidgetSpec = StubWidgetSpec {},
+    @std.Json(omit_empty)
+    status: Option<StubWidgetStatus> = .None,
+}
+
+impl marrow.kube.Resource for StubWidget {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("apps.marrow.io", "v1", "Widget")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("apps.marrow.io", "v1", "widgets")
+    }
+    fn is_namespaced() -> bool {
+        true
+    }
+    fn meta(obj: StubWidget) -> view marrow.core.ObjectMeta {
+        obj.metadata
+    }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "validate_blood_http_config accepts supported configs and rejects ClientCert and insecure TLS" {
+    let http_cfg = marrow.kube.ClusterConfig.new("http://127.0.0.1:8001")
+    validate_blood_http_config(http_cfg)?
+
+    let bearer_cfg = marrow.kube.ClusterConfig {
+        server_url: "https://10.96.0.1:443",
+        auth: marrow.kube.AuthConfig.BearerToken("sa-token"),
+        ca_pem: .Some("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n"),
+    }
+    validate_blood_http_config(bearer_cfg)?
+
+    let basic_cfg = marrow.kube.ClusterConfig {
+        server_url: "https://k8s.local:6443",
+        auth: marrow.kube.AuthConfig.Basic { username: "admin", password: "pw" },
+    }
+    validate_blood_http_config(basic_cfg)?
+
+    // Invalid scheme rejected with InvalidUrl.
+    let bad_scheme = marrow.kube.ClusterConfig.new("ftp://127.0.0.1:6443")
+    let r_bad = try validate_blood_http_config(bad_scheme)
+    let .Err(e_bad) = r_bad else { assert false }
+    assert e_bad is .InvalidUrl { .. }
+
+    // ClientCert rejected with UnsupportedAuth referencing DEBT-005.
+    let mtls_cfg = marrow.kube.ClusterConfig {
+        server_url: "https://127.0.0.1:6443",
+        auth: marrow.kube.AuthConfig.ClientCert { cert_pem: "C", key_pem: "K" },
+    }
+    let r_mtls = try validate_blood_http_config(mtls_cfg)
+    let .Err(e_mtls) = r_mtls else { assert false }
+    match e_mtls {
+        .UnsupportedAuth { detail, hint } => {
+            assert detail.contains("DEBT-005")
+            assert hint.contains("kubectl proxy")
+        }
+        _ => assert false
+    }
+
+    // insecure_skip_tls_verify rejected with UnsupportedAuth referencing DEBT-005.
+    let insecure_cfg = marrow.kube.ClusterConfig {
+        server_url: "https://127.0.0.1:6443",
+        insecure_skip_tls_verify: true,
+    }
+    let r_ins = try validate_blood_http_config(insecure_cfg)
+    let .Err(e_ins) = r_ins else { assert false }
+    match e_ins {
+        .UnsupportedAuth { detail, hint } => {
+            assert detail.contains("DEBT-005")
+            assert hint.contains("FfiTls")
+        }
+        _ => assert false
+    }
+}
+
+test "KubeCaRoots returns RootSource.Pem with exact CA bytes" {
+    let pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n"
+    provide { KubeCaRoots(pem) } {
+        let roots = std.sys.TlsRoots.system_roots()?
+        match roots {
+            .Pem { bytes } => {
+                assert bytes.to_str()? == pem
+            }
+            .Der { .. } => assert false
+        }
+    }
+}
+
+test "BloodHttpOverClient + Api.Live full CRUD and Bearer auth over http.Client.Stub" {
+    let w1_json = "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\",\"resourceVersion\":\"1\"},\"spec\":{\"replicas\":2}}"
+    let w1_patched_json = "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\",\"resourceVersion\":\"2\"},\"spec\":{\"replicas\":2},\"status\":{\"ready\":2}}"
+
+    let stub_cfg = http.ClientStubConfig {}
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Post),
+            matcher: http.StubMatch.Exact { path: "/apis/apps.marrow.io/v1/namespaces/default/widgets" },
+            reply: http.StubReply.Ok { status: 201, body: str_bytes(w1_json) },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Get),
+            matcher: http.StubMatch.Exact { path: "/apis/apps.marrow.io/v1/namespaces/default/widgets/w1" },
+            reply: http.StubReply.Ok { status: 200, body: str_bytes(w1_json) },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Patch),
+            matcher: http.StubMatch.Exact { path: "/apis/apps.marrow.io/v1/namespaces/default/widgets/w1/status" },
+            reply: http.StubReply.Ok { status: 200, body: str_bytes(w1_patched_json) },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Delete),
+            matcher: http.StubMatch.Exact { path: "/apis/apps.marrow.io/v1/namespaces/default/widgets/w1" },
+            reply: http.StubReply.Ok { status: 200, body: str_bytes("{\"status\":\"Success\"}") },
+        })
+
+    let cfg = marrow.kube.ClusterConfig {
+        server_url: "https://k8s.test:6443/",
+        auth: marrow.kube.AuthConfig.BearerToken("super-secret-token"),
+    }
+
+    provide { http.Client.Stub(move stub_cfg), BloodHttpOverClient(cfg), marrow.kube.Api.Live } {
+        let initial = StubWidget {
+            type_meta: marrow.core.TypeMeta.new("apps.marrow.io/v1", "Widget"),
+            metadata: marrow.core.ObjectMeta.named("default", "w1"),
+            spec: StubWidgetSpec { replicas: 2 },
+        }
+        let created = marrow.kube.create<StubWidget>("default", initial)?
+        assert created.metadata.name == "w1"
+        assert created.metadata.resource_version == "1"
+
+        let fetched = marrow.kube.get<StubWidget>("default", "w1")?
+        assert fetched.spec.replicas == 2
+
+        let updated = marrow.kube.patch_status<StubWidget>(
+            "default",
+            "w1",
+            marrow.core.PatchType.Merge,
+            "{\"status\":{\"ready\":2}}",
+        )?
+        assert updated.status == .Some(StubWidgetStatus { ready: 2 })
+
+        marrow.kube.delete<StubWidget>("default", "w1", marrow.kube.DeleteOptions.new())?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4
+        assert reqs[0].url == "https://k8s.test:6443/apis/apps.marrow.io/v1/namespaces/default/widgets"
+        assert reqs[1].url == "https://k8s.test:6443/apis/apps.marrow.io/v1/namespaces/default/widgets/w1"
+        assert reqs[2].url == "https://k8s.test:6443/apis/apps.marrow.io/v1/namespaces/default/widgets/w1/status"
+        assert reqs[3].url == "https://k8s.test:6443/apis/apps.marrow.io/v1/namespaces/default/widgets/w1?propagationPolicy=Background"
+
+        for i in 0..reqs.len() {
+            assert reqs[i].headers.get("Authorization") == .Some("Bearer super-secret-token")
+        }
+        assert reqs[0].headers.get("Content-Type") == .Some("application/json")
+        assert reqs[2].headers.get("Content-Type") == .Some("application/merge-patch+json")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "BloodHttpOverClient injects RFC 4648 Basic Authorization header" {
+    let stub_cfg = http.ClientStubConfig {}
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Get),
+            matcher: http.StubMatch.Exact { path: "/api/v1/namespaces/default/configmaps/cm1" },
+            reply: http.StubReply.Ok { status: 200, body: str_bytes("{\"metadata\":{\"name\":\"cm1\"}}") },
+        })
+
+    let cfg = marrow.kube.ClusterConfig {
+        server_url: "https://k8s.test:6443",
+        auth: marrow.kube.AuthConfig.Basic { username: "alice", password: "s3cr3t" },
+    }
+
+    provide { http.Client.Stub(move stub_cfg), BloodHttpOverClient(cfg), marrow.kube.Api.Live } {
+        let gvr = marrow.core.Gvr.core("v1", "configmaps")
+        let _ = marrow.kube.Api.get(gvr, "default", "cm1")?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].headers.get("Authorization") == .Some("Basic YWxpY2U6czNjcjN0")
+    }
+}
+
+test "BloodHttpOverClient + Api.Live maps 404, 409, 410, 429 and transport errors" {
+    let retry_hdrs = http.ClientHeaders.new()
+    retry_hdrs.set("Retry-After", "7")?
+
+    let stub_cfg = http.ClientStubConfig {}
+        .with_route(http.StubRoute {
+            matcher: http.StubMatch.Exact { path: "/api/v1/namespaces/default/configmaps/missing" },
+            reply: http.StubReply.Ok {
+                status: 404,
+                body: str_bytes("{\"kind\":\"Status\",\"code\":404,\"reason\":\"NotFound\",\"message\":\"cm missing\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            matcher: http.StubMatch.Exact { path: "/api/v1/namespaces/default/configmaps/conflict" },
+            reply: http.StubReply.Ok {
+                status: 409,
+                body: str_bytes("{\"kind\":\"Status\",\"code\":409,\"reason\":\"Conflict\",\"message\":\"stale rv\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            matcher: http.StubMatch.Exact { path: "/api/v1/namespaces/default/configmaps/gone" },
+            reply: http.StubReply.Ok {
+                status: 410,
+                body: str_bytes("{\"kind\":\"Status\",\"code\":410,\"reason\":\"Gone\",\"message\":\"rv too old\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            matcher: http.StubMatch.Exact { path: "/api/v1/namespaces/default/configmaps/throttled" },
+            reply: http.StubReply.Ok {
+                status: 429,
+                headers: retry_hdrs,
+                body: str_bytes("{\"kind\":\"Status\",\"code\":429,\"reason\":\"TooManyRequests\",\"message\":\"slow down\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            matcher: http.StubMatch.Exact { path: "/api/v1/namespaces/default/configmaps/timeout" },
+            reply: http.StubReply.Err { kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Header } },
+        })
+        .with_route(http.StubRoute {
+            matcher: http.StubMatch.Exact { path: "/api/v1/namespaces/default/configmaps/dns" },
+            reply: http.StubReply.Err { kind: http.RequestError.Dns { host: "k8s.test", detail: "nxdomain" } },
+        })
+
+    let cfg = marrow.kube.ClusterConfig.new("https://k8s.test:6443")
+    let gvr = marrow.core.Gvr.core("v1", "configmaps")
+
+    provide { http.Client.Stub(move stub_cfg), BloodHttpOverClient(cfg), marrow.kube.Api.Live } {
+        let r404 = try marrow.kube.Api.get(gvr, "default", "missing")
+        let .Err(e404) = r404 else { assert false }
+        assert e404.is_not_found()
+
+        let r409 = try marrow.kube.Api.update(gvr, "default", "conflict", "{}")
+        let .Err(e409) = r409 else { assert false }
+        assert e409.is_conflict()
+
+        let r410 = try marrow.kube.Api.get(gvr, "default", "gone")
+        let .Err(e410) = r410 else { assert false }
+        assert e410.is_gone()
+
+        let r429 = try marrow.kube.Api.get(gvr, "default", "throttled")
+        let .Err(e429) = r429 else { assert false }
+        assert e429.is_rate_limited()
+        let .Some(st429) = e429.status_error() else { assert false }
+        assert st429.retry_after_seconds == .Some(7)
+
+        let r_to = try marrow.kube.Api.get(gvr, "default", "timeout")
+        let .Err(e_to) = r_to else { assert false }
+        assert e_to.is_retryable()
+        match e_to {
+            .Transport(te) => assert te is .Timeout { .. }
+            _ => assert false
+        }
+
+        let r_dns = try marrow.kube.Api.get(gvr, "default", "dns")
+        let .Err(e_dns) = r_dns else { assert false }
+        match e_dns {
+            .Transport(te) => assert te is .DnsFailed { .. }
+            _ => assert false
+        }
+    }
+}
+
+test "BloodHttpOverClient + Api.Live chunked NDJSON watch streams typed events, Bookmark, and closes cleanly" {
+    let ndjson = "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\",\"resourceVersion\":\"11\"},\"spec\":{\"replicas\":1}}}\n{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\",\"resourceVersion\":\"12\"},\"spec\":{\"replicas\":3}}}\n{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"resourceVersion\":\"15\"}}}\n"
+
+    let stub_cfg = http.ClientStubConfig {}
+        .with_chunk_size(19)
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Get),
+            matcher: http.StubMatch.Prefix { prefix: "/apis/apps.marrow.io/v1/namespaces/default/widgets" },
+            reply: http.StubReply.Ok { status: 200, body: str_bytes(ndjson) },
+        })
+
+    let cfg = marrow.kube.ClusterConfig {
+        server_url: "https://k8s.test:6443",
+        auth: marrow.kube.AuthConfig.BearerToken("watch-token"),
+    }
+
+    provide { http.Client.Stub(move stub_cfg), BloodHttpOverClient(cfg), marrow.kube.Api.Live } {
+        {
+            let w = marrow.kube.watch<StubWidget>(
+                "default",
+                marrow.kube.WatchOptions.from_resource_version("10"),
+            )?
+            defer marrow.kube.WatchHandle.close(move w)
+            assert http.ClientStubCtrl.open_body_count() == 1
+
+            let ev1 = w.next_typed<StubWidget>()?
+            let .Some(marrow.kube.WatchEvent.Added(a1)) = ev1 else { assert false }
+            assert a1.metadata.name == "w1"
+            assert a1.spec.replicas == 1
+
+            let ev2 = w.next_typed<StubWidget>()?
+            let .Some(marrow.kube.WatchEvent.Modified(m2)) = ev2 else { assert false }
+            assert m2.spec.replicas == 3
+
+            let ev3 = w.next_typed<StubWidget>()?
+            let .Some(marrow.kube.WatchEvent.Bookmark { resource_version }) = ev3 else { assert false }
+            assert resource_version == "15"
+
+            let ev4 = w.next_typed<StubWidget>()?
+            assert ev4 is .None
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer watch-token")
+        assert reqs[0].url.contains("watch=true")
+        assert reqs[0].url.contains("allowWatchBookmarks=true")
+        assert reqs[0].url.contains("resourceVersion=10")
+    }
+}
+
+test "BloodHttpOverClient preserves final bytes when chunk.done is true and handles mid-stream BodyErr" {
+    let partial_line = "{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"99\"}}}\n"
+    let stub_cfg = http.ClientStubConfig {}
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Get),
+            matcher: http.StubMatch.Prefix { prefix: "/api/v1/namespaces/default/configmaps" },
+            reply: http.StubReply.BodyErr {
+                status: 200,
+                prefix: str_bytes(partial_line),
+                kind: http.RequestError.BodyRead { detail: "connection reset by peer" },
+            },
+        })
+
+    let cfg = marrow.kube.ClusterConfig.new("https://k8s.test:6443")
+    let gvr = marrow.core.Gvr.core("v1", "configmaps")
+
+    provide { http.Client.Stub(move stub_cfg), BloodHttpOverClient(cfg), marrow.kube.Api.Live } {
+        let w = marrow.kube.Api.watch(gvr, "default", marrow.kube.WatchOptions.new())?
+        defer marrow.kube.WatchHandle.close(move w)
+
+        let ev1 = w.next()?
+        let .Some(raw1) = ev1 else { assert false }
+        assert raw1.kind == .Bookmark
+        assert raw1.resource_version == "99"
+
+        let ev2 = try w.next()
+        let .Err(err) = ev2 else { assert false }
+        match err {
+            .Transport(te) => assert te is .StreamClosed { .. }
+            _ => assert false
+        }
+    }
+}
+
+test "BloodHttp layer eagerly rejects unsupported config and compiles directly with Api.Live" {
+    provide { std.sys.Host } {
+        let bad_cfg = marrow.kube.ClusterConfig {
+            server_url: "https://127.0.0.1:6443",
+            insecure_skip_tls_verify: true,
+        }
+        let r: Result<u64, marrow.kube.TransportError> = try {
+            provide { BloodHttp(bad_cfg), marrow.kube.Api.Live } {
+                let _ = try marrow.kube.Api.get(marrow.core.Gvr.core("v1", "configmaps"), "default", "x")
+                1
+            }
+        }
+        let .Err(e) = r else { assert false }
+        assert e is .UnsupportedAuth { .. }
+    }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn format_chunk(payload: str) -> str {
+    let hex_digits = "0123456789abcdef"
+    let n = payload.len()
+    let rev = std.bytes.Bytes.new()
+    if n == 0 {
+        rev.push_byte('0')
+    } else {
+        let cur = n
+        while cur > 0 {
+            rev.push_byte(hex_digits.byte(cur & 0x0f))
+            cur = cur >> 4
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len() + payload.len() + 4)
+    let rv = rev.view_of()
+    let i = rv.len
+    while i > 0 {
+        i -= 1
+        out.push_byte(rv[i])
+    }
+    out.push_str("\r\n")
+    out.push_str(payload)
+    out.push_str("\r\n")
+    out.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn serve_one_http_response(listener: std.os.Fd, raw_response: str, tail: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer close_fd_quiet(move conn)
+    let rx = std.bytes.Bytes.with_capacity(1024)
+    let _ = try std.sys.Net.recv_upto(conn, mut rx, 4096)
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str(raw_response).view_of())
+    if !tail.is_empty() {
+        // Resume an outstanding reactor read after a one-second cancellation poll.
+        std.sys.Clock.sleep(std.time.nanos(1_250_000_000))
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(tail).view_of())
+    }
+    let _ = try std.sys.Net.shutdown_write(conn)
+    rx.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+test "AC-212 BloodHttp + Api.Live live loopback GET and chunked NDJSON watch over real TCP socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let get_body = "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"live1\",\"namespace\":\"default\",\"resourceVersion\":\"5\"},\"spec\":{\"replicas\":4}}"
+        let get_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${get_body.len()}\r\nConnection: close\r\n\r\n$get_body"
+
+        let watch_line1 = "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"live1\",\"namespace\":\"default\",\"resourceVersion\":\"6\"},\"spec\":{\"replicas\":4}}}\n"
+        let watch_line2 = "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"resourceVersion\":\"9\"}}}\n"
+        let chunk1 = format_chunk(watch_line1)
+        let chunk2 = format_chunk(watch_line2)
+        let watch_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n$chunk1"
+        let watch_tail = "${chunk2}0\r\n\r\n"
+
+        let cfg = marrow.kube.ClusterConfig {
+            server_url: "http://127.0.0.1:$port",
+            auth: marrow.kube.AuthConfig.BearerToken("loopback-token"),
+        }
+
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+
+        scope {
+            let server_task = fork {
+                let s = captured.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let req1 = serve_one_http_response(listener, get_resp, "") ?? ""
+                let req2 = serve_one_http_response(listener, watch_resp, watch_tail) ?? ""
+                s.with_mutex { mut log =>
+                    log.push(move req1)
+                    log.push(move req2)
+                }
+            }
+            defer std.tasks.Task.join_ok(move server_task)
+
+            provide { BloodHttp(cfg), marrow.kube.Api.Live } {
+                let fetched = marrow.kube.get<StubWidget>("default", "live1")?
+                assert fetched.metadata.name == "live1"
+                assert fetched.spec.replicas == 4
+
+                let w = marrow.kube.watch<StubWidget>("default", marrow.kube.WatchOptions.from_resource_version("5"))?
+                defer marrow.kube.WatchHandle.close(move w)
+
+                let ev1 = w.next_typed<StubWidget>()?
+                let .Some(marrow.kube.WatchEvent.Added(added)) = ev1 else { assert false }
+                assert added.metadata.name == "live1"
+                assert added.metadata.resource_version == "6"
+
+                let ev2 = w.next_typed<StubWidget>()?
+                let .Some(marrow.kube.WatchEvent.Bookmark { resource_version }) = ev2 else { assert false }
+                assert resource_version == "9"
+
+                let ev3 = w.next_typed<StubWidget>()?
+                assert ev3 is .None
+            }
+        }
+
+        captured.with_mutex { mut log =>
+            assert log.len() == 2
+            assert log[0].contains("GET /apis/apps.marrow.io/v1/namespaces/default/widgets/live1")
+            assert log[0].contains("Authorization: Bearer loopback-token")
+            assert log[1].contains("watch=true")
+            assert log[1].contains("Authorization: Bearer loopback-token")
+        }
+    }
+}

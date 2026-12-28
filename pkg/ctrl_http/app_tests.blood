@@ -1,0 +1,173 @@
+namespace marrow.ctrl.http
+
+priv fn sample_kubeconfig(server: str, ns: str) -> str {
+    "apiVersion: v1\nkind: Config\ncurrent-context: ctx\nclusters:\n  - name: c\n    cluster:\n      server: ${server}\ncontexts:\n  - name: ctx\n    context:\n      cluster: c\n      namespace: ${ns}\nusers: []\n"
+}
+
+test "OperatorConfig defaults and fluent builders preserve every field accurately" {
+    let def = OperatorConfig.default()
+    assert def.name == "marrow-operator"
+    assert def.server.is_none()
+    assert def.ns == ""
+    assert def.probe_addr == "127.0.0.1:8081"
+    assert def.concurrency == 2u64
+    assert def.resync_secs == 0u64
+    assert def.api_qps == 0u64
+    assert def.api_burst == 30u64
+    assert def.enable_cache
+    assert def.include_process_metrics
+    assert !def.leader_elect
+    assert def.lease_ns == "default"
+    assert def.lease_name == ""
+    assert def.holder_id == ""
+
+    let built = OperatorConfig.new("cronjob-op")
+        .with_server(.Some("https://10.0.0.5:6443"))
+        .with_ns("batch")
+        .with_probe_addr("0.0.0.0:9090")
+        .with_concurrency(4u64)
+        .with_resync_secs(5u64)
+        .with_rate_limit(20u64, 40u64)
+        .with_cache(false)
+        .with_process_metrics(false)
+        .with_leader_elect("kube-system", "cronjob-leader", "pod-0")
+
+    assert built.name == "cronjob-op"
+    assert built.server == .Some("https://10.0.0.5:6443")
+    assert built.ns == "batch"
+    assert built.probe_addr == "0.0.0.0:9090"
+    assert built.concurrency == 4u64
+    assert built.resync_secs == 5u64
+    assert built.api_qps == 20u64
+    assert built.api_burst == 40u64
+    assert !built.enable_cache
+    assert !built.include_process_metrics
+    assert built.leader_elect
+    assert built.lease_ns == "kube-system"
+    assert built.lease_name == "cronjob-leader"
+    assert built.holder_id == "pod-0"
+
+    // Zero concurrency clamps safely to 1.
+    let clamped = OperatorConfig.new("clamped").with_concurrency(0u64)
+    assert clamped.concurrency == 1u64
+}
+
+test "resolve_cluster_config prefers explicit server, falls back to load_auto via KUBECONFIG, else defaults" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        // 1. No server and no kubeconfig -> falls back to default 127.0.0.1:8001.
+        let def_cfg = resolve_cluster_config(OperatorConfig.new("test-op"))
+        assert def_cfg.server_url == "http://127.0.0.1:8001"
+
+        // 2. KUBECONFIG present in MemFs -> load_auto resolves cluster URL & namespace.
+        std.sys.Fs.make_dir_all("/etc/kube")?
+        std.sys.write_text("/etc/kube/config", sample_kubeconfig("https://10.96.0.1:443", "prod"))?
+        std.sys.Env.TestControl.set("KUBECONFIG", "/etc/kube/config")
+
+        let auto_cfg = resolve_cluster_config(OperatorConfig.new("test-op"))
+        assert auto_cfg.server_url == "https://10.96.0.1:443"
+        assert auto_cfg.default_ns == "prod"
+
+        // 3. Explicit config.server overrides KUBECONFIG.
+        let override_op = OperatorConfig.new("test-op")
+            .with_server(.Some("  http://127.0.0.1:18080  "))
+        let explicit_cfg = resolve_cluster_config(override_op)
+        assert explicit_cfg.server_url == "http://127.0.0.1:18080"
+
+        // 4. Whitespace-only server falls back to load_auto.
+        let blank_op = OperatorConfig.new("test-op").with_server(.Some("   "))
+        let fallback_cfg = resolve_cluster_config(blank_op)
+        assert fallback_cfg.server_url == "https://10.96.0.1:443"
+    }
+}
+
+test "build_manager_config and OperatorRuntime initialize and release cleanly" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("POD_NAME", "cronjob-pod-1")
+
+        let op_cfg = OperatorConfig.new("marrow-cronjob")
+            .with_ns("jobs")
+            .with_rate_limit(15u64, 25u64)
+            .with_leader_elect("", "", "")
+
+        let mgr_cfg = build_manager_config(op_cfg)
+        assert mgr_cfg.name == "marrow-cronjob"
+        let .Some(lease) = mgr_cfg.leader_election else {
+            assert false
+            return
+        }
+        assert lease.ns == "jobs"
+        assert lease.name == "marrow-cronjob-leader"
+        assert lease.holder_identity == "cronjob-pod-1"
+
+        let rt = OperatorRuntime.new(op_cfg)
+        assert rt.config().name == "marrow-cronjob"
+        assert rt.cluster_config().server_url == "http://127.0.0.1:8001"
+        let rc = rt.raw_cache()
+        assert rc.hits() == 0u64
+        marrow.ctrl.RawCache.close(move rc)
+        let lim = rt.limiter()
+        assert lim.allowed_count() == 0u64
+        marrow.ctrl.ApiRateLimiter.close(move lim)
+        OperatorRuntime.close(move rt)
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct FakeItem {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    suspended: bool = false,
+}
+
+impl marrow.kube.Resource for FakeItem {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("test.io", "v1", "FakeItem") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("test.io", "v1", "fakeitems") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: FakeItem) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+priv fn fake_item_is_active(item: FakeItem) -> bool { !item.suspended }
+
+test "run_smart_resync_loop enqueues only items matching should_resync predicate" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+
+        let store = marrow.ctrl.Store.new<FakeItem>()
+        let _ = store.upsert(FakeItem {
+            metadata: marrow.core.ObjectMeta.named("default", "active-1"),
+            suspended: false,
+        })
+        let _ = store.upsert(FakeItem {
+            metadata: marrow.core.ObjectMeta.named("default", "paused-1"),
+            suspended: true,
+        })
+        let reader = store.reader()
+        marrow.ctrl.Store.close(move store)
+        defer marrow.ctrl.StoreReader.close(move reader)
+
+        let queue = marrow.ctrl.WorkQueue.new<marrow.core.NamespacedName>(marrow.ctrl.RateLimiterConfig.default())
+        defer marrow.ctrl.WorkQueue.close(move queue)
+
+        let src = std.tasks.CancelSource.new()
+        defer src.close()
+        let tok = src.token()
+
+        scope {
+            let stopper = fork {
+                let s = src.share()
+                defer s.close()
+                let _ = try std.tasks.sleep(std.time.millis(1200))
+                s.cancel()
+            }
+            run_smart_resync_loop<FakeItem>(reader, queue, 1u64, fake_item_is_active, tok)
+            stopper.join_ok()
+        }
+
+        // Only active-1 was enqueued; paused-1 was skipped.
+        assert queue.len() == 1u64
+        let popped = queue.try_pop()
+        let .Some(ticket) = move popped else { assert false; return }
+        assert ticket.key().name == "active-1"
+        marrow.ctrl.WorkTicket.ack(move ticket)
+        assert queue.len() == 0u64
+    }
+}

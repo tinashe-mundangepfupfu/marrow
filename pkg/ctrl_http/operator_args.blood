@@ -1,0 +1,63 @@
+namespace marrow.ctrl.http
+
+/// Command-line flags for a Marrow operator manager.
+@derive(std.Eq, std.Show, cli.Command)
+@cli.Command(about: "Kubernetes operator manager built with Marrow")
+pub struct OperatorArgs {
+    /// Print the operator CustomResourceDefinition YAML to stdout and exit.
+    pub print_crd: bool = false,
+    /// Print the least-privilege ClusterRole RBAC YAML to stdout and exit.
+    pub print_rbac: bool = false,
+    /// Kubernetes API server URL (overrides kubeconfig/in-cluster discovery).
+    pub server: Option<str> = .None,
+    /// Use native libcurl TLS for HTTPS, including kubeconfig client certificates.
+    pub ffi_tls: bool = false,
+    /// Namespace to watch (empty watches all namespaces).
+    pub ns: str = "",
+    /// TCP bind address for /healthz, /readyz, and /metrics HTTP probes.
+    pub probe_addr: str = "127.0.0.1:8081",
+    /// Periodic resync interval in seconds for eligible resources (0 disables).
+    pub resync_secs: u64 = 0u64,
+    /// Client-side Kubernetes API rate limit in QPS (0 disables throttling).
+    pub qps: u64 = 0u64,
+    /// Client-side Kubernetes API rate-limit burst token capacity.
+    pub burst: u64 = 30u64,
+    /// Disable informer-backed RawCache / ApiCached read-through caching.
+    pub no_cache: bool = false,
+    /// Enable coordination.k8s.io/v1 Lease leader election.
+    pub leader_elect: bool = false,
+}
+
+/// Builds the manager configuration from common CLI flags. Manifest output and transport
+/// selection stay with the binary so this package needs no native TLS dependency.
+pub fn OperatorArgs.config(args: OperatorArgs, name: str) -> OperatorConfig {
+    let config = OperatorConfig.new(name)
+        .with_server(args.server)
+        .with_ns(args.ns)
+        .with_probe_addr(args.probe_addr)
+        .with_resync_secs(args.resync_secs)
+        .with_rate_limit(args.qps, args.burst)
+        .with_cache(!args.no_cache)
+    if args.leader_elect {
+        return config.with_leader_elect(args.ns, "${name}-leader", "")
+    }
+    config
+}
+
+/// Prints a rendered CRD or RBAC manifest and returns the CLI exit status.
+pub fn print_manifest<E: std.Show>(name: str, result: Result<str, E>) -> u8 needs { std.sys.Stdio } {
+    let text = match result {
+        .Ok(t) => t
+        .Err(err) => {
+            std.sys.Stdio.eprintln("${name}: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.write_out(text) catch {
+        err => {
+            std.sys.Stdio.eprintln("${name}: ${err.kind.message()}")
+            return 1u8
+        }
+    }
+    0u8
+}

@@ -1,0 +1,80 @@
+namespace marrow.ctrl
+
+test "compute_backoff exponential doubling and max_delay clamp without overflow" {
+    let cfg = BackoffConfig.new(std.time.millis(10), std.time.millis(100)).with_jitter(0, 42)
+    assert compute_backoff(cfg, 1, 0) == std.time.millis(10)
+    assert compute_backoff(cfg, 2, 0) == std.time.millis(20)
+    assert compute_backoff(cfg, 3, 0) == std.time.millis(40)
+    assert compute_backoff(cfg, 4, 0) == std.time.millis(80)
+    assert compute_backoff(cfg, 5, 0) == std.time.millis(100)
+    // Huge attempt count must clamp cleanly without trapping on overflow
+    assert compute_backoff(cfg, 1000, 0) == std.time.millis(100)
+    assert compute_backoff(cfg, std.u64.MAX, 99) == std.time.millis(100)
+}
+
+test "compute_backoff deterministic SplitMix64 jitter within bounds" {
+    let cfg = BackoffConfig.new(std.time.millis(100), std.time.seconds(10)).with_jitter(2000, 12345)
+    let first = compute_backoff(cfg, 2, 7)
+    let repeat = compute_backoff(cfg, 2, 7)
+    assert first == repeat
+
+    // Attempt 2 base = 200ms; +/- 20% = [160ms, 240ms]
+    let lo = std.time.millis(160)
+    let hi = std.time.millis(240)
+    let saw_diff = false
+    for nonce in 0..32u64 {
+        let d = compute_backoff(cfg, 2, nonce)
+        assert d >= lo
+        assert d <= hi
+        if d != first {
+            saw_diff = true
+        }
+    }
+    assert saw_diff
+}
+
+test "TokenBucket burst, steady throttling, and nanosecond virtual-time refill" {
+    let b = TokenBucket.new(10, 2)
+    assert b.is_enabled()
+    // First two reservations consume burst immediately at t = 0
+    assert b.reserve_at(0) == std.time.nanos(0)
+    assert b.reserve_at(0) == std.time.nanos(0)
+    // Next two reservations at t = 0 queue at +100ms and +200ms (10 QPS)
+    assert b.reserve_at(0) == std.time.millis(100)
+    assert b.reserve_at(0) == std.time.millis(200)
+    // Advance virtual time to 500ms: bucket refills to full burst (2 tokens)
+    assert b.reserve_at(500_000_000) == std.time.nanos(0)
+    assert b.reserve_at(500_000_000) == std.time.nanos(0)
+    assert b.reserve_at(500_000_000) == std.time.millis(100)
+}
+
+test "TokenBucket disabled when qps or burst is zero" {
+    let b0 = TokenBucket.new(0, 10)
+    assert !b0.is_enabled()
+    assert b0.reserve_at(0) == std.time.nanos(0)
+
+    let b1 = TokenBucket.new(10, 0)
+    assert !b1.is_enabled()
+    assert b1.reserve_at(0) == std.time.nanos(0)
+}
+
+test "Error helpers and Show formatting" {
+    let kerr = marrow.kube.Error.from_status(marrow.core.StatusError.gone("too old"))
+    let err = Error.from_api(kerr)
+    assert err.is_gone()
+    assert !err.is_not_found()
+    assert !err.is_conflict()
+    assert std.text.show(err).contains("410")
+
+    let timeout_err = Error.Timeout {
+        controller: "cronjob",
+        key: marrow.core.NamespacedName.new("default", "nightly"),
+        elapsed_ms: 250,
+    }
+    assert timeout_err.is_retryable()
+    assert std.text.show(timeout_err).contains("default/nightly")
+
+    let perm = Error.permanent("bad spec")
+    assert !perm.is_retryable()
+    assert std.text.show(perm).contains("permanent")
+}

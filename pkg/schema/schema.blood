@@ -1,0 +1,710 @@
+namespace marrow.schema
+
+/// OpenAPI v3 structural schema primitive and composite type discriminator.
+@derive(std.Eq, std.Show, Copy)
+pub enum Type {
+    /// JSON/YAML object mapping (`type: object`).
+    Object,
+    /// JSON/YAML array sequence (`type: array`).
+    Array,
+    /// String scalar (`type: string`).
+    String,
+    /// Integer scalar (`type: integer`).
+    Integer,
+    /// Floating-point numeric scalar (`type: number`).
+    Number,
+    /// Boolean scalar (`type: boolean`).
+    Boolean,
+    /// Untyped schema node (omits `type`, typically paired with `x-kubernetes-int-or-string` or
+    /// `x-kubernetes-preserve-unknown-fields`).
+    Any,
+}
+
+/// Returns the OpenAPI v3 `type` string for `t`, or `""` for `.Any`.
+pub fn Type.as_str(t: Type) -> str {
+    match t {
+        .Object => "object"
+        .Array => "array"
+        .String => "string"
+        .Integer => "integer"
+        .Number => "number"
+        .Boolean => "boolean"
+        .Any => ""
+    }
+}
+
+/// Kubernetes `x-kubernetes-list-type` merge strategy for array schemas.
+@derive(std.Eq, std.Show, Copy)
+pub enum ListType {
+    /// Entire list is replaced atomically on Server-Side Apply (`atomic`).
+    Atomic,
+    /// List elements are unique scalars merged as a set (`set`).
+    Set,
+    /// List of objects keyed by `x-kubernetes-list-map-keys` (`map`).
+    Map,
+}
+
+/// Returns the Kubernetes `x-kubernetes-list-type` wire value for `lt`.
+pub fn ListType.as_str(lt: ListType) -> str {
+    match lt {
+        .Atomic => "atomic"
+        .Set => "set"
+        .Map => "map"
+    }
+}
+
+/// Kubernetes `x-kubernetes-validations` CEL validation rule.
+@derive(std.Eq, std.Show)
+pub struct CelRule {
+    /// CEL boolean expression evaluated against `self` (and optionally `oldSelf`).
+    pub rule: str,
+    /// Static rejection message shown when `rule` evaluates to `false`.
+    pub message: str = "",
+    /// Dynamic CEL expression computing the rejection message.
+    pub message_expression: str = "",
+    /// Machine-readable Kubernetes `StatusReason` (for example `"FieldValueInvalid"`).
+    pub reason: str = "",
+    /// Relative JSONPath to the field reported in validation errors.
+    pub field_path: str = "",
+    /// Whether `oldSelf` is passed as a CEL optional for transition rules.
+    pub optional_old_self: Option<bool> = .None,
+}
+
+/// Constructs a `CelRule` with `rule` and static `message`.
+pub fn CelRule.new(rule: str, message: str) -> CelRule {
+    CelRule { rule: rule.clone(), message: message.clone() }
+}
+
+/// Named property belonging to an OpenAPI v3 object `Schema`.
+@derive(std.Eq)
+pub struct Property {
+    /// Property key name in the Kubernetes JSON/YAML object.
+    pub name: str,
+    /// Structural OpenAPI v3 schema for this property's value.
+    pub schema: Schema,
+    /// Whether this property is listed in the enclosing object's `required` array.
+    pub required: bool,
+}
+
+/// Constructs an object `Property`.
+pub fn Property.new(name: str, move schema: Schema, required: bool) -> Property {
+    Property { name: name.clone(), schema: move schema, required: required }
+}
+
+/// Declarative Kubernetes structural OpenAPI v3 schema node.
+@derive(std.Eq)
+pub struct Schema {
+    /// OpenAPI v3 node type.
+    pub schema_type: Type,
+    /// Optional OpenAPI format (for example `"int32"`, `"int64"`, `"date-time"`).
+    pub format: str = "",
+    /// Optional human-readable field documentation.
+    pub description: str = "",
+    /// Whether `null` is permitted as a value (`nullable: true`).
+    pub nullable: bool = false,
+    /// Inclusive (or exclusive) numeric lower bound (`minimum`).
+    pub minimum: Option<i64> = .None,
+    /// Inclusive (or exclusive) numeric upper bound (`maximum`).
+    pub maximum: Option<i64> = .None,
+    /// Whether `minimum` is exclusive (`exclusiveMinimum: true`).
+    pub exclusive_minimum: bool = false,
+    /// Whether `maximum` is exclusive (`exclusiveMaximum: true`).
+    pub exclusive_maximum: bool = false,
+    /// Minimum UTF-8 string length (`minLength`).
+    pub min_length: Option<u64> = .None,
+    /// Maximum UTF-8 string length (`maxLength`).
+    pub max_length: Option<u64> = .None,
+    /// ECMA-262 regular expression constraint (`pattern`).
+    pub pattern: str = "",
+    /// Minimum number of array elements (`minItems`).
+    pub min_items: Option<u64> = .None,
+    /// Maximum number of array elements (`maxItems`).
+    pub max_items: Option<u64> = .None,
+    /// Whether array elements must be distinct (`uniqueItems: true`).
+    pub unique_items: bool = false,
+    /// Allowed enum values encoded as raw JSON literals.
+    pub enum_json: Vec<str> = [],
+    /// Optional default value encoded as a raw JSON literal.
+    pub default_json: Option<str> = .None,
+    /// Named properties for `.Object` schemas.
+    pub properties: Vec<Property> = [],
+    /// Element schema for `.Array` schemas.
+    pub items: Option<Box<Schema>> = .None,
+    /// Map value schema for `.Object` schemas (`additionalProperties`).
+    pub additional_properties: Option<Box<Schema>> = .None,
+    /// Emits `x-kubernetes-preserve-unknown-fields: true`.
+    pub preserve_unknown_fields: bool = false,
+    /// Emits `x-kubernetes-int-or-string: true`.
+    pub int_or_string: bool = false,
+    /// Emits `x-kubernetes-embedded-resource: true`.
+    pub embedded_resource: bool = false,
+    /// Optional `x-kubernetes-list-type` merge strategy.
+    pub list_type: Option<ListType> = .None,
+    /// Optional `x-kubernetes-list-map-keys` for `.Map` lists.
+    pub list_map_keys: Vec<str> = [],
+    /// Kubernetes CEL `x-kubernetes-validations` rules attached to this node.
+    pub validations: Vec<CelRule> = [],
+}
+
+/// Constructs an empty OpenAPI v3 `object` schema.
+pub fn Schema.object() -> Schema {
+    Schema { schema_type: .Object }
+}
+
+/// Constructs an OpenAPI v3 `string` schema.
+pub fn Schema.string() -> Schema {
+    Schema { schema_type: .String }
+}
+
+/// Constructs an OpenAPI v3 `string` schema with `format: date-time` (RFC 3339).
+pub fn Schema.date_time() -> Schema {
+    Schema { schema_type: .String, format: "date-time" }
+}
+
+/// Constructs an OpenAPI v3 `integer` schema.
+pub fn Schema.integer() -> Schema {
+    Schema { schema_type: .Integer }
+}
+
+/// Constructs an OpenAPI v3 `integer` schema with `format: int32`.
+pub fn Schema.int32() -> Schema {
+    Schema { schema_type: .Integer, format: "int32" }
+}
+
+/// Constructs an OpenAPI v3 `integer` schema with `format: int64`.
+pub fn Schema.int64() -> Schema {
+    Schema { schema_type: .Integer, format: "int64" }
+}
+
+/// Constructs an OpenAPI v3 `number` schema.
+pub fn Schema.number() -> Schema {
+    Schema { schema_type: .Number }
+}
+
+/// Constructs an OpenAPI v3 `boolean` schema.
+pub fn Schema.boolean() -> Schema {
+    Schema { schema_type: .Boolean }
+}
+
+/// Constructs an OpenAPI v3 `array` schema whose elements conform to `item`.
+pub fn Schema.array(move item: Schema) -> Schema {
+    Schema { schema_type: .Array, items: .Some(Box.new(move item)) }
+}
+
+/// Constructs an OpenAPI v3 `object` map schema whose values conform to `val`
+/// (`additionalProperties`).
+pub fn Schema.map_values(move val: Schema) -> Schema {
+    Schema { schema_type: .Object, additional_properties: .Some(Box.new(move val)) }
+}
+
+/// Constructs an untyped OpenAPI v3 schema preserving arbitrary unknown JSON fields
+/// (`x-kubernetes-preserve-unknown-fields: true`).
+pub fn Schema.any() -> Schema {
+    Schema { schema_type: .Any, preserve_unknown_fields: true }
+}
+
+/// Constructs a Kubernetes `IntOrString` schema (`x-kubernetes-int-or-string: true`).
+pub fn Schema.int_or_string() -> Schema {
+    Schema { schema_type: .Any, int_or_string: true }
+}
+
+/// Constructs an embedded Kubernetes object schema (`type: object`,
+/// `x-kubernetes-embedded-resource: true`, `x-kubernetes-preserve-unknown-fields: true`).
+pub fn Schema.embedded_resource() -> Schema {
+    Schema { schema_type: .Object, embedded_resource: true, preserve_unknown_fields: true }
+}
+
+/// Constructs a standard Kubernetes `metav1.Condition` array schema keyed by `"type"`.
+pub fn Schema.conditions_array() -> Schema {
+    let cond = Schema.object()
+        .req("type", Schema.string().min_len(1).max_len(316))
+        .req("status", Schema.string().enum_values(["True", "False", "Unknown"]))
+        .opt("observedGeneration", Schema.int64().min(0))
+        .req("lastTransitionTime", Schema.date_time())
+        .req("reason", Schema.string().min_len(1).max_len(1024))
+        .req("message", Schema.string().max_len(32768))
+    Schema.array(move cond).list_type(.Map).list_map_keys(["type"])
+}
+
+/// Adds a required property named `name` to an object `Schema`.
+pub fn Schema.req(move s: Schema, name: str, move prop: Schema) -> Schema {
+    s.properties.push(Property.new(name, move prop, true))
+    s
+}
+
+/// Adds an optional property named `name` to an object `Schema`.
+pub fn Schema.opt(move s: Schema, name: str, move prop: Schema) -> Schema {
+    s.properties.push(Property.new(name, move prop, false))
+    s
+}
+
+/// Sets `additionalProperties` on an object `Schema`.
+pub fn Schema.additional_properties(move s: Schema, move val: Schema) -> Schema {
+    s.additional_properties = .Some(Box.new(move val))
+    s
+}
+
+/// Sets the OpenAPI `description` text on `s`.
+pub fn Schema.description(move s: Schema, text: str) -> Schema {
+    s.description = text.clone()
+    s
+}
+
+/// Sets the OpenAPI `format` string on `s`.
+pub fn Schema.format(move s: Schema, fmt: str) -> Schema {
+    s.format = fmt.clone()
+    s
+}
+
+/// Marks `s` as `nullable: true`.
+pub fn Schema.nullable(move s: Schema) -> Schema {
+    s.nullable = true
+    s
+}
+
+/// Sets the numeric `minimum` constraint on `s`.
+pub fn Schema.min(move s: Schema, v: i64) -> Schema {
+    s.minimum = .Some(v)
+    s
+}
+
+/// Sets the numeric `maximum` constraint on `s`.
+pub fn Schema.max(move s: Schema, v: i64) -> Schema {
+    s.maximum = .Some(v)
+    s
+}
+
+/// Marks `minimum` as exclusive (`exclusiveMinimum: true`).
+pub fn Schema.exclusive_minimum(move s: Schema) -> Schema {
+    s.exclusive_minimum = true
+    s
+}
+
+/// Marks `maximum` as exclusive (`exclusiveMaximum: true`).
+pub fn Schema.exclusive_maximum(move s: Schema) -> Schema {
+    s.exclusive_maximum = true
+    s
+}
+
+/// Sets the string `minLength` constraint on `s`.
+pub fn Schema.min_len(move s: Schema, n: u64) -> Schema {
+    s.min_length = .Some(n)
+    s
+}
+
+/// Sets the string `maxLength` constraint on `s`.
+pub fn Schema.max_len(move s: Schema, n: u64) -> Schema {
+    s.max_length = .Some(n)
+    s
+}
+
+/// Sets the array `minItems` constraint on `s`.
+pub fn Schema.min_items(move s: Schema, n: u64) -> Schema {
+    s.min_items = .Some(n)
+    s
+}
+
+/// Sets the array `maxItems` constraint on `s`.
+pub fn Schema.max_items(move s: Schema, n: u64) -> Schema {
+    s.max_items = .Some(n)
+    s
+}
+
+/// Marks array elements as unique (`uniqueItems: true`).
+pub fn Schema.unique_items(move s: Schema) -> Schema {
+    s.unique_items = true
+    s
+}
+
+/// Sets the string `pattern` regular expression constraint on `s`.
+pub fn Schema.pattern(move s: Schema, regex: str) -> Schema {
+    s.pattern = regex.clone()
+    s
+}
+
+/// Sets allowed string `enum` values by JSON-encoding each element of `vals`.
+pub fn Schema.enum_values(move s: Schema, move vals: Vec<str>) -> Schema {
+    let encoded: Vec<str> = Vec.with_capacity<str>(vals.len())
+    for i in 0..vals.len() {
+        encoded.push(std.json.encode(vals[i]))
+    }
+    s.enum_json = move encoded
+    s
+}
+
+/// Sets allowed `enum` values from raw JSON literals.
+pub fn Schema.enum_json(move s: Schema, move raw: Vec<str>) -> Schema {
+    s.enum_json = move raw
+    s
+}
+
+/// Sets the OpenAPI `default` value from a raw JSON literal.
+pub fn Schema.default_json(move s: Schema, raw: str) -> Schema {
+    s.default_json = .Some(raw.clone())
+    s
+}
+
+/// Sets the OpenAPI `default` value to string `val`.
+pub fn Schema.default_str(move s: Schema, val: str) -> Schema {
+    s.default_json = .Some(std.json.encode(val))
+    s
+}
+
+/// Sets the OpenAPI `default` value to integer `val`.
+pub fn Schema.default_int(move s: Schema, val: i64) -> Schema {
+    let out = std.bytes.Bytes.new()
+    out.push_i64(val)
+    let text = out.to_str() catch { std.Malformed { .. } => "0" }
+    s.default_json = .Some(move text)
+    s
+}
+
+/// Sets the OpenAPI `default` value to boolean `val`.
+pub fn Schema.default_bool(move s: Schema, val: bool) -> Schema {
+    s.default_json = .Some(if val { "true" } else { "false" })
+    s
+}
+
+/// Enables `x-kubernetes-preserve-unknown-fields: true` on `s`.
+pub fn Schema.preserve_unknown_fields(move s: Schema) -> Schema {
+    s.preserve_unknown_fields = true
+    s
+}
+
+/// Sets `x-kubernetes-list-type` on an array `Schema`.
+pub fn Schema.list_type(move s: Schema, lt: ListType) -> Schema {
+    s.list_type = .Some(lt)
+    s
+}
+
+/// Sets `x-kubernetes-list-map-keys` on an array `Schema`.
+pub fn Schema.list_map_keys(move s: Schema, move keys: Vec<str>) -> Schema {
+    s.list_map_keys = move keys
+    s
+}
+
+/// Appends an immutability CEL rule (`self == oldSelf`) with the default message
+/// `"field is immutable"`.
+pub fn Schema.immutable(move s: Schema) -> Schema {
+    s.immutable_msg("field is immutable")
+}
+
+/// Appends an immutability CEL rule (`self == oldSelf`) with custom rejection `msg`.
+pub fn Schema.immutable_msg(move s: Schema, msg: str) -> Schema {
+    s.validations.push(CelRule.new("self == oldSelf", msg))
+    s
+}
+
+/// Appends a CEL validation rule with `rule` and `message`.
+pub fn Schema.cel(move s: Schema, rule: str, message: str) -> Schema {
+    s.validations.push(CelRule.new(rule, message))
+    s
+}
+
+/// Appends a Kubernetes `x-kubernetes-validations` CEL rule with `rule` and `message`.
+pub fn Schema.x_validation(move s: Schema, rule: str, message: str) -> Schema {
+    s.validations.push(CelRule.new(rule, message))
+    s
+}
+
+/// Appends a Kubernetes `x-kubernetes-validations` CEL rule with explicit `optionalOldSelf`.
+pub fn Schema.x_validation_optional_old_self(move s: Schema, rule: str, message: str, opt: bool) -> Schema {
+    s.validations.push(CelRule {
+        rule: rule.clone(),
+        message: message.clone(),
+        optional_old_self: .Some(opt),
+    })
+    s
+}
+
+/// Appends a fully configured `CelRule` to `s`.
+pub fn Schema.cel_rule(move s: Schema, move rule: CelRule) -> Schema {
+    s.validations.push(move rule)
+    s
+}
+
+/// Validates structural invariants, bounds, JSON defaults/enums, CEL rules, and recursion depth
+/// (`<= MAX_SCHEMA_DEPTH`) for `s`.
+pub fn Schema.validate(s: Schema) fails { Error } {
+    validate_schema_at(s, "schema", 0)?
+}
+
+priv fn validate_schema_at(s: Schema, path: str, depth: u64) fails { Error } {
+    if depth > MAX_SCHEMA_DEPTH {
+        fail Error.new(
+            path,
+            "schema nesting depth exceeds MAX_SCHEMA_DEPTH (${MAX_SCHEMA_DEPTH})",
+            "flatten deeply nested object or array schemas",
+        )
+    }
+
+    if s.minimum is .Some(lo) {
+        if s.maximum is .Some(hi) {
+            if lo > hi {
+                fail Error.new(
+                    "${path}.minimum",
+                    "minimum (${lo}) cannot exceed maximum (${hi})",
+                    "set .min() <= .max()",
+                )
+            }
+        }
+    }
+
+    if s.min_length is .Some(lo) {
+        if s.max_length is .Some(hi) {
+            if lo > hi {
+                fail Error.new(
+                    "${path}.minLength",
+                    "minLength (${lo}) cannot exceed maxLength (${hi})",
+                    "set .min_len() <= .max_len()",
+                )
+            }
+        }
+    }
+
+    if s.min_items is .Some(lo) {
+        if s.max_items is .Some(hi) {
+            if lo > hi {
+                fail Error.new(
+                    "${path}.minItems",
+                    "minItems (${lo}) cannot exceed maxItems (${hi})",
+                    "set .min_items() <= .max_items()",
+                )
+            }
+        }
+    }
+
+    if s.default_json is .Some(raw_default) {
+        validate_json_value(
+            raw_default,
+            "${path}.default",
+            "provide valid JSON for default_json or use default_str/default_int/default_bool",
+        )?
+    }
+
+    for i in 0..s.enum_json.len() {
+        validate_json_value(
+            s.enum_json[i],
+            "${path}.enum[${i}]",
+            "provide valid JSON for enum_json or use enum_values",
+        )?
+    }
+
+    for i in 0..s.validations.len() {
+        if s.validations[i].rule.trim().is_empty() {
+            fail Error.new(
+                "${path}.x-kubernetes-validations[${i}].rule",
+                "CEL validation rule must not be empty",
+                "provide a non-empty CEL expression (for example 'self == oldSelf')",
+            )
+        }
+    }
+
+    if s.list_type is .Some(lt) {
+        if lt == .Map && s.list_map_keys.is_empty() {
+            fail Error.new(
+                "${path}.x-kubernetes-list-map-keys",
+                "list-type 'map' requires at least one list-map-key",
+                "call .list_map_keys([\"name\"])",
+            )
+        }
+    }
+    for i in 0..s.list_map_keys.len() {
+        if s.list_map_keys[i].is_empty() {
+            fail Error.new(
+                "${path}.x-kubernetes-list-map-keys[${i}]",
+                "list-map-key must not be empty",
+                "specify a non-empty property name",
+            )
+        }
+    }
+
+    if s.schema_type == .Array && s.items.is_none() {
+        fail Error.new(
+            "${path}.items",
+            "array schema must define an items schema",
+            "construct arrays with Schema.array(move item_schema)",
+        )
+    }
+
+    let seen_props: Set<str> = Set.new<str>()
+    for i in 0..s.properties.len() {
+        let prop = s.properties[i]
+        if prop.name.is_empty() {
+            fail Error.new(
+                "${path}.properties[${i}]",
+                "object property name must not be empty",
+                "provide a non-empty property name to .req() or .opt()",
+            )
+        }
+        let pname: str = prop.name.clone()
+        if !seen_props.insert(move pname) {
+            fail Error.new(
+                "${path}.properties.${prop.name}",
+                "duplicate property '${prop.name}'",
+                "remove the duplicate .req() or .opt() definition",
+            )
+        }
+        validate_schema_at(prop.schema, "${path}.${prop.name}", depth + 1)?
+    }
+
+    if s.items is .Some(item_box) {
+        validate_schema_at(item_box.view(), "${path}[]", depth + 1)?
+    }
+
+    if s.additional_properties is .Some(val_box) {
+        validate_schema_at(val_box.view(), "${path}.*", depth + 1)?
+    }
+}
+
+priv struct PropIndex {
+    priv name: str,
+    priv idx: u64,
+}
+
+priv fn write_cel_rules_yaml(mut out: std.bytes.Bytes, indent: u64, rules: [CelRule]) {
+    if rules.len == 0 {
+        return
+    }
+    write_yaml_key_header(mut out, indent, "x-kubernetes-validations")
+    for i in 0..rules.len {
+        let r = rules[i]
+        write_indent(mut out, indent + 2)
+        out.push_str("- rule: ")
+        write_yaml_str(mut out, r.rule)
+        out.push_byte('\n')
+        if !r.message.is_empty() {
+            write_yaml_kv_str(mut out, indent + 4, "message", r.message)
+        }
+        if !r.message_expression.is_empty() {
+            write_yaml_kv_str(mut out, indent + 4, "messageExpression", r.message_expression)
+        }
+        if !r.reason.is_empty() {
+            write_yaml_kv_str(mut out, indent + 4, "reason", r.reason)
+        }
+        if !r.field_path.is_empty() {
+            write_yaml_kv_str(mut out, indent + 4, "fieldPath", r.field_path)
+        }
+        if r.optional_old_self is .Some(opt) {
+            write_yaml_kv_bool(mut out, indent + 4, "optionalOldSelf", opt)
+        }
+    }
+}
+
+priv fn write_schema_yaml(mut out: std.bytes.Bytes, s: Schema, indent: u64, path: str, depth: u64) fails { Error } {
+    if depth > MAX_SCHEMA_DEPTH {
+        fail Error.new(
+            path,
+            "schema nesting depth exceeds MAX_SCHEMA_DEPTH (${MAX_SCHEMA_DEPTH})",
+            "flatten deeply nested object or array schemas",
+        )
+    }
+
+    if !s.description.is_empty() {
+        write_yaml_kv_str(mut out, indent, "description", s.description)
+    }
+    if s.schema_type != .Any && !s.int_or_string {
+        write_yaml_kv_str(mut out, indent, "type", s.schema_type.as_str())
+    }
+    if !s.format.is_empty() {
+        write_yaml_kv_str(mut out, indent, "format", s.format)
+    }
+    if s.nullable {
+        write_yaml_kv_bool(mut out, indent, "nullable", true)
+    }
+    if s.default_json is .Some(raw_default) {
+        write_json_kv_yaml(mut out, indent, "default", raw_default, "${path}.default", 0)?
+    }
+    if !s.enum_json.is_empty() {
+        write_json_enum_yaml(mut out, indent, "enum", s.enum_json, "${path}.enum")?
+    }
+    if s.minimum is .Some(lo) {
+        write_yaml_kv_i64(mut out, indent, "minimum", lo)
+    }
+    if s.exclusive_minimum {
+        write_yaml_kv_bool(mut out, indent, "exclusiveMinimum", true)
+    }
+    if s.maximum is .Some(hi) {
+        write_yaml_kv_i64(mut out, indent, "maximum", hi)
+    }
+    if s.exclusive_maximum {
+        write_yaml_kv_bool(mut out, indent, "exclusiveMaximum", true)
+    }
+    if s.min_length is .Some(lo) {
+        write_yaml_kv_u64(mut out, indent, "minLength", lo)
+    }
+    if s.max_length is .Some(hi) {
+        write_yaml_kv_u64(mut out, indent, "maxLength", hi)
+    }
+    if !s.pattern.is_empty() {
+        write_yaml_kv_str(mut out, indent, "pattern", s.pattern)
+    }
+    if s.min_items is .Some(lo) {
+        write_yaml_kv_u64(mut out, indent, "minItems", lo)
+    }
+    if s.max_items is .Some(hi) {
+        write_yaml_kv_u64(mut out, indent, "maxItems", hi)
+    }
+    if s.unique_items {
+        write_yaml_kv_bool(mut out, indent, "uniqueItems", true)
+    }
+
+    if s.items is .Some(item_box) {
+        write_yaml_key_header(mut out, indent, "items")
+        write_schema_yaml(mut out, item_box.view(), indent + 2, "${path}[]", depth + 1)?
+    }
+
+    if s.additional_properties is .Some(val_box) {
+        write_yaml_key_header(mut out, indent, "additionalProperties")
+        write_schema_yaml(mut out, val_box.view(), indent + 2, "${path}.*", depth + 1)?
+    }
+
+    if !s.properties.is_empty() {
+        let order: Vec<PropIndex> = Vec.with_capacity<PropIndex>(s.properties.len())
+        let req_names: Vec<str> = []
+        for i in 0..s.properties.len() {
+            let p = s.properties[i]
+            order.push(PropIndex { name: p.name.clone(), idx: i })
+            if p.required {
+                req_names.push(p.name.clone())
+            }
+        }
+        order.sort_by { a, b =>
+            if a.name < b.name {
+                .Less
+            } else if a.name > b.name {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        req_names.sort()
+
+        write_yaml_key_header(mut out, indent, "properties")
+        for i in 0..order.len() {
+            let p = s.properties[order[i].idx]
+            write_yaml_key_header(mut out, indent + 2, p.name)
+            write_schema_yaml(mut out, p.schema, indent + 4, "${path}.${p.name}", depth + 1)?
+        }
+        if !req_names.is_empty() {
+            write_yaml_str_list(mut out, indent, "required", req_names)
+        }
+    }
+
+    if s.embedded_resource {
+        write_yaml_kv_bool(mut out, indent, "x-kubernetes-embedded-resource", true)
+    }
+    if s.int_or_string {
+        write_yaml_kv_bool(mut out, indent, "x-kubernetes-int-or-string", true)
+    }
+    if s.list_type is .Some(lt) {
+        write_yaml_kv_str(mut out, indent, "x-kubernetes-list-type", lt.as_str())
+    }
+    if !s.list_map_keys.is_empty() {
+        write_yaml_str_list(mut out, indent, "x-kubernetes-list-map-keys", s.list_map_keys)
+    }
+    if s.preserve_unknown_fields {
+        write_yaml_kv_bool(mut out, indent, "x-kubernetes-preserve-unknown-fields", true)
+    }
+    write_cel_rules_yaml(mut out, indent, s.validations)
+}

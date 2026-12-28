@@ -1,0 +1,323 @@
+namespace marrow.cli
+
+priv const PROJECT_CONFIG_FILE: str = "marrow.json"
+priv const DEFAULT_TOOLCHAIN: str = "0.0.23"
+
+@derive(std.Eq, std.Show)
+priv struct CliError {
+    priv message: str,
+    priv hint: str,
+}
+
+priv fn cli_error(message: str, hint: str) -> CliError {
+    CliError {
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+priv fn render_cli_error(err: CliError) -> str {
+    if err.hint.is_empty() {
+        return "error: ${err.message}"
+    }
+    "error: ${err.message}\nhint: ${err.hint}"
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct ApiEntry {
+    priv group: str,
+    priv version: str,
+    priv kind: str,
+    priv plural: str,
+    priv scope: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WebhookEntry {
+    priv group: str,
+    priv version: str,
+    priv kind: str,
+    priv plural: str,
+    priv defaulting: bool = false,
+    priv validating: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct ProjectConfig {
+    priv schema_version: u64 = 1,
+    priv name: str,
+    priv domain: str,
+    priv toolchain: str = DEFAULT_TOOLCHAIN,
+    priv apis: Vec<ApiEntry> = [],
+    priv webhooks: Vec<WebhookEntry> = [],
+}
+
+priv fn project_config_new(name: str, domain: str, toolchain: str) -> ProjectConfig {
+    ProjectConfig {
+        schema_version: 1,
+        name: name.clone(),
+        domain: domain.clone(),
+        toolchain: toolchain.clone(),
+        apis: [],
+        webhooks: [],
+    }
+}
+
+priv fn project_upsert_api(mut cfg: ProjectConfig, move entry: ApiEntry) {
+    for i in 0..cfg.apis.len() {
+        let cur = cfg.apis[i]
+        if cur.group == entry.group && cur.version == entry.version && cur.kind == entry.kind {
+            cfg.apis[i] = move entry
+            return
+        }
+    }
+    cfg.apis.push(move entry)
+}
+
+priv fn project_upsert_webhook(mut cfg: ProjectConfig, move entry: WebhookEntry) {
+    for i in 0..cfg.webhooks.len() {
+        let cur = cfg.webhooks[i]
+        if cur.group == entry.group && cur.version == entry.version && cur.kind == entry.kind {
+            cfg.webhooks[i] = WebhookEntry {
+                group: entry.group.clone(),
+                version: entry.version.clone(),
+                kind: entry.kind.clone(),
+                plural: entry.plural.clone(),
+                defaulting: cur.defaulting || entry.defaulting,
+                validating: cur.validating || entry.validating,
+            }
+            return
+        }
+    }
+    cfg.webhooks.push(move entry)
+}
+
+priv fn project_find_api_plural(cfg: ProjectConfig, group: str, version: str, kind: str) -> Option<str> {
+    for i in 0..cfg.apis.len() {
+        let cur = cfg.apis[i]
+        if cur.group == group && cur.version == version && cur.kind == kind {
+            return .Some(cur.plural.clone())
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        return b + 32
+    }
+    b
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn camel_to_snake(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if is_ascii_upper(b) {
+            if i > 0 {
+                let prev = s.byte(i - 1)
+                let next_is_lower = i + 1 < n && is_ascii_lower(s.byte(i + 1))
+                if is_ascii_lower(prev) || is_ascii_digit(prev) || (is_ascii_upper(prev) && next_is_lower) {
+                    out.push_byte('_')
+                }
+            }
+            out.push_byte(ascii_lower_byte(b))
+        } else if b == '-' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => ascii_lower(s) }
+}
+
+priv fn ident_slug(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' || b == '.' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => name.clone() }
+}
+
+priv fn dots_to_dashes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '.' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn default_plural(kind: str) -> str {
+    let lower = ascii_lower(kind)
+    "${lower}s"
+}
+
+priv fn join_path(base: str, rel: str) -> str {
+    if base.is_empty() || base == "." {
+        return rel.clone()
+    }
+    if rel.is_empty() || rel == "." {
+        return base.clone()
+    }
+    std.path.join(base, rel)
+}
+
+priv fn validate_project_name(name: str) fails { CliError } {
+    marrow.core.validate_dns1123_label(name) catch {
+        err => fail cli_error("invalid project name '${name}': ${err.reason}", err.hint)
+    }
+}
+
+priv fn validate_domain(domain: str) fails { CliError } {
+    marrow.core.validate_dns1123_subdomain(domain) catch {
+        err => fail cli_error("invalid domain '${domain}': ${err.reason}", err.hint)
+    }
+}
+
+priv fn validate_toolchain(toolchain: str) fails { CliError } {
+    if toolchain.trim().is_empty() {
+        fail cli_error("toolchain version must not be empty", "pass a toolchain version such as --toolchain 0.0.23")
+    }
+    for i in 0..toolchain.len() {
+        let b = toolchain.byte(i)
+        let ok = is_ascii_digit(b) || is_ascii_lower(b) || b == '.' || b == '-'
+        if !ok {
+            fail cli_error(
+                "invalid toolchain version '${toolchain}'",
+                "use a Blood toolchain version such as '0.0.23'",
+            )
+        }
+    }
+}
+
+priv fn validate_kind(kind: str) fails { CliError } {
+    let hint = "use a PascalCase ASCII alphanumeric identifier starting with an uppercase letter (for example 'CronJob')"
+    if kind.is_empty() {
+        fail cli_error("API kind must not be empty", hint)
+    }
+    if !is_ascii_upper(kind.byte(0)) {
+        fail cli_error("API kind '${kind}' must start with an uppercase ASCII letter", hint)
+    }
+    for i in 0..kind.len() {
+        let b = kind.byte(i)
+        if !is_ascii_upper(b) && !is_ascii_lower(b) && !is_ascii_digit(b) {
+            fail cli_error("API kind '${kind}' must contain only ASCII alphanumeric characters", hint)
+        }
+    }
+}
+
+priv fn validate_version(version: str) fails { CliError } {
+    marrow.core.validate_dns1123_label(version) catch {
+        err => fail cli_error("invalid API version '${version}': ${err.reason}", err.hint)
+    }
+}
+
+priv fn validate_plural(plural: str) fails { CliError } {
+    marrow.core.validate_dns1123_label(plural) catch {
+        err => fail cli_error("invalid plural resource name '${plural}': ${err.reason}", err.hint)
+    }
+}
+
+priv fn resolve_api_group(group: str, domain: str) -> str fails { CliError } {
+    if group.is_empty() {
+        fail cli_error(
+            "API group must not be empty",
+            "pass a group label such as --group batch or full group such as --group batch.${domain}",
+        )
+    }
+    if group.contains(".") {
+        marrow.core.validate_dns1123_subdomain(group) catch {
+            err => fail cli_error("invalid API group '${group}': ${err.reason}", err.hint)
+        }
+        return group.clone()
+    }
+    marrow.core.validate_dns1123_label(group) catch {
+        err => fail cli_error("invalid API group '${group}': ${err.reason}", err.hint)
+    }
+    let full = "${group}.${domain}"
+    marrow.core.validate_dns1123_subdomain(full) catch {
+        err => fail cli_error("resolved API group '${full}' is invalid: ${err.reason}", err.hint)
+    }
+    full
+}
+
+priv fn normalize_scope(raw: str) -> str fails { CliError } {
+    let lower = ascii_lower(raw.trim())
+    if lower == "namespaced" {
+        return "Namespaced"
+    }
+    if lower == "cluster" {
+        return "Cluster"
+    }
+    fail cli_error(
+        "invalid resource scope '${raw}'",
+        "use --scope namespaced or --scope cluster",
+    )
+}
+
+priv fn encode_project_json(cfg: ProjectConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let opts = std.json.PrettyOptions { indent: 2, max_output: 0 }
+    std.json.encode_pretty_into<ProjectConfig>(cfg, opts, mut out)
+    out.push_byte('\n')
+    out.to_str() catch { std.Malformed { .. } => std.json.encode<ProjectConfig>(cfg) }
+}
+
+priv fn load_project(dir: str) -> ProjectConfig needs { std.sys.Fs } fails { CliError } {
+    let path = join_path(dir, PROJECT_CONFIG_FILE)
+    let exists = std.sys.Fs.exists(path) catch {
+        err => fail cli_error("cannot inspect '${path}': ${err.kind.message()}", "check directory permissions")
+    }
+    if !exists {
+        fail cli_error(
+            "project file '${path}' not found",
+            "run 'marrow init --domain <domain> --name <name>' first or pass --dir <workspace>",
+        )
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail cli_error("failed to read '${path}': ${kind.message()}", "check file permissions")
+        std.Malformed { .. } => fail cli_error("project file '${path}' is not valid UTF-8", "fix file encoding or re-run 'marrow init'")
+    }
+    std.json.decode<ProjectConfig>(raw) catch {
+        std.json.Bad { .. } => fail cli_error("failed to parse '${path}' as valid Marrow project JSON", "check JSON syntax in marrow.json")
+    }
+}
+
+priv fn save_project(dir: str, cfg: ProjectConfig) needs { std.sys.Fs } fails { CliError } {
+    let path = join_path(dir, PROJECT_CONFIG_FILE)
+    let body = encode_project_json(cfg)
+    std.sys.write_text(path, body) catch {
+        err => fail cli_error("failed to write '${path}': ${err.kind.message()}", "check directory write permissions")
+    }
+}

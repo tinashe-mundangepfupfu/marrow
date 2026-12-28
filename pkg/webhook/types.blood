@@ -1,0 +1,913 @@
+namespace marrow.webhook
+
+/// Kubernetes `admission.k8s.io/v1` API version string.
+pub const ADMISSION_API_VERSION: str = "admission.k8s.io/v1"
+
+/// Kubernetes `AdmissionReview` kind string.
+pub const ADMISSION_REVIEW_KIND: str = "AdmissionReview"
+
+/// Kubernetes `apiextensions.k8s.io/v1` API version string for CRD conversion reviews.
+pub const CONVERSION_API_VERSION: str = "apiextensions.k8s.io/v1"
+
+/// Kubernetes `ConversionReview` kind string.
+pub const CONVERSION_REVIEW_KIND: str = "ConversionReview"
+
+/// Kubernetes admission webhook operation kind (`CREATE`, `UPDATE`, `DELETE`, or `CONNECT`).
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum Operation {
+    /// Object creation (`"CREATE"`).
+    Create,
+    /// Object update (`"UPDATE"`).
+    Update,
+    /// Object deletion (`"DELETE"`).
+    Delete,
+    /// Subresource connection (`"CONNECT"`).
+    Connect,
+}
+
+/// Returns the Kubernetes wire JSON string for `op` (`"CREATE"`, `"UPDATE"`, `"DELETE"`, or
+/// `"CONNECT"`).
+pub fn Operation.as_str(op: Operation) -> str {
+    match op {
+        .Create => "CREATE"
+        .Update => "UPDATE"
+        .Delete => "DELETE"
+        .Connect => "CONNECT"
+    }
+}
+
+/// Parses a Kubernetes admission operation wire string (`"CREATE"`, `"UPDATE"`, `"DELETE"`, or
+/// `"CONNECT"`).
+pub fn Operation.parse(raw: str) -> Operation fails { Error } {
+    if raw == "CREATE" {
+        return .Create
+    }
+    if raw == "UPDATE" {
+        return .Update
+    }
+    if raw == "DELETE" {
+        return .Delete
+    }
+    if raw == "CONNECT" {
+        return .Connect
+    }
+    fail Error.invalid_review("unknown admission operation '${raw}'; expected CREATE, UPDATE, DELETE, or CONNECT")
+}
+
+/// Kubernetes `metav1.GroupVersionKind` wire structure used inside `AdmissionRequest.kind`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, std.Default)
+pub struct GroupVersionKind {
+    /// API group name (`""` for core `v1`).
+    pub group: str = "",
+    /// API version string (for example `"v1"`).
+    pub version: str = "",
+    /// Resource kind in PascalCase (for example `"CronJob"`).
+    pub kind: str = "",
+}
+
+/// Constructs a `GroupVersionKind`.
+pub fn GroupVersionKind.new(group: str, version: str, kind: str) -> GroupVersionKind {
+    GroupVersionKind {
+        group: group.clone(),
+        version: version.clone(),
+        kind: kind.clone(),
+    }
+}
+
+/// Converts a `marrow.core.Gvk` into a wire `GroupVersionKind`.
+pub fn GroupVersionKind.from_gvk(gvk: marrow.core.Gvk) -> GroupVersionKind {
+    GroupVersionKind {
+        group: gvk.group.clone(),
+        version: gvk.version.clone(),
+        kind: gvk.kind.clone(),
+    }
+}
+
+/// Converts `gvk` into a `marrow.core.Gvk`.
+pub fn GroupVersionKind.to_gvk(gvk: GroupVersionKind) -> marrow.core.Gvk {
+    marrow.core.Gvk.new(gvk.group, gvk.version, gvk.kind)
+}
+
+/// Kubernetes `metav1.GroupVersionResource` wire structure used inside `AdmissionRequest.resource`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, std.Default)
+pub struct GroupVersionResource {
+    /// API group name (`""` for core `v1`).
+    pub group: str = "",
+    /// API version string (for example `"v1"`).
+    pub version: str = "",
+    /// Plural lowercase resource name (for example `"cronjobs"`).
+    pub resource: str = "",
+}
+
+/// Constructs a `GroupVersionResource`.
+pub fn GroupVersionResource.new(group: str, version: str, resource: str) -> GroupVersionResource {
+    GroupVersionResource {
+        group: group.clone(),
+        version: version.clone(),
+        resource: resource.clone(),
+    }
+}
+
+/// Converts a `marrow.core.Gvr` into a wire `GroupVersionResource`.
+pub fn GroupVersionResource.from_gvr(gvr: marrow.core.Gvr) -> GroupVersionResource {
+    GroupVersionResource {
+        group: gvr.group.clone(),
+        version: gvr.version.clone(),
+        resource: gvr.resource.clone(),
+    }
+}
+
+/// Converts `gvr` into a `marrow.core.Gvr`.
+pub fn GroupVersionResource.to_gvr(gvr: GroupVersionResource) -> marrow.core.Gvr {
+    marrow.core.Gvr.new(gvr.group, gvr.version, gvr.resource)
+}
+
+/// Authenticated caller identity from Kubernetes `authentication.k8s.io/v1` `UserInfo`.
+@derive(std.Eq, std.Show, std.Default)
+pub struct UserInfo {
+    /// Authenticated username (for example `"system:admin"`).
+    pub username: str = "",
+    /// Unique user identifier.
+    pub uid: str = "",
+    /// Group memberships assigned to the caller.
+    pub groups: Vec<str> = [],
+}
+
+/// Constructs an empty `UserInfo`.
+pub fn UserInfo.empty() -> UserInfo {
+    UserInfo {}
+}
+
+/// Kubernetes `admission.k8s.io/v1` `AdmissionRequest` payload.
+@derive(std.Eq, std.Show)
+pub struct AdmissionRequest {
+    /// Unique request identifier that MUST be echoed verbatim in `AdmissionResponse.uid`.
+    pub uid: str,
+    /// Group/Version/Kind of the object being admitted.
+    pub kind: GroupVersionKind = GroupVersionKind {},
+    /// Group/Version/Resource of the requested endpoint.
+    pub resource: GroupVersionResource = GroupVersionResource {},
+    /// Optional subresource name (for example `"status"` or `"scale"`).
+    pub sub_resource: str = "",
+    /// Object name (`""` when `generateName` has not yet been resolved).
+    pub name: str = "",
+    /// Target namespace (`""` for cluster-scoped resources; JSON field `"namespace"`).
+    pub ns: str = "",
+    /// Admission operation (`.Create`, `.Update`, `.Delete`, or `.Connect`).
+    pub operation: Operation = .Create,
+    /// Caller authentication metadata.
+    pub user_info: UserInfo = UserInfo {},
+    /// Raw JSON of the incoming object (present on `.Create`/`.Update`; JSON field `"object"`).
+    pub object_json: Option<str> = .None,
+    /// Raw JSON of the prior object (present on `.Update`/`.Delete`; JSON field `"oldObject"`).
+    pub old_object_json: Option<str> = .None,
+    /// Whether the request is a dry-run (`"dryRun"`).
+    pub dry_run: bool = false,
+}
+
+/// Kubernetes `metav1.Status` summary returned in `AdmissionResponse.status` or
+/// `ConversionResponse.result`.
+@derive(std.Eq, std.Show)
+pub struct AdmissionStatus {
+    /// HTTP status code (for example `200`, `403`, or `422`).
+    pub code: u16 = 200u16,
+    /// Machine-readable Kubernetes `StatusReason` (for example `"Invalid"` or `"Forbidden"`).
+    pub reason: str = "",
+    /// Human-readable status explanation.
+    pub message: str = "",
+}
+
+/// Constructs a successful `AdmissionStatus` (`code: 200`).
+pub fn AdmissionStatus.success() -> AdmissionStatus {
+    AdmissionStatus { code: 200u16, reason: "", message: "" }
+}
+
+/// Constructs a failure `AdmissionStatus` with HTTP `code`, `reason`, and `message`.
+pub fn AdmissionStatus.failure(code: u16, reason: str, message: str) -> AdmissionStatus {
+    AdmissionStatus {
+        code: code,
+        reason: reason.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Returns `true` when `st` represents a successful status (`200..300`).
+pub fn AdmissionStatus.is_success(st: AdmissionStatus) -> bool {
+    st.code >= 200u16 && st.code < 300u16
+}
+
+/// Kubernetes `admission.k8s.io/v1` `AdmissionResponse` payload.
+@derive(std.Eq, std.Show)
+pub struct AdmissionResponse {
+    /// Unique identifier echoed from `AdmissionRequest.uid`.
+    pub uid: str,
+    /// Whether the admission request is permitted.
+    pub allowed: bool,
+    /// Optional rejection status (`status` JSON object; populated when `allowed == false`).
+    pub status: Option<AdmissionStatus> = .None,
+    /// Optional RFC 4648 base64-encoded JSON Patch (`"patch"` in wire JSON).
+    pub patch_base64: Option<str> = .None,
+    /// Optional patch type (`"JSONPatch"` when `patch_base64` is `.Some`; `"patchType"` in JSON).
+    pub patch_type: Option<str> = .None,
+    /// Non-blocking warning messages returned to the client (`"warnings"` in JSON).
+    pub warnings: Vec<str> = [],
+}
+
+/// Constructs an `AdmissionResponse` allowing the request with `uid`.
+pub fn AdmissionResponse.allow(uid: str) -> AdmissionResponse {
+    AdmissionResponse {
+        uid: uid.clone(),
+        allowed: true,
+    }
+}
+
+/// Constructs an `AdmissionResponse` allowing the request with `uid` and client `warnings`.
+pub fn AdmissionResponse.allow_with_warnings(uid: str, move warnings: Vec<str>) -> AdmissionResponse {
+    AdmissionResponse {
+        uid: uid.clone(),
+        allowed: true,
+        warnings: move warnings,
+    }
+}
+
+/// Constructs a mutating `AdmissionResponse` allowing `uid` with RFC 6902 `patch_ops`.
+///
+/// When `patch_ops` is empty, `patch_base64` and `patch_type` are omitted (`.None`) to represent
+/// a zero-op mutation. Otherwise `patch_ops` is JSON-encoded, RFC 4648 base64-encoded, and paired
+/// with `patch_type: .Some("JSONPatch")`.
+pub fn AdmissionResponse.allow_patch(uid: str, patch_ops: [JsonPatchOp]) -> AdmissionResponse {
+    if patch_ops.len == 0 {
+        return AdmissionResponse.allow(uid)
+    }
+    let patch_json = encode_json_patch(patch_ops)
+    let b64 = encode_base64(patch_json)
+    AdmissionResponse {
+        uid: uid.clone(),
+        allowed: true,
+        patch_base64: .Some(move b64),
+        patch_type: .Some("JSONPatch"),
+    }
+}
+
+/// Constructs a denying `AdmissionResponse` echoing `uid` with HTTP `code`, `reason`, and
+/// `message`.
+pub fn AdmissionResponse.deny(uid: str, code: u16, reason: str, message: str) -> AdmissionResponse {
+    AdmissionResponse {
+        uid: uid.clone(),
+        allowed: false,
+        status: .Some(AdmissionStatus.failure(code, reason, message)),
+    }
+}
+
+/// Kubernetes `admission.k8s.io/v1` `AdmissionReview` wire envelope.
+@derive(std.Eq, std.Show)
+pub struct AdmissionReview {
+    /// Kubernetes API version (`"admission.k8s.io/v1"`).
+    pub api_version: str = ADMISSION_API_VERSION,
+    /// Kubernetes resource kind (`"AdmissionReview"`).
+    pub kind: str = ADMISSION_REVIEW_KIND,
+    /// Incoming admission request populated by the API server.
+    pub request: Option<AdmissionRequest> = .None,
+    /// Outgoing admission response populated by the webhook server.
+    pub response: Option<AdmissionResponse> = .None,
+}
+
+/// Constructs an `AdmissionReview` response envelope carrying `resp`.
+pub fn AdmissionReview.for_response(move resp: AdmissionResponse) -> AdmissionReview {
+    AdmissionReview {
+        api_version: ADMISSION_API_VERSION,
+        kind: ADMISSION_REVIEW_KIND,
+        request: .None,
+        response: .Some(move resp),
+    }
+}
+
+/// Kubernetes `apiextensions.k8s.io/v1` `ConversionRequest` payload.
+@derive(std.Eq, std.Show)
+pub struct ConversionRequest {
+    /// Unique conversion request identifier echoed in `ConversionResponse.uid`.
+    pub uid: str,
+    /// Target `apiVersion` requested by the API server (`"desiredAPIVersion"` in JSON).
+    pub desired_api_version: str,
+    /// Raw JSON objects to convert (`"objects"` in JSON).
+    pub objects_json: Vec<str> = [],
+}
+
+/// Kubernetes `apiextensions.k8s.io/v1` `ConversionResponse` payload.
+@derive(std.Eq, std.Show)
+pub struct ConversionResponse {
+    /// Unique identifier echoed from `ConversionRequest.uid`.
+    pub uid: str,
+    /// Raw JSON converted objects (`"convertedObjects"` in JSON).
+    pub converted_objects_json: Vec<str> = [],
+    /// Kubernetes `Status` result (`"result"` in JSON).
+    pub result: AdmissionStatus = AdmissionStatus.success(),
+}
+
+/// Kubernetes `apiextensions.k8s.io/v1` `ConversionReview` wire envelope.
+@derive(std.Eq, std.Show)
+pub struct ConversionReview {
+    /// Kubernetes API version (`"apiextensions.k8s.io/v1"`).
+    pub api_version: str = CONVERSION_API_VERSION,
+    /// Kubernetes resource kind (`"ConversionReview"`).
+    pub kind: str = CONVERSION_REVIEW_KIND,
+    /// Incoming conversion request populated by the API server.
+    pub request: Option<ConversionRequest> = .None,
+    /// Outgoing conversion response populated by the webhook server.
+    pub response: Option<ConversionResponse> = .None,
+}
+
+/// Constructs a `ConversionReview` response envelope carrying `resp`.
+pub fn ConversionReview.for_response(move resp: ConversionResponse) -> ConversionReview {
+    ConversionReview {
+        api_version: CONVERSION_API_VERSION,
+        kind: CONVERSION_REVIEW_KIND,
+        request: .None,
+        response: .Some(move resp),
+    }
+}
+
+priv fn cursor_raw_str(c: std.json.Cursor, ctx: str) -> str fails { Error } {
+    let raw_bytes = c.raw() catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    std.text.from_utf8_slice(raw_bytes) catch {
+        std.Malformed { .. } => fail Error.decode(ctx, "raw JSON slice is not valid UTF-8")
+    }
+}
+
+priv fn cursor_is_null(c: std.json.Cursor, ctx: str) -> bool fails { Error } {
+    let k = c.kind() catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    k is .Null
+}
+
+priv fn parse_gvk_cursor(c: std.json.Cursor, ctx: str) -> GroupVersionKind fails { Error } {
+    let group = c.str_or("group", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let version = c.str_or("version", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let kind = c.str_or("kind", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    GroupVersionKind { group: move group, version: move version, kind: move kind }
+}
+
+priv fn parse_gvr_cursor(c: std.json.Cursor, ctx: str) -> GroupVersionResource fails { Error } {
+    let group = c.str_or("group", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let version = c.str_or("version", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let resource = c.str_or("resource", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    GroupVersionResource { group: move group, version: move version, resource: move resource }
+}
+
+priv fn parse_str_array_cursor(c: std.json.Cursor, ctx: str) -> Vec<str> fails { Error } {
+    if cursor_is_null(c, ctx)? {
+        return []
+    }
+    let out: Vec<str> = []
+    let iter = c
+    while true {
+        let elem_opt = iter.next_elem() catch {
+            err => fail Error.decode(ctx, err.format())
+        }
+        let .Some(elem) = elem_opt else { break }
+        let s = elem.as_str() catch {
+            err => fail Error.decode(ctx, err.format())
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn parse_user_info_cursor(c: std.json.Cursor, ctx: str) -> UserInfo fails { Error } {
+    if cursor_is_null(c, ctx)? {
+        return UserInfo.empty()
+    }
+    let username = c.str_or("username", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let uid = c.str_or("uid", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let groups_opt = c.opt_field("groups") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let groups: Vec<str> = if groups_opt is .Some(gc) {
+        parse_str_array_cursor(gc, "${ctx}.groups")?
+    } else {
+        []
+    }
+    UserInfo { username: move username, uid: move uid, groups: move groups }
+}
+
+priv fn parse_status_cursor(c: std.json.Cursor, ctx: str) -> AdmissionStatus fails { Error } {
+    let status_str = c.str_or("status", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let code_opt = c.opt_u64("code") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let code = if code_opt is .Some(n) {
+        if n > 65535u64 {
+            fail Error.decode("${ctx}.code", "status code ${n} out of u16 range")
+        }
+        n.to_u16()
+    } else if status_str == "Failure" {
+        500u16
+    } else {
+        200u16
+    }
+    let reason = c.str_or("reason", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    let message = c.str_or("message", "") catch {
+        err => fail Error.decode(ctx, err.format())
+    }
+    AdmissionStatus { code: code, reason: move reason, message: move message }
+}
+
+priv fn parse_admission_request_cursor(c: std.json.Cursor) -> AdmissionRequest fails { Error } {
+    let uid = c.opt_str("uid") catch {
+        err => fail Error.decode("request.uid", err.format())
+    }
+    let .Some(uid_val) = uid else {
+        fail Error.invalid_review("AdmissionRequest missing required 'uid'")
+    }
+    if uid_val.is_empty() {
+        fail Error.invalid_review("AdmissionRequest 'uid' must not be empty")
+    }
+
+    let kind_opt = c.opt_field("kind") catch {
+        err => fail Error.decode("request.kind", err.format())
+    }
+    let kind = if kind_opt is .Some(kc) {
+        if cursor_is_null(kc, "request.kind")? { GroupVersionKind {} } else { parse_gvk_cursor(kc, "request.kind")? }
+    } else {
+        GroupVersionKind {}
+    }
+
+    let res_opt = c.opt_field("resource") catch {
+        err => fail Error.decode("request.resource", err.format())
+    }
+    let resource = if res_opt is .Some(rc) {
+        if cursor_is_null(rc, "request.resource")? { GroupVersionResource {} } else { parse_gvr_cursor(rc, "request.resource")? }
+    } else {
+        GroupVersionResource {}
+    }
+
+    let sub_resource = c.str_or("subResource", "") catch {
+        err => fail Error.decode("request.subResource", err.format())
+    }
+    let name = c.str_or("name", "") catch {
+        err => fail Error.decode("request.name", err.format())
+    }
+    let ns = c.str_or("namespace", "") catch {
+        err => fail Error.decode("request.namespace", err.format())
+    }
+    let op_str = c.opt_str("operation") catch {
+        err => fail Error.decode("request.operation", err.format())
+    }
+    let operation = if op_str is .Some(raw_op) {
+        Operation.parse(raw_op)?
+    } else {
+        fail Error.invalid_review("AdmissionRequest missing required 'operation'")
+    }
+
+    let ui_opt = c.opt_field("userInfo") catch {
+        err => fail Error.decode("request.userInfo", err.format())
+    }
+    let user_info = if ui_opt is .Some(uic) {
+        parse_user_info_cursor(uic, "request.userInfo")?
+    } else {
+        UserInfo.empty()
+    }
+
+    let obj_opt = c.opt_field("object") catch {
+        err => fail Error.decode("request.object", err.format())
+    }
+    let object_json: Option<str> = if obj_opt is .Some(oc) {
+        if cursor_is_null(oc, "request.object")? { .None } else { .Some(cursor_raw_str(oc, "request.object")?) }
+    } else {
+        .None
+    }
+
+    let old_opt = c.opt_field("oldObject") catch {
+        err => fail Error.decode("request.oldObject", err.format())
+    }
+    let old_object_json: Option<str> = if old_opt is .Some(oc) {
+        if cursor_is_null(oc, "request.oldObject")? { .None } else { .Some(cursor_raw_str(oc, "request.oldObject")?) }
+    } else {
+        .None
+    }
+
+    let dry_run = c.bool_or("dryRun", false) catch {
+        err => fail Error.decode("request.dryRun", err.format())
+    }
+
+    AdmissionRequest {
+        uid: move uid_val,
+        kind: move kind,
+        resource: move resource,
+        sub_resource: move sub_resource,
+        name: move name,
+        ns: move ns,
+        operation: operation,
+        user_info: move user_info,
+        object_json: move object_json,
+        old_object_json: move old_object_json,
+        dry_run: dry_run,
+    }
+}
+
+priv fn parse_admission_response_cursor(c: std.json.Cursor) -> AdmissionResponse fails { Error } {
+    let uid = c.opt_str("uid") catch {
+        err => fail Error.decode("response.uid", err.format())
+    }
+    let .Some(uid_val) = uid else {
+        fail Error.invalid_review("AdmissionResponse missing required 'uid'")
+    }
+    let allowed = c.bool_or("allowed", false) catch {
+        err => fail Error.decode("response.allowed", err.format())
+    }
+    let st_opt = c.opt_field("status") catch {
+        err => fail Error.decode("response.status", err.format())
+    }
+    let status: Option<AdmissionStatus> = if st_opt is .Some(sc) {
+        if cursor_is_null(sc, "response.status")? { .None } else { .Some(parse_status_cursor(sc, "response.status")?) }
+    } else {
+        .None
+    }
+    let patch_base64 = c.opt_str("patch") catch {
+        err => fail Error.decode("response.patch", err.format())
+    }
+    let patch_type = c.opt_str("patchType") catch {
+        err => fail Error.decode("response.patchType", err.format())
+    }
+    let warn_opt = c.opt_field("warnings") catch {
+        err => fail Error.decode("response.warnings", err.format())
+    }
+    let warnings: Vec<str> = if warn_opt is .Some(wc) {
+        parse_str_array_cursor(wc, "response.warnings")?
+    } else {
+        []
+    }
+
+    AdmissionResponse {
+        uid: move uid_val,
+        allowed: allowed,
+        status: move status,
+        patch_base64: move patch_base64,
+        patch_type: move patch_type,
+        warnings: move warnings,
+    }
+}
+
+/// Parses a Kubernetes `admission.k8s.io/v1` `AdmissionReview` JSON document.
+pub fn parse_admission_review(raw: str) -> AdmissionReview fails { Error } {
+    if raw.trim().is_empty() {
+        fail Error.invalid_review("AdmissionReview JSON payload is empty")
+    }
+    let c = std.json.Cursor.new(raw)
+    let kind_check = c.kind() catch {
+        err => fail Error.invalid_review("malformed JSON in AdmissionReview: ${err.format()}")
+    }
+    if !(kind_check is .Object) {
+        fail Error.invalid_review("AdmissionReview root JSON value must be an object")
+    }
+
+    let api_version = c.str_or("apiVersion", ADMISSION_API_VERSION) catch {
+        err => fail Error.invalid_review("invalid apiVersion: ${err.format()}")
+    }
+    let kind = c.str_or("kind", ADMISSION_REVIEW_KIND) catch {
+        err => fail Error.invalid_review("invalid kind: ${err.format()}")
+    }
+    if kind != ADMISSION_REVIEW_KIND {
+        fail Error.invalid_review("expected kind 'AdmissionReview', got '${kind}'")
+    }
+
+    let req_opt = c.opt_field("request") catch {
+        err => fail Error.invalid_review("invalid request field: ${err.format()}")
+    }
+    let request: Option<AdmissionRequest> = if req_opt is .Some(rc) {
+        if cursor_is_null(rc, "request")? { .None } else { .Some(parse_admission_request_cursor(rc)?) }
+    } else {
+        .None
+    }
+
+    let resp_opt = c.opt_field("response") catch {
+        err => fail Error.invalid_review("invalid response field: ${err.format()}")
+    }
+    let response: Option<AdmissionResponse> = if resp_opt is .Some(rc) {
+        if cursor_is_null(rc, "response")? { .None } else { .Some(parse_admission_response_cursor(rc)?) }
+    } else {
+        .None
+    }
+
+    if request.is_none() && response.is_none() {
+        fail Error.invalid_review("AdmissionReview must contain either 'request' or 'response'")
+    }
+
+    AdmissionReview {
+        api_version: move api_version,
+        kind: move kind,
+        request: move request,
+        response: move response,
+    }
+}
+
+priv fn write_status_object(mut w: std.json.Writer, st: AdmissionStatus, include_status_field: bool) {
+    w.begin_object()
+    if include_status_field {
+        w.field_str("status", if st.is_success() { "Success" } else { "Failure" })
+    }
+    if st.code != 0u16 {
+        w.field_u64("code", st.code.to_u64())
+    }
+    if !st.reason.is_empty() {
+        w.field_str("reason", st.reason)
+    }
+    if !st.message.is_empty() {
+        w.field_str("message", st.message)
+    }
+    w.end_object()
+}
+
+/// Encodes `review` as a Kubernetes `admission.k8s.io/v1` `AdmissionReview` JSON string.
+pub fn encode_admission_review(review: AdmissionReview) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("apiVersion", review.api_version)
+    w.field_str("kind", review.kind)
+
+    if review.request is .Some(req) {
+        w.key("request")
+        w.begin_object()
+        w.field_str("uid", req.uid)
+        w.key("kind")
+        w.begin_object()
+        w.field_str("group", req.kind.group)
+        w.field_str("version", req.kind.version)
+        w.field_str("kind", req.kind.kind)
+        w.end_object()
+        w.key("resource")
+        w.begin_object()
+        w.field_str("group", req.resource.group)
+        w.field_str("version", req.resource.version)
+        w.field_str("resource", req.resource.resource)
+        w.end_object()
+        if !req.sub_resource.is_empty() {
+            w.field_str("subResource", req.sub_resource)
+        }
+        if !req.name.is_empty() {
+            w.field_str("name", req.name)
+        }
+        if !req.ns.is_empty() {
+            w.field_str("namespace", req.ns)
+        }
+        w.field_str("operation", req.operation.as_str())
+        if !req.user_info.username.is_empty() || !req.user_info.uid.is_empty() || !req.user_info.groups.is_empty() {
+            w.key("userInfo")
+            w.begin_object()
+            if !req.user_info.username.is_empty() {
+                w.field_str("username", req.user_info.username)
+            }
+            if !req.user_info.uid.is_empty() {
+                w.field_str("uid", req.user_info.uid)
+            }
+            if !req.user_info.groups.is_empty() {
+                w.key("groups")
+                w.begin_array()
+                for i in 0..req.user_info.groups.len() {
+                    w.str(req.user_info.groups[i])
+                }
+                w.end_array()
+            }
+            w.end_object()
+        }
+        if req.object_json is .Some(raw_obj) {
+            w.field_raw("object", raw_obj) catch { std.json.Bad { .. } => w.field_null("object") }
+        }
+        if req.old_object_json is .Some(raw_old) {
+            w.field_raw("oldObject", raw_old) catch { std.json.Bad { .. } => w.field_null("oldObject") }
+        }
+        if req.dry_run {
+            w.field_bool("dryRun", true)
+        }
+        w.end_object()
+    }
+
+    if review.response is .Some(resp) {
+        w.key("response")
+        w.begin_object()
+        w.field_str("uid", resp.uid)
+        w.field_bool("allowed", resp.allowed)
+        if resp.status is .Some(st) {
+            w.key("status")
+            write_status_object(mut w, st, false)
+        }
+        if resp.patch_base64 is .Some(b64) {
+            w.field_str("patch", b64)
+        }
+        if resp.patch_type is .Some(pt) {
+            w.field_str("patchType", pt)
+        }
+        if !resp.warnings.is_empty() {
+            w.key("warnings")
+            w.begin_array()
+            for i in 0..resp.warnings.len() {
+                w.str(resp.warnings[i])
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn parse_raw_objects_array(c: std.json.Cursor, ctx: str) -> Vec<str> fails { Error } {
+    if cursor_is_null(c, ctx)? {
+        return []
+    }
+    let out: Vec<str> = []
+    let iter = c
+    while true {
+        let elem_opt = iter.next_elem() catch {
+            err => fail Error.decode(ctx, err.format())
+        }
+        let .Some(elem) = elem_opt else { break }
+        out.push(cursor_raw_str(elem, ctx)?)
+    }
+    out
+}
+
+priv fn parse_conversion_request_cursor(c: std.json.Cursor) -> ConversionRequest fails { Error } {
+    let uid_opt = c.opt_str("uid") catch {
+        err => fail Error.decode("request.uid", err.format())
+    }
+    let .Some(uid) = uid_opt else {
+        fail Error.invalid_review("ConversionRequest missing required 'uid'")
+    }
+    if uid.is_empty() {
+        fail Error.invalid_review("ConversionRequest 'uid' must not be empty")
+    }
+    let desired_opt = c.opt_str("desiredAPIVersion") catch {
+        err => fail Error.decode("request.desiredAPIVersion", err.format())
+    }
+    let .Some(desired_api_version) = desired_opt else {
+        fail Error.invalid_review("ConversionRequest missing required 'desiredAPIVersion'")
+    }
+    if desired_api_version.is_empty() {
+        fail Error.invalid_review("ConversionRequest 'desiredAPIVersion' must not be empty")
+    }
+    let objs_opt = c.opt_field("objects") catch {
+        err => fail Error.decode("request.objects", err.format())
+    }
+    let objects_json: Vec<str> = if objs_opt is .Some(oc) {
+        parse_raw_objects_array(oc, "request.objects")?
+    } else {
+        []
+    }
+    ConversionRequest {
+        uid: move uid,
+        desired_api_version: move desired_api_version,
+        objects_json: move objects_json,
+    }
+}
+
+priv fn parse_conversion_response_cursor(c: std.json.Cursor) -> ConversionResponse fails { Error } {
+    let uid_opt = c.opt_str("uid") catch {
+        err => fail Error.decode("response.uid", err.format())
+    }
+    let .Some(uid) = uid_opt else {
+        fail Error.invalid_review("ConversionResponse missing required 'uid'")
+    }
+    let objs_opt = c.opt_field("convertedObjects") catch {
+        err => fail Error.decode("response.convertedObjects", err.format())
+    }
+    let converted_objects_json: Vec<str> = if objs_opt is .Some(oc) {
+        parse_raw_objects_array(oc, "response.convertedObjects")?
+    } else {
+        []
+    }
+    let res_opt = c.opt_field("result") catch {
+        err => fail Error.decode("response.result", err.format())
+    }
+    let result = if res_opt is .Some(rc) {
+        if cursor_is_null(rc, "response.result")? {
+            AdmissionStatus.success()
+        } else {
+            parse_status_cursor(rc, "response.result")?
+        }
+    } else {
+        AdmissionStatus.success()
+    }
+    ConversionResponse {
+        uid: move uid,
+        converted_objects_json: move converted_objects_json,
+        result: move result,
+    }
+}
+
+/// Parses a Kubernetes `apiextensions.k8s.io/v1` `ConversionReview` JSON document.
+pub fn parse_conversion_review(raw: str) -> ConversionReview fails { Error } {
+    if raw.trim().is_empty() {
+        fail Error.invalid_review("ConversionReview JSON payload is empty")
+    }
+    let c = std.json.Cursor.new(raw)
+    let kind_check = c.kind() catch {
+        err => fail Error.invalid_review("malformed JSON in ConversionReview: ${err.format()}")
+    }
+    if !(kind_check is .Object) {
+        fail Error.invalid_review("ConversionReview root JSON value must be an object")
+    }
+
+    let api_version = c.str_or("apiVersion", CONVERSION_API_VERSION) catch {
+        err => fail Error.invalid_review("invalid apiVersion: ${err.format()}")
+    }
+    let kind = c.str_or("kind", CONVERSION_REVIEW_KIND) catch {
+        err => fail Error.invalid_review("invalid kind: ${err.format()}")
+    }
+    if kind != CONVERSION_REVIEW_KIND {
+        fail Error.invalid_review("expected kind 'ConversionReview', got '${kind}'")
+    }
+
+    let req_opt = c.opt_field("request") catch {
+        err => fail Error.invalid_review("invalid request field: ${err.format()}")
+    }
+    let request: Option<ConversionRequest> = if req_opt is .Some(rc) {
+        if cursor_is_null(rc, "request")? { .None } else { .Some(parse_conversion_request_cursor(rc)?) }
+    } else {
+        .None
+    }
+
+    let resp_opt = c.opt_field("response") catch {
+        err => fail Error.invalid_review("invalid response field: ${err.format()}")
+    }
+    let response: Option<ConversionResponse> = if resp_opt is .Some(rc) {
+        if cursor_is_null(rc, "response")? { .None } else { .Some(parse_conversion_response_cursor(rc)?) }
+    } else {
+        .None
+    }
+
+    if request.is_none() && response.is_none() {
+        fail Error.invalid_review("ConversionReview must contain either 'request' or 'response'")
+    }
+
+    ConversionReview {
+        api_version: move api_version,
+        kind: move kind,
+        request: move request,
+        response: move response,
+    }
+}
+
+/// Encodes `review` as a Kubernetes `apiextensions.k8s.io/v1` `ConversionReview` JSON string.
+pub fn encode_conversion_review(review: ConversionReview) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("apiVersion", review.api_version)
+    w.field_str("kind", review.kind)
+
+    if review.request is .Some(req) {
+        w.key("request")
+        w.begin_object()
+        w.field_str("uid", req.uid)
+        w.field_str("desiredAPIVersion", req.desired_api_version)
+        w.key("objects")
+        w.begin_array()
+        for i in 0..req.objects_json.len() {
+            w.raw(req.objects_json[i]) catch { std.json.Bad { .. } => w.null() }
+        }
+        w.end_array()
+        w.end_object()
+    }
+
+    if review.response is .Some(resp) {
+        w.key("response")
+        w.begin_object()
+        w.field_str("uid", resp.uid)
+        w.key("convertedObjects")
+        w.begin_array()
+        for i in 0..resp.converted_objects_json.len() {
+            w.raw(resp.converted_objects_json[i]) catch { std.json.Bad { .. } => w.null() }
+        }
+        w.end_array()
+        w.key("result")
+        write_status_object(mut w, resp.result, true)
+        w.end_object()
+    }
+
+    w.end_object()
+    std.json.Writer.finish(move w)
+}

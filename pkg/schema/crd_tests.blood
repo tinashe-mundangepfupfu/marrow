@@ -1,0 +1,409 @@
+namespace marrow.schema
+
+// AC-112 DX benchmark: complete CronJob CRD (nested object, enum, bounds, pattern, defaults,
+// CEL immutability, /status + /scale subresources, and 3 printer columns) in <= 45 lines.
+priv fn build_cronjob_crd() -> CrdSpec {
+    let job_template = Schema.object()
+        .description("Template describing the Job created on each schedule tick")
+        .req("image", Schema.string().min_len(1))
+        .opt("command", Schema.array(Schema.string()).list_type(.Atomic))
+        .opt("backoffLimit", Schema.int32().min(0).max(10).default_int(3))
+
+    let spec = Schema.object()
+        .description("Desired state of a CronJob")
+        .req("schedule", Schema.string().min_len(9).pattern("^[0-9*/, -]+$").immutable())
+        .opt("concurrencyPolicy", Schema.string().enum_values(["Allow", "Forbid", "Replace"]).default_str("Allow"))
+        .opt("suspend", Schema.boolean().default_bool(false))
+        .opt("startingDeadlineSeconds", Schema.int64().min(1))
+        .opt("successfulJobsHistoryLimit", Schema.int32().min(0).max(100).default_int(3))
+        .opt("failedJobsHistoryLimit", Schema.int32().min(0).max(100).default_int(1))
+        .opt("replicas", Schema.int32().min(0).max(16).default_int(1))
+        .req("jobTemplate", move job_template)
+        .x_validation("self.successfulJobsHistoryLimit + self.failedJobsHistoryLimit <= 100", "total history limit cannot exceed 100")
+
+    let status = Schema.object()
+        .description("Observed state of a CronJob")
+        .opt("lastScheduleTime", Schema.date_time())
+        .opt("activeCount", Schema.int32().min(0))
+        .opt("selector", Schema.string())
+        .opt("conditions", Schema.conditions_array())
+
+    let v1 = CrdVersion.new("v1", move spec)
+        .status(move status)
+        .scale(ScaleSubresource.new(".spec.replicas", ".status.activeCount").label_selector_path(".status.selector"))
+        .column("Schedule", .String, ".spec.schedule")
+        .column("Suspend", .Boolean, ".spec.suspend")
+        .wide_column("Last Schedule", .Date, ".status.lastScheduleTime")
+
+    CrdSpec.new("batch.marrow.io", "CronJob", "cronjobs")
+        .short_names(["cj"])
+        .categories(["all"])
+        .label("app.kubernetes.io/managed-by", "marrow")
+        .annotation("marrow.io/generated", "true")
+        .version(move v1)
+}
+
+priv fn assert_crd_err(res: Result<(), Error>, expected_path: str, expected_hint_substr: str) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => {
+            assert err.path == expected_path
+            assert !err.message.is_empty()
+            assert err.hint.contains(expected_hint_substr)
+        }
+    }
+}
+
+test "AC-108 and AC-112 CronJob CRD emits valid apiextensions.k8s.io/v1 YAML and round-trips via pkg/yaml" {
+    let crd = build_cronjob_crd()
+    assert crd.crd_name() == "cronjobs.batch.marrow.io"
+    assert crd.singular == "cronjob"
+    assert crd.list_kind == "CronJobList"
+    assert crd.gvr("v1") == marrow.core.Gvr.new("batch.marrow.io", "v1", "cronjobs")
+    assert crd.gvk("v1") == marrow.core.Gvk.new("batch.marrow.io", "v1", "CronJob")
+
+    let yaml_text = crd.to_yaml()?
+    assert yaml_text.ends_with("\n")
+    assert !yaml_text.ends_with("\n\n")
+    assert !yaml_text.contains("deprecated:")
+    assert !yaml_text.contains("deprecationWarning:")
+
+    let doc = yaml.parse(yaml_text)?
+    let .Some(root) = doc.root_id() else { assert false; return }
+
+    let .Some(api_ver) = doc.get(root, "apiVersion") else { assert false; return }
+    let .Some(kind) = doc.get(root, "kind") else { assert false; return }
+    assert doc.as_str(api_ver) == .Some("apiextensions.k8s.io/v1")
+    assert doc.as_str(kind) == .Some("CustomResourceDefinition")
+
+    let .Some(meta) = doc.get(root, "metadata") else { assert false; return }
+    let .Some(mname) = doc.get(meta, "name") else { assert false; return }
+    assert doc.as_str(mname) == .Some("cronjobs.batch.marrow.io")
+    let .Some(ann) = doc.get(meta, "annotations") else { assert false; return }
+    let .Some(gen_ann) = doc.get(ann, "marrow.io/generated") else { assert false; return }
+    // "true" as annotation string must remain a YAML string, not bool
+    assert doc.as_str(gen_ann) == .Some("true")
+
+    let .Some(spec) = doc.get(root, "spec") else { assert false; return }
+    let .Some(grp) = doc.get(spec, "group") else { assert false; return }
+    let .Some(scope) = doc.get(spec, "scope") else { assert false; return }
+    assert doc.as_str(grp) == .Some("batch.marrow.io")
+    assert doc.as_str(scope) == .Some("Namespaced")
+
+    let .Some(names) = doc.get(spec, "names") else { assert false; return }
+    let .Some(nk) = doc.get(names, "kind") else { assert false; return }
+    let .Some(nlk) = doc.get(names, "listKind") else { assert false; return }
+    let .Some(np) = doc.get(names, "plural") else { assert false; return }
+    let .Some(ns) = doc.get(names, "singular") else { assert false; return }
+    assert doc.as_str(nk) == .Some("CronJob")
+    assert doc.as_str(nlk) == .Some("CronJobList")
+    assert doc.as_str(np) == .Some("cronjobs")
+    assert doc.as_str(ns) == .Some("cronjob")
+
+    let .Some(versions) = doc.get(spec, "versions") else { assert false; return }
+    assert doc.child_count(versions) == 1
+    let .Some(v0) = doc.at(versions, 0) else { assert false; return }
+    let .Some(vname) = doc.get(v0, "name") else { assert false; return }
+    let .Some(vserved) = doc.get(v0, "served") else { assert false; return }
+    let .Some(vstorage) = doc.get(v0, "storage") else { assert false; return }
+    assert doc.as_str(vname) == .Some("v1")
+    assert doc.as_bool(vserved) == .Some(true)
+    assert doc.as_bool(vstorage) == .Some(true)
+
+    // Verify printer columns
+    let .Some(cols) = doc.get(v0, "additionalPrinterColumns") else { assert false; return }
+    assert doc.child_count(cols) == 3
+    let .Some(col0) = doc.at(cols, 0) else { assert false; return }
+    let .Some(col0_jp) = doc.get(col0, "jsonPath") else { assert false; return }
+    assert doc.as_str(col0_jp) == .Some(".spec.schedule")
+    assert doc.get(col0, "priority").is_none()
+
+    let .Some(col2) = doc.at(cols, 2) else { assert false; return }
+    let .Some(col2_prio) = doc.get(col2, "priority") else { assert false; return }
+    assert doc.as_u64(col2_prio) == .Some(1)
+
+    // Verify auto-wrapped OpenAPI v3 root schema + spec + status
+    let .Some(sch) = doc.get(v0, "schema") else { assert false; return }
+    let .Some(oapi) = doc.get(sch, "openAPIV3Schema") else { assert false; return }
+    let .Some(rprops) = doc.get(oapi, "properties") else { assert false; return }
+    assert doc.get(rprops, "apiVersion").is_some()
+    assert doc.get(rprops, "kind").is_some()
+    assert doc.get(rprops, "metadata").is_some()
+
+    let .Some(spec_node) = doc.get(rprops, "spec") else { assert false; return }
+    let .Some(sprops) = doc.get(spec_node, "properties") else { assert false; return }
+    let .Some(sched) = doc.get(sprops, "schedule") else { assert false; return }
+    let .Some(sched_vals) = doc.get(sched, "x-kubernetes-validations") else { assert false; return }
+    let .Some(cel0) = doc.at(sched_vals, 0) else { assert false; return }
+    let .Some(cel0_rule) = doc.get(cel0, "rule") else { assert false; return }
+    let .Some(cel0_msg) = doc.get(cel0, "message") else { assert false; return }
+    assert doc.as_str(cel0_rule) == .Some("self == oldSelf")
+    assert doc.as_str(cel0_msg) == .Some("field is immutable")
+
+    let .Some(cp) = doc.get(sprops, "concurrencyPolicy") else { assert false; return }
+    let .Some(cp_def) = doc.get(cp, "default") else { assert false; return }
+    let .Some(cp_enum) = doc.get(cp, "enum") else { assert false; return }
+    assert doc.as_str(cp_def) == .Some("Allow")
+    assert doc.child_count(cp_enum) == 3
+
+    let .Some(hist) = doc.get(sprops, "successfulJobsHistoryLimit") else { assert false; return }
+    let .Some(hist_min) = doc.get(hist, "minimum") else { assert false; return }
+    let .Some(hist_max) = doc.get(hist, "maximum") else { assert false; return }
+    let .Some(hist_def) = doc.get(hist, "default") else { assert false; return }
+    assert doc.as_i64(hist_min) == .Some(0)
+    assert doc.as_i64(hist_max) == .Some(100)
+    assert doc.as_i64(hist_def) == .Some(3)
+
+    // Verify subresources (/status and /scale)
+    let .Some(sub) = doc.get(v0, "subresources") else { assert false; return }
+    assert doc.get(sub, "status").is_some()
+    let .Some(sc) = doc.get(sub, "scale") else { assert false; return }
+    let .Some(sc_spec) = doc.get(sc, "specReplicasPath") else { assert false; return }
+    let .Some(sc_stat) = doc.get(sc, "statusReplicasPath") else { assert false; return }
+    let .Some(sc_sel) = doc.get(sc, "labelSelectorPath") else { assert false; return }
+    assert doc.as_str(sc_spec) == .Some(".spec.replicas")
+    assert doc.as_str(sc_stat) == .Some(".status.activeCount")
+    assert doc.as_str(sc_sel) == .Some(".status.selector")
+}
+
+test "Multi-version deprecated Cluster-scoped CRD omits unused optional fields" {
+    let v1beta1 = CrdVersion.new("v1beta1", Schema.object().opt("tier", Schema.string()))
+        .storage(false)
+        .served(true)
+        .deprecated("widgets.platform.io/v1beta1 is deprecated; use v1")
+        .status(Schema.object().opt("ready", Schema.boolean()))
+        .without_status_subresource()
+
+    let v1 = CrdVersion.new("v1", Schema.object().req("tier", Schema.string()))
+        .printer_column(
+            PrinterColumn.new("Tier", .String, ".spec.tier")
+                .description("Deployment tier")
+                .format("string")
+                .priority(0),
+        )
+
+    let crd = CrdSpec.new("platform.io", "Widget", "widgets")
+        .scope(.Cluster)
+        .singular("widget-item")
+        .list_kind("WidgetCollection")
+        .version(move v1beta1)
+        .version(move v1)
+
+    let yaml_text = crd.to_yaml()?
+    assert !yaml_text.contains("shortNames:")
+    assert !yaml_text.contains("categories:")
+    assert !yaml_text.contains("subresources:")
+
+    let doc = yaml.parse(yaml_text)?
+    let .Some(root) = doc.root_id() else { assert false; return }
+    let .Some(spec) = doc.get(root, "spec") else { assert false; return }
+    let .Some(scope) = doc.get(spec, "scope") else { assert false; return }
+    assert doc.as_str(scope) == .Some("Cluster")
+    let .Some(vers) = doc.get(spec, "versions") else { assert false; return }
+    assert doc.child_count(vers) == 2
+    let .Some(old_v) = doc.at(vers, 0) else { assert false; return }
+    let .Some(dep) = doc.get(old_v, "deprecated") else { assert false; return }
+    let .Some(dep_w) = doc.get(old_v, "deprecationWarning") else { assert false; return }
+    assert doc.as_bool(dep) == .Some(true)
+    assert doc.as_str(dep_w) == .Some("widgets.platform.io/v1beta1 is deprecated; use v1")
+}
+
+test "AC-109 CrdSpec.validate rejects every invalid CRD configuration with actionable path and hint" {
+    let ok_spec = Schema.object().opt("x", Schema.string())
+
+    // Bad group (invalid chars and empty)
+    assert_crd_err(
+        try CrdSpec.new("Bad_Group", "Widget", "widgets").version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.group",
+        "lowercase ASCII alphanumeric",
+    )
+    assert_crd_err(
+        try CrdSpec.new("", "Widget", "widgets").version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.group",
+        "DNS-1123",
+    )
+    // Bad plural
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "Widgets").version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.plural",
+        "lowercase ASCII alphanumeric",
+    )
+    // Bad kind (lowercase leading)
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "widget", "widgets").version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.kind",
+        "PascalCase",
+    )
+    // Bad singular / listKind / shortNames / categories / label key
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets").singular("Bad").version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.singular",
+        "lowercase ASCII alphanumeric",
+    )
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets").list_kind("badList").version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.listKind",
+        "PascalCase",
+    )
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets").short_names(["BAD"]).version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.shortNames[0]",
+        "lowercase ASCII alphanumeric",
+    )
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets").categories(["BAD"]).version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.categories[0]",
+        "lowercase ASCII alphanumeric",
+    )
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets").label("bad key", "v").version(CrdVersion.new("v1", ok_spec.clone())).validate(),
+        "crd.metadata.labels.bad key",
+        "DNS-1123 subdomain prefix",
+    )
+
+    // 0 versions
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets").validate(),
+        "crd.versions",
+        ".version(",
+    )
+
+    // 0 storage versions
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", ok_spec.clone()).storage(false))
+            .validate(),
+        "crd.versions",
+        ".storage(true)",
+    )
+
+    // 2 storage versions
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1alpha1", ok_spec.clone()))
+            .version(CrdVersion.new("v1", ok_spec.clone()))
+            .validate(),
+        "crd.versions",
+        ".storage(false)",
+    )
+
+    // Duplicate version names
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", ok_spec.clone()).storage(false))
+            .version(CrdVersion.new("v1", ok_spec.clone()))
+            .validate(),
+        "crd.versions[1].name",
+        "distinct",
+    )
+
+    // Invalid version name
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("V1_BAD", ok_spec.clone()))
+            .validate(),
+        "crd.versions[0].name",
+        "lowercase ASCII alphanumeric",
+    )
+
+    // min > max and min_len > max_len inside CRD spec
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", Schema.object().opt("n", Schema.int32().min(9).max(2))))
+            .validate(),
+        "crd.versions.v1.spec.n.minimum",
+        ".min() <= .max()",
+    )
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", Schema.object().opt("s", Schema.string().min_len(8).max_len(3))))
+            .validate(),
+        "crd.versions.v1.spec.s.minLength",
+        ".min_len() <= .max_len()",
+    )
+
+    // Bad printer column name & JSONPath
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", ok_spec.clone()).column("", .String, ".spec.x"))
+            .validate(),
+        "crd.versions.v1.printerColumns[0].name",
+        "column header",
+    )
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", ok_spec.clone()).column("X", .String, "spec.x"))
+            .validate(),
+        "crd.versions.v1.printerColumns[0].jsonPath",
+        "starting with '.'",
+    )
+
+    // Bad scale JSONPaths
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", ok_spec.clone()).scale(ScaleSubresource.new("spec.r", ".status.r")))
+            .validate(),
+        "crd.versions.v1.subresources.scale.specReplicasPath",
+        "starting with '.'",
+    )
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", ok_spec.clone()).scale(ScaleSubresource.new(".spec.r", "status.r")))
+            .validate(),
+        "crd.versions.v1.subresources.scale.statusReplicasPath",
+        "starting with '.'",
+    )
+    assert_crd_err(
+        try CrdSpec.new("apps.example.io", "Widget", "widgets")
+            .version(CrdVersion.new("v1", ok_spec.clone()).scale(ScaleSubresource.new(".spec.r", ".status.r").label_selector_path("bad")))
+            .validate(),
+        "crd.versions.v1.subresources.scale.labelSelectorPath",
+        "starting with '.'",
+    )
+
+    // Depth > MAX_SCHEMA_DEPTH (64)
+    let deep_schema = Schema.string()
+    for _ in 0..(MAX_SCHEMA_DEPTH + 1) {
+        deep_schema = Schema.object().opt("a", move deep_schema)
+    }
+    let deep_res = try CrdSpec.new("apps.example.io", "Widget", "widgets")
+        .version(CrdVersion.new("v1", move deep_schema))
+        .to_yaml()
+    match deep_res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.message.contains("MAX_SCHEMA_DEPTH")
+    }
+}
+
+test "AC-111 CRD YAML output is byte-identical across shuffled metadata and property orders" {
+    let spec_a = Schema.object()
+        .req("zebra", Schema.string())
+        .opt("alpha", Schema.int32().default_int(1))
+        .req("middle", Schema.boolean())
+
+    let crd_a = CrdSpec.new("batch.marrow.io", "CronJob", "cronjobs")
+        .label("z-key", "3")
+        .label("a-key", "1")
+        .label("m-key", "2")
+        .annotation("z.io/a", "last")
+        .annotation("a.io/z", "first")
+        .version(CrdVersion.new("v1", move spec_a))
+
+    let spec_b = Schema.object()
+        .opt("alpha", Schema.int32().default_int(1))
+        .req("middle", Schema.boolean())
+        .req("zebra", Schema.string())
+
+    let crd_b = CrdSpec.new("batch.marrow.io", "CronJob", "cronjobs")
+        .label("m-key", "2")
+        .label("z-key", "3")
+        .label("a-key", "1")
+        .annotation("a.io/z", "first")
+        .annotation("z.io/a", "last")
+        .version(CrdVersion.new("v1", move spec_b))
+
+    let yaml_a = crd_a.to_yaml()?
+    let yaml_b = crd_b.to_yaml()?
+    assert yaml_a == yaml_b
+    assert crd_a.to_yaml()? == yaml_a
+}

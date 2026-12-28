@@ -1,0 +1,480 @@
+namespace marrow.kube
+
+/// Linear handle to an active Kubernetes watch stream.
+///
+/// Must be explicitly consumed via `WatchHandle.close(move h)` (or `watch_close(move h)` when
+/// using `WatchApi`). Omitting cleanup is a compile-time error (`linear_not_consumed`).
+pub linear struct WatchHandle {
+    priv id: u64,
+}
+
+/// Constructs a `WatchHandle` from a provider-assigned numeric stream ID.
+pub fn WatchHandle.from_raw_id(id: u64) -> WatchHandle {
+    WatchHandle { id: id }
+}
+
+/// Returns the provider-assigned numeric stream ID without consuming `h`.
+pub fn WatchHandle.raw_id(h: WatchHandle) -> u64 {
+    h.id
+}
+
+/// Consumes `h` and returns its underlying numeric stream ID (for layer implementations).
+pub fn WatchHandle.into_raw_id(move h: WatchHandle) -> u64 {
+    let WatchHandle { id } = move h
+    id
+}
+
+/// Envelope-level Kubernetes API service operating on raw JSON payloads so middleware layers
+/// (`Api.Live`, `Api.Memory`, `Api.Faults`, and future retry/metrics/tracing layers) compose
+/// cleanly without trait objects.
+pub shareable service Api {
+    /// Fetches a single object as raw JSON.
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error };
+    /// Lists objects matching `options` as a `RawList`.
+    fn list(gvr: marrow.core.Gvr, ns: str, options: ListOptions) -> RawList fails { Error };
+    /// Creates an object from a JSON payload and returns the server-updated JSON.
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { Error };
+    /// Replaces an existing object from a JSON payload and returns the server-updated JSON.
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error };
+    /// Patches an existing object using `patch_type` and returns the updated JSON.
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error };
+    /// Patches only the `/status` subresource of an existing object.
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error };
+    /// Replaces only the `/status` subresource of an existing object.
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error };
+    /// Performs Kubernetes Server-Side Apply (`PATCH` with field manager ownership).
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { Error };
+    /// Deletes an existing object honoring `options`.
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: DeleteOptions) -> () fails { Error };
+    /// Opens a watch stream and returns a linear `WatchHandle`.
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: WatchOptions) -> WatchHandle fails { Error };
+    /// Reads the next event or EOF. On TransportError.ReadPending, retry the same handle.
+    fn watch_next(id: u64) -> Option<RawWatchEvent> fails { Error };
+    /// Attempts to read the next immediately available event from watch stream `id` without blocking.
+    fn watch_try_next(id: u64) -> Option<RawWatchEvent> fails { Error };
+    /// Closes watch stream `id` and releases its underlying resources.
+    fn watch_close(id: u64);
+}
+
+/// Reads the next raw watch event from `h`, returning `.None` on clean stream EOF.
+pub fn WatchHandle.next(mut h: WatchHandle) -> Option<RawWatchEvent> needs { Api } fails { Error } {
+    while true {
+        let event = Api.watch_next(h.id) catch {
+            Error.Transport(.ReadPending) => continue
+            err => fail err
+        }
+        return move event
+    }
+    .None
+}
+
+/// Reads the next immediately available raw watch event from `h` without blocking.
+pub fn WatchHandle.try_next(mut h: WatchHandle) -> Option<RawWatchEvent> needs { Api } fails { Error } {
+    Api.watch_try_next(h.id)?
+}
+
+/// Reads and decodes the next typed `WatchEvent<T>` from `h`.
+pub fn WatchHandle.next_typed<T: std.Json>(mut h: WatchHandle) -> Option<WatchEvent<T>> needs { Api } fails { Error } {
+    let raw_opt = h.next()?
+    let .Some(raw) = raw_opt else { return .None }
+    let decoded = decode_watch_event<T>(raw)?
+    .Some(move decoded)
+}
+
+/// Attempts to read and decode the next immediately available typed `WatchEvent<T>` without
+/// blocking.
+pub fn WatchHandle.try_next_typed<T: std.Json>(mut h: WatchHandle) -> Option<WatchEvent<T>> needs { Api } fails { Error } {
+    let raw_opt = Api.watch_try_next(h.id)?
+    let .Some(raw) = raw_opt else { return .None }
+    let decoded = decode_watch_event<T>(raw)?
+    .Some(move decoded)
+}
+
+/// Closes `h` and unsubscribes or closes its underlying watch stream.
+pub fn WatchHandle.close(move h: WatchHandle) needs { Api } {
+    let WatchHandle { id } = move h
+    Api.watch_close(id)
+}
+
+/// Narrow read-only Kubernetes API capability (`get`, `list`) for effect-derived RBAC.
+pub shareable service ReadApi {
+    /// Fetches a single object as raw JSON.
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error };
+    /// Lists objects matching `options` as a `RawList`.
+    fn list(gvr: marrow.core.Gvr, ns: str, options: ListOptions) -> RawList fails { Error };
+}
+
+/// Zero-overhead adapter implementing `ReadApi` by delegating to `Api`.
+pub layer ReadApi.FromApi: ReadApi needs { Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error } {
+        Api.get(gvr, ns, name)?
+    }
+    fn list(gvr: marrow.core.Gvr, ns: str, options: ListOptions) -> RawList fails { Error } {
+        Api.list(gvr, ns, options)?
+    }
+}
+
+/// Narrow write Kubernetes API capability (`create`, `update`, `patch`, `apply`, `delete`) for
+/// effect-derived RBAC.
+pub shareable service WriteApi {
+    /// Creates an object from a JSON payload.
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { Error };
+    /// Replaces an existing object from a JSON payload.
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error };
+    /// Patches an existing object.
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error };
+    /// Performs Server-Side Apply on an object.
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { Error };
+    /// Deletes an existing object.
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: DeleteOptions) -> () fails { Error };
+}
+
+/// Zero-overhead adapter implementing `WriteApi` by delegating to `Api`.
+pub layer WriteApi.FromApi: WriteApi needs { Api } {
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { Error } {
+        Api.create(gvr, ns, body)?
+    }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        Api.update(gvr, ns, name, body)?
+    }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        Api.patch(gvr, ns, name, patch_type, body)?
+    }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { Error } {
+        Api.apply(gvr, ns, name, options, body)?
+    }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: DeleteOptions) -> () fails { Error } {
+        Api.delete(gvr, ns, name, options)?
+    }
+}
+
+/// Narrow `/status` subresource capability (`patch_status`, `update_status`) for effect-derived
+/// RBAC.
+pub shareable service StatusApi {
+    /// Patches only the `/status` subresource of an existing object.
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error };
+    /// Replaces only the `/status` subresource of an existing object.
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error };
+}
+
+/// Zero-overhead adapter implementing `StatusApi` by delegating to `Api`.
+pub layer StatusApi.FromApi: StatusApi needs { Api } {
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        Api.patch_status(gvr, ns, name, patch_type, body)?
+    }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        Api.update_status(gvr, ns, name, body)?
+    }
+}
+
+/// Narrow watch capability (`watch`, `watch_next`, `watch_try_next`, `watch_close`) for
+/// effect-derived RBAC.
+pub shareable service WatchApi {
+    /// Opens a watch stream and returns a linear `WatchHandle`.
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: WatchOptions) -> WatchHandle fails { Error };
+    /// Reads the next event from watch stream `id`.
+    fn watch_next(id: u64) -> Option<RawWatchEvent> fails { Error };
+    /// Attempts to read the next immediately available event from watch stream `id` without blocking.
+    fn watch_try_next(id: u64) -> Option<RawWatchEvent> fails { Error };
+    /// Closes watch stream `id`.
+    fn watch_close(id: u64);
+}
+
+/// Zero-overhead adapter implementing `WatchApi` by delegating to `Api`.
+pub layer WatchApi.FromApi: WatchApi needs { Api } {
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: WatchOptions) -> WatchHandle fails { Error } {
+        Api.watch(gvr, ns, options)?
+    }
+    fn watch_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        Api.watch_next(id)?
+    }
+    fn watch_try_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        Api.watch_try_next(id)?
+    }
+    fn watch_close(id: u64) {
+        Api.watch_close(id)
+    }
+}
+
+/// Composite effect bundle containing all four fine-grained Kubernetes API capability services.
+pub bundle SplitApi = { ReadApi, WriteApi, StatusApi, WatchApi }
+
+/// Composite layer wiring `ReadApi`, `WriteApi`, `StatusApi`, and `WatchApi` onto `Api`.
+pub layer SplitApi.FromApi = { ReadApi.FromApi, WriteApi.FromApi, StatusApi.FromApi, WatchApi.FromApi }
+
+/// RBAC grant descriptor pairing a Kubernetes `Gvr` with its required API verbs.
+@derive(std.Eq, std.Show)
+pub struct ResourceGrant {
+    /// Resource group, version, and plural name (may include `"/status"` suffix for status grants).
+    pub gvr: marrow.core.Gvr,
+    /// Kubernetes RBAC verbs (for example `["get", "list"]`).
+    pub verbs: Vec<str>,
+}
+
+/// Constructs a read-only `ResourceGrant` (`["get", "list"]`) for `gvr`.
+pub fn ResourceGrant.read(gvr: marrow.core.Gvr) -> ResourceGrant {
+    ResourceGrant { gvr: gvr.clone(), verbs: ["get", "list"] }
+}
+
+/// Constructs a write `ResourceGrant` (`["create", "update", "patch", "delete"]`) for `gvr`.
+pub fn ResourceGrant.write(gvr: marrow.core.Gvr) -> ResourceGrant {
+    ResourceGrant { gvr: gvr.clone(), verbs: ["create", "update", "patch", "delete"] }
+}
+
+/// Constructs a `/status` subresource `ResourceGrant` (`["get", "update", "patch"]`) for `gvr`.
+pub fn ResourceGrant.status(gvr: marrow.core.Gvr) -> ResourceGrant {
+    let status_gvr = marrow.core.Gvr.new(gvr.group, gvr.version, "${gvr.resource}/status")
+    ResourceGrant { gvr: move status_gvr, verbs: ["get", "update", "patch"] }
+}
+
+/// Constructs a watch `ResourceGrant` (`["watch"]`) for `gvr`.
+pub fn ResourceGrant.watch(gvr: marrow.core.Gvr) -> ResourceGrant {
+    ResourceGrant { gvr: gvr.clone(), verbs: ["watch"] }
+}
+
+priv fn decode_typed<T: std.Json>(raw: str, context: str) -> T fails { Error } {
+    std.json.decode<T>(raw) catch {
+        err => fail Error.Decode {
+            context: context.clone(),
+            detail: err.format(),
+        }
+    }
+}
+
+priv fn effective_ns<T: Resource>(ns: str) -> str {
+    if Resource.is_namespaced<T>() { ns.clone() } else { "" }
+}
+
+/// Fetches a typed resource `T` by namespace and name via `Api`.
+pub fn get<T: Resource + std.Json>(ns: str, name: str) -> T needs { Api } fails { Error } {
+    let raw = Api.get(Resource.gvr<T>(), effective_ns<T>(ns), name)?
+    decode_typed<T>(raw, "kube.get")?
+}
+
+/// Fetches a typed resource `T`, returning `.None` on `404 NotFound` and propagating all other
+/// errors.
+pub fn get_opt<T: Resource + std.Json>(ns: str, name: str) -> Option<T> needs { Api } fails { Error } {
+    let raw_opt = try {
+        let s = Api.get(Resource.gvr<T>(), effective_ns<T>(ns), name)?
+        Option.Some(move s)
+    } catch {
+        err => {
+            if err.is_not_found() {
+                .None
+            } else {
+                fail err
+            }
+        }
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let obj = decode_typed<T>(raw, "kube.get_opt")?
+    .Some(move obj)
+}
+
+/// Lists typed resources `T` matching `options` via `Api`.
+pub fn list<T: Resource + std.Json>(ns: str, options: ListOptions) -> marrow.core.ObjectList<T> needs { Api } fails { Error } {
+    let raw = Api.list(Resource.gvr<T>(), effective_ns<T>(ns), options)?
+    raw.decode<T>()?
+}
+
+/// Creates a typed resource `T` in `ns` via `Api`.
+pub fn create<T: Resource + std.Json>(ns: str, obj: T) -> T needs { Api } fails { Error } {
+    let body = std.json.encode(obj)
+    let raw = Api.create(Resource.gvr<T>(), effective_ns<T>(ns), body)?
+    decode_typed<T>(raw, "kube.create")?
+}
+
+/// Replaces an existing typed resource `T` using its `metadata.namespace` and `metadata.name` via
+/// `Api`.
+pub fn update<T: Resource + std.Json>(obj: T) -> T needs { Api } fails { Error } {
+    let meta = Resource.meta(obj)
+    if meta.name.is_empty() {
+        fail Error.InvalidRequest {
+            message: "cannot update resource with empty metadata.name",
+            hint: "set metadata.name before calling kube.update",
+        }
+    }
+    let ns = effective_ns<T>(meta.ns)
+    let name = meta.name.clone()
+    let body = std.json.encode(obj)
+    let raw = Api.update(Resource.gvr<T>(), ns, name, body)?
+    decode_typed<T>(raw, "kube.update")?
+}
+
+/// Patches a typed resource `T` via `Api`.
+pub fn patch<T: Resource + std.Json>(ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> T needs { Api } fails { Error } {
+    let raw = Api.patch(Resource.gvr<T>(), effective_ns<T>(ns), name, patch_type, body)?
+    decode_typed<T>(raw, "kube.patch")?
+}
+
+/// Patches only the `/status` subresource of typed resource `T` via `Api`.
+pub fn patch_status<T: Resource + std.Json>(ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> T needs { Api } fails { Error } {
+    let raw = Api.patch_status(Resource.gvr<T>(), effective_ns<T>(ns), name, patch_type, body)?
+    decode_typed<T>(raw, "kube.patch_status")?
+}
+
+/// Replaces only the `/status` subresource of typed resource `T` via `Api`.
+pub fn update_status<T: Resource + std.Json>(obj: T) -> T needs { Api } fails { Error } {
+    let meta = Resource.meta(obj)
+    if meta.name.is_empty() {
+        fail Error.InvalidRequest {
+            message: "cannot update status of resource with empty metadata.name",
+            hint: "set metadata.name before calling kube.update_status",
+        }
+    }
+    let ns = effective_ns<T>(meta.ns)
+    let name = meta.name.clone()
+    let body = std.json.encode(obj)
+    let raw = Api.update_status(Resource.gvr<T>(), ns, name, body)?
+    decode_typed<T>(raw, "kube.update_status")?
+}
+
+/// Performs Server-Side Apply for typed resource `T` via `Api`.
+pub fn apply<T: Resource + std.Json>(ns: str, name: str, options: marrow.core.ApplyOptions, obj: T) -> T needs { Api } fails { Error } {
+    let body = std.json.encode(obj)
+    let raw = Api.apply(Resource.gvr<T>(), effective_ns<T>(ns), name, options, body)?
+    decode_typed<T>(raw, "kube.apply")?
+}
+
+/// Deletes resource `T` by namespace and name via `Api`.
+pub fn delete<T: Resource>(ns: str, name: str, options: DeleteOptions) -> () needs { Api } fails { Error } {
+    Api.delete(Resource.gvr<T>(), effective_ns<T>(ns), name, options)?
+}
+
+/// Opens a watch stream for resource `T` via `Api`.
+pub fn watch<T: Resource>(ns: str, options: WatchOptions) -> WatchHandle needs { Api } fails { Error } {
+    Api.watch(Resource.gvr<T>(), effective_ns<T>(ns), options)?
+}
+
+/// Fetches a typed resource `T` using only the narrow `ReadApi` capability.
+pub fn read_get<T: Resource + std.Json>(ns: str, name: str) -> T needs { ReadApi } fails { Error } {
+    let raw = ReadApi.get(Resource.gvr<T>(), effective_ns<T>(ns), name)?
+    decode_typed<T>(raw, "kube.read_get")?
+}
+
+/// Fetches a typed resource `T` using only `ReadApi`, converting `404 NotFound` to `.None`.
+pub fn read_get_opt<T: Resource + std.Json>(ns: str, name: str) -> Option<T> needs { ReadApi } fails { Error } {
+    let raw_opt = try {
+        let s = ReadApi.get(Resource.gvr<T>(), effective_ns<T>(ns), name)?
+        Option.Some(move s)
+    } catch {
+        err => {
+            if err.is_not_found() {
+                .None
+            } else {
+                fail err
+            }
+        }
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let obj = decode_typed<T>(raw, "kube.read_get_opt")?
+    .Some(move obj)
+}
+
+/// Lists typed resources `T` using only the narrow `ReadApi` capability.
+pub fn read_list<T: Resource + std.Json>(ns: str, options: ListOptions) -> marrow.core.ObjectList<T> needs { ReadApi } fails { Error } {
+    let raw = ReadApi.list(Resource.gvr<T>(), effective_ns<T>(ns), options)?
+    raw.decode<T>()?
+}
+
+/// Creates a typed resource `T` using only the narrow `WriteApi` capability.
+pub fn write_create<T: Resource + std.Json>(ns: str, obj: T) -> T needs { WriteApi } fails { Error } {
+    let body = std.json.encode(obj)
+    let raw = WriteApi.create(Resource.gvr<T>(), effective_ns<T>(ns), body)?
+    decode_typed<T>(raw, "kube.write_create")?
+}
+
+/// Replaces an existing typed resource `T` using only the narrow `WriteApi` capability.
+pub fn write_update<T: Resource + std.Json>(obj: T) -> T needs { WriteApi } fails { Error } {
+    let meta = Resource.meta(obj)
+    if meta.name.is_empty() {
+        fail Error.InvalidRequest {
+            message: "cannot update resource with empty metadata.name",
+            hint: "set metadata.name before calling kube.write_update",
+        }
+    }
+    let ns = effective_ns<T>(meta.ns)
+    let name = meta.name.clone()
+    let body = std.json.encode(obj)
+    let raw = WriteApi.update(Resource.gvr<T>(), ns, name, body)?
+    decode_typed<T>(raw, "kube.write_update")?
+}
+
+/// Patches a typed resource `T` using only the narrow `WriteApi` capability.
+pub fn write_patch<T: Resource + std.Json>(ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> T needs { WriteApi } fails { Error } {
+    let raw = WriteApi.patch(Resource.gvr<T>(), effective_ns<T>(ns), name, patch_type, body)?
+    decode_typed<T>(raw, "kube.write_patch")?
+}
+
+/// Performs Server-Side Apply for typed resource `T` using only the narrow `WriteApi` capability.
+pub fn write_apply<T: Resource + std.Json>(ns: str, name: str, options: marrow.core.ApplyOptions, obj: T) -> T needs { WriteApi } fails { Error } {
+    let body = std.json.encode(obj)
+    let raw = WriteApi.apply(Resource.gvr<T>(), effective_ns<T>(ns), name, options, body)?
+    decode_typed<T>(raw, "kube.write_apply")?
+}
+
+/// Deletes a resource `T` using only the narrow `WriteApi` capability.
+pub fn write_delete<T: Resource>(ns: str, name: str, options: DeleteOptions) -> () needs { WriteApi } fails { Error } {
+    WriteApi.delete(Resource.gvr<T>(), effective_ns<T>(ns), name, options)?
+}
+
+/// Patches only the `/status` subresource of `T` using only the narrow `StatusApi` capability.
+pub fn status_patch<T: Resource + std.Json>(ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> T needs { StatusApi } fails { Error } {
+    let raw = StatusApi.patch_status(Resource.gvr<T>(), effective_ns<T>(ns), name, patch_type, body)?
+    decode_typed<T>(raw, "kube.status_patch")?
+}
+
+/// Replaces only the `/status` subresource of `T` using only the narrow `StatusApi` capability.
+pub fn status_update<T: Resource + std.Json>(obj: T) -> T needs { StatusApi } fails { Error } {
+    let meta = Resource.meta(obj)
+    if meta.name.is_empty() {
+        fail Error.InvalidRequest {
+            message: "cannot update status of resource with empty metadata.name",
+            hint: "set metadata.name before calling kube.status_update",
+        }
+    }
+    let ns = effective_ns<T>(meta.ns)
+    let name = meta.name.clone()
+    let body = std.json.encode(obj)
+    let raw = StatusApi.update_status(Resource.gvr<T>(), ns, name, body)?
+    decode_typed<T>(raw, "kube.status_update")?
+}
+
+/// Opens a watch stream for resource `T` using only the narrow `WatchApi` capability.
+pub fn watch_open<T: Resource>(ns: str, options: WatchOptions) -> WatchHandle needs { WatchApi } fails { Error } {
+    WatchApi.watch(Resource.gvr<T>(), effective_ns<T>(ns), options)?
+}
+
+priv fn next_from_watch_api(id: u64) -> Option<RawWatchEvent> needs { WatchApi } fails { Error } {
+    while true {
+        let event = WatchApi.watch_next(id) catch {
+            Error.Transport(.ReadPending) => continue
+            err => fail err
+        }
+        return move event
+    }
+    .None
+}
+
+/// Reads and decodes the next typed `WatchEvent<T>` from `h` using only `WatchApi`.
+pub fn watch_next_typed<T: std.Json>(mut h: WatchHandle) -> Option<WatchEvent<T>> needs { WatchApi } fails { Error } {
+    let raw_opt = next_from_watch_api(h.raw_id())?
+    let .Some(raw) = raw_opt else { return .None }
+    let decoded = decode_watch_event<T>(raw)?
+    .Some(move decoded)
+}
+
+/// Attempts to read and decode the next immediately available typed `WatchEvent<T>` from `h`
+/// using only `WatchApi`.
+pub fn watch_try_next_typed<T: std.Json>(mut h: WatchHandle) -> Option<WatchEvent<T>> needs { WatchApi } fails { Error } {
+    let raw_opt = WatchApi.watch_try_next(h.raw_id())?
+    let .Some(raw) = raw_opt else { return .None }
+    let decoded = decode_watch_event<T>(raw)?
+    .Some(move decoded)
+}
+
+/// Closes `h` using only the narrow `WatchApi` capability.
+pub fn watch_close(move h: WatchHandle) needs { WatchApi } {
+    let id = h.into_raw_id()
+    WatchApi.watch_close(id)
+}

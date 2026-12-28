@@ -1,0 +1,63 @@
+namespace marrow.core
+
+/// Kubernetes API patch strategy determining the HTTP `Content-Type` header.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum PatchType {
+    /// RFC 7396 JSON Merge Patch (`application/merge-patch+json`).
+    Merge,
+    /// Kubernetes Strategic Merge Patch (`application/strategic-merge-patch+json`).
+    StrategicMerge,
+    /// RFC 6902 JSON Patch (`application/json-patch+json`).
+    JsonPatch,
+    /// Kubernetes Server-Side Apply (`application/apply-patch+yaml`).
+    ServerSideApply,
+}
+
+/// Returns the exact Kubernetes MIME `Content-Type` header value for `p`.
+pub fn PatchType.content_type(p: PatchType) -> str {
+    match p {
+        .Merge => "application/merge-patch+json"
+        .StrategicMerge => "application/strategic-merge-patch+json"
+        .JsonPatch => "application/json-patch+json"
+        .ServerSideApply => "application/apply-patch+yaml"
+    }
+}
+
+/// Options controlling Kubernetes Server-Side Apply (`Api.apply`) requests.
+@derive(std.Eq, std.Show)
+pub struct ApplyOptions {
+    /// Field manager identifier recorded in `metadata.managedFields`.
+    pub field_manager: str,
+    /// Whether to take ownership of conflicting fields owned by other managers.
+    pub force: bool = false,
+}
+
+/// Constructs `ApplyOptions` with `force: false`.
+pub fn ApplyOptions.new(field_manager: str) -> ApplyOptions {
+    ApplyOptions { field_manager: field_manager.clone(), force: false }
+}
+
+/// Constructs `ApplyOptions` with `force: true`.
+pub fn ApplyOptions.forced(field_manager: str) -> ApplyOptions {
+    ApplyOptions { field_manager: field_manager.clone(), force: true }
+}
+
+/// Result returned by a controller's `apply` hook controlling workqueue requeue behavior.
+@derive(std.Eq, std.Show, Copy)
+pub enum ReconcileOutcome {
+    /// Reconciliation completed; no requeue needed.
+    Done,
+    /// Requeue the object immediately using the workqueue's rate limiter.
+    Requeue,
+    /// Requeue the object after the specified duration.
+    RequeueAfter(std.time.Duration),
+}
+
+/// Result returned by a controller's `cleanup` hook during finalizer-fenced deletion.
+@derive(std.Eq, std.Show, Copy)
+pub enum CleanupOutcome {
+    /// External cleanup succeeded; the runtime may remove the finalizer.
+    Cleaned,
+    /// Cleanup is still in progress; retry cleanup after the specified duration.
+    RetryAfter(std.time.Duration),
+}

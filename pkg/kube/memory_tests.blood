@@ -1,0 +1,404 @@
+namespace marrow.kube
+
+test "AC-202 Api.Memory CRUD, 409 AlreadyExists, 409 Conflict, 404 NotFound, generation, and counters" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+        .with_clock_rfc3339("2026-05-01T10:00:00Z")
+    defer cluster.close()
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        // Missing -> get_opt returns .None, get returns 404 NotFound.
+        assert (get_opt<TestWidget>("default", "w1")?).is_none()
+        let r_nf = try get<TestWidget>("default", "w1")
+        let .Err(e_nf) = r_nf else { assert false }
+        assert e_nf.is_not_found()
+
+        // Create stamps uid, rv, generation=1, creationTimestamp.
+        let w1 = create<TestWidget>("default", make_widget("default", "w1", 2, "app:v1"))?
+        assert !w1.metadata.uid.is_empty()
+        assert w1.metadata.resource_version == "1"
+        assert w1.metadata.generation == 1
+        assert w1.metadata.creation_timestamp == .Some("2026-05-01T10:00:00Z")
+
+        // Duplicate create fails 409 AlreadyExists.
+        let r_dup = try create<TestWidget>("default", make_widget("default", "w1", 2, "app:v1"))
+        let .Err(e_dup) = r_dup else { assert false }
+        assert e_dup.is_already_exists()
+
+        // Metadata-only label update bumps RV but NOT generation.
+        let w1_lbl = w1.clone()
+        w1_lbl.metadata.set_label("tier", "frontend")
+        let w1_after_lbl = update<TestWidget>(w1_lbl)?
+        assert w1_after_lbl.metadata.resource_version == "2"
+        assert w1_after_lbl.metadata.generation == 1
+
+        // Stale RV update fails 409 Conflict!
+        let r_stale = try update<TestWidget>(w1)
+        let .Err(e_stale) = r_stale else { assert false }
+        assert e_stale.is_conflict()
+
+        // Spec update bumps BOTH RV and generation.
+        let w1_spec = w1_after_lbl.clone()
+        w1_spec.spec.replicas = 5
+        let w1_after_spec = update<TestWidget>(w1_spec)?
+        assert w1_after_spec.metadata.resource_version == "3"
+        assert w1_after_spec.metadata.generation == 2
+
+        // Merge patch with null removes label; spec change bumps generation.
+        let w1_mp = patch<TestWidget>(
+            "default",
+            "w1",
+            .Merge,
+            "{\"metadata\":{\"labels\":{\"tier\":null,\"app\":\"web\"}},\"spec\":{\"image\":\"app:v2\"}}",
+        )?
+        assert w1_mp.metadata.label("tier").is_none()
+        assert w1_mp.metadata.label("app") == .Some("web")
+        assert w1_mp.spec.image == "app:v2"
+        assert w1_mp.metadata.generation == 3
+
+        // RFC 6902 JSON Patch add/replace/remove.
+        let w1_jp = patch<TestWidget>(
+            "default",
+            "w1",
+            .JsonPatch,
+            "[{\"op\":\"replace\",\"path\":\"/spec/replicas\",\"value\":7},{\"op\":\"add\",\"path\":\"/metadata/labels/env\",\"value\":\"prod\"}]",
+        )?
+        assert w1_jp.spec.replicas == 7
+        assert w1_jp.metadata.label("env") == .Some("prod")
+        assert w1_jp.metadata.generation == 4
+
+        // Delete removes object immediately when no finalizers exist.
+        delete<TestWidget>("default", "w1", DeleteOptions.new())?
+        assert (get_opt<TestWidget>("default", "w1")?).is_none()
+    }
+
+    assert cluster.current_rv() >= 6
+    assert cluster.read_count() > 0
+    assert cluster.write_count() > 0
+    cluster.reset_counters()
+    assert cluster.read_count() == 0
+    assert cluster.write_count() == 0
+}
+
+test "AC-203 Api.Memory finalizer blocking, 422 Invalid on new finalizer while deleting, and purge" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+        .with_clock_rfc3339("2026-06-01T00:00:00Z")
+    defer cluster.close()
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let w = watch<TestWidget>("default", WatchOptions.new())?
+        defer WatchHandle.close(move w)
+
+        let obj = make_widget("default", "fenced", 1, "v1")
+        obj.metadata = obj.metadata.with_finalizer("marrow.io/cleanup")
+        let created = create<TestWidget>("default", obj)?
+        let .Some(ev_add) = w.try_next_typed<TestWidget>()? else { assert false }
+        assert ev_add is .Added(_)
+
+        // Delete precondition mismatch fails 409 Conflict.
+        let r_pre = try delete<TestWidget>("default", "fenced", DeleteOptions.new().with_precondition_rv("999"))
+        let .Err(e_pre) = r_pre else { assert false }
+        assert e_pre.is_conflict()
+
+        // Delete sets deletionTimestamp, keeps object, emits Modified!
+        delete<TestWidget>("default", "fenced", DeleteOptions.new().with_precondition_uid(created.metadata.uid))?
+        let deleting = get<TestWidget>("default", "fenced")?
+        assert deleting.metadata.is_deleting()
+        assert deleting.metadata.deletion_timestamp == .Some("2026-06-01T00:00:00Z")
+        assert deleting.metadata.has_finalizer("marrow.io/cleanup")
+
+        let .Some(ev_mod) = w.try_next_typed<TestWidget>()? else { assert false }
+        assert ev_mod is .Modified(_)
+
+        // Attempting to add a NEW finalizer while deleting fails 422 Invalid!
+        let bad_add = deleting.clone()
+        let _ = bad_add.metadata.add_finalizer("marrow.io/extra")
+        let r_inv = try update<TestWidget>(bad_add)
+        let .Err(e_inv) = r_inv else { assert false }
+        assert e_inv.is_invalid()
+
+        // Removing the last finalizer immediately purges the object and emits Deleted!
+        let cleared = deleting.clone()
+        assert cleared.metadata.remove_finalizer("marrow.io/cleanup")
+        let _ = update<TestWidget>(cleared)?
+        assert (get_opt<TestWidget>("default", "fenced")?).is_none()
+
+        let .Some(ev_del) = w.try_next_typed<TestWidget>()? else { assert false }
+        assert ev_del is .Deleted(_)
+    }
+}
+
+test "AC-204 Api.Memory /status subresource isolation" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+    defer cluster.close()
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let created = create<TestWidget>("default", make_widget("default", "iso", 3, "app:v1"))?
+        assert created.metadata.generation == 1
+
+        // patch_status tries to sneak in `.spec` and `metadata.finalizers` mutations: BOTH MUST BE IGNORED!
+        let st_patched = patch_status<TestWidget>(
+            "default",
+            "iso",
+            .Merge,
+            "{\"metadata\":{\"finalizers\":[\"sneaky\"]},\"spec\":{\"replicas\":99},\"status\":{\"readyReplicas\":3,\"phase\":\"Running\"}}",
+        )?
+        assert st_patched.status == .Some(WidgetStatus { ready_replicas: 3, phase: "Running" })
+        assert st_patched.spec.replicas == 3
+        assert st_patched.metadata.finalizers.is_empty()
+        assert st_patched.metadata.generation == 1
+
+        // update_status also isolates `.status` and keeps generation == 1.
+        let st_up_in = st_patched.clone()
+        st_up_in.spec.image = "hacked"
+        st_up_in.status = .Some(WidgetStatus { ready_replicas: 2, phase: "Scaling" })
+        let st_updated = update_status<TestWidget>(st_up_in)?
+        assert st_updated.spec.image == "app:v1"
+        assert st_updated.status == .Some(WidgetStatus { ready_replicas: 2, phase: "Scaling" })
+        assert st_updated.metadata.generation == 1
+
+        // Regular update on `.spec` bumps generation AND preserves existing `.status`!
+        let spec_up_in = st_updated.clone()
+        spec_up_in.spec.replicas = 6
+        spec_up_in.status = .None
+        let spec_updated = update<TestWidget>(spec_up_in)?
+        assert spec_updated.spec.replicas == 6
+        assert spec_updated.metadata.generation == 2
+        assert spec_updated.status == .Some(WidgetStatus { ready_replicas: 2, phase: "Scaling" })
+    }
+}
+
+test "AC-205 Api.Memory Server-Side Apply ownership, conflict, force transfer, and pruning" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+    defer cluster.close()
+    let gvr = Resource.gvr<TestWidget>()
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        // Manager A creates object via apply owning spec.replicas + metadata.labels.a.
+        let raw1 = Api.apply(
+            gvr,
+            "default",
+            "ssa-w",
+            marrow.core.ApplyOptions.new("mgr-a"),
+            "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"ssa-w\",\"labels\":{\"a\":\"1\"}},\"spec\":{\"replicas\":2,\"image\":\"v1\"}}",
+        )?
+        let w1 = std.json.decode<TestWidget>(raw1)?
+        assert w1.spec.replicas == 2
+        assert w1.metadata.label("a") == .Some("1")
+
+        // Manager B adds a distinct label `b: "2"` cleanly without conflict!
+        let raw2 = Api.apply(
+            gvr,
+            "default",
+            "ssa-w",
+            marrow.core.ApplyOptions.new("mgr-b"),
+            "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"ssa-w\",\"labels\":{\"b\":\"2\"}}}",
+        )?
+        let w2 = std.json.decode<TestWidget>(raw2)?
+        assert w2.metadata.label("a") == .Some("1")
+        assert w2.metadata.label("b") == .Some("2")
+
+        // Manager B tries to modify `spec.replicas` owned by `mgr-a` with force=false -> 409 Conflict!
+        let r_conf = try Api.apply(
+            gvr,
+            "default",
+            "ssa-w",
+            marrow.core.ApplyOptions.new("mgr-b"),
+            "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"ssa-w\",\"labels\":{\"b\":\"2\"}},\"spec\":{\"replicas\":9}}",
+        )
+        let .Err(e_conf) = r_conf else { assert false }
+        assert e_conf.is_conflict()
+
+        // Manager B retries with force=true -> succeeds and takes ownership of `spec.replicas`!
+        let raw3 = Api.apply(
+            gvr,
+            "default",
+            "ssa-w",
+            marrow.core.ApplyOptions.forced("mgr-b"),
+            "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"ssa-w\",\"labels\":{\"b\":\"2\"}},\"spec\":{\"replicas\":9}}",
+        )?
+        let w3 = std.json.decode<TestWidget>(raw3)?
+        assert w3.spec.replicas == 9
+
+        // Manager A reapplies omitting `metadata.labels.a` -> SSA prunes `a` while preserving `b` (owned by mgr-b)!
+        let raw4 = Api.apply(
+            gvr,
+            "default",
+            "ssa-w",
+            marrow.core.ApplyOptions.new("mgr-a"),
+            "{\"apiVersion\":\"apps.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"ssa-w\"},\"spec\":{\"image\":\"v2\"}}",
+        )?
+        let w4 = std.json.decode<TestWidget>(raw4)?
+        assert w4.metadata.label("a").is_none()
+        assert w4.metadata.label("b") == .Some("2")
+        assert w4.spec.image == "v2"
+        assert w4.spec.replicas == 9
+    }
+}
+
+test "AC-206 Api.Memory selectors, pagination with continue_token, and OwnerReference GC" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+    defer cluster.close()
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        // Seed 4 widgets across namespaces and labels.
+        let a = make_widget("default", "w-a", 1, "img")
+        a.metadata = a.metadata.with_label("app", "web").with_label("env", "prod")
+        let _ = create<TestWidget>("default", a)?
+
+        let b = make_widget("default", "w-b", 1, "img")
+        b.metadata = b.metadata.with_label("app", "web").with_label("env", "dev")
+        let _ = create<TestWidget>("default", b)?
+
+        let c = make_widget("default", "w-c", 1, "img")
+        c.metadata = c.metadata.with_label("app", "worker")
+        let _ = create<TestWidget>("default", c)?
+
+        let d = make_widget("other", "w-d", 1, "img")
+        d.metadata = d.metadata.with_label("app", "web").with_label("env", "prod")
+        let _ = create<TestWidget>("other", d)?
+
+        // Label selectors: =, !=, presence, !presence, comma-AND
+        let l1 = list<TestWidget>("default", ListOptions.new().with_label_selector("app=web,env!=dev"))?
+        assert l1.len() == 1
+        assert l1.items[0].metadata.name == "w-a"
+
+        let l2 = list<TestWidget>("default", ListOptions.new().with_label_selector("app,!env"))?
+        assert l2.len() == 1
+        assert l2.items[0].metadata.name == "w-c"
+
+        // Field selector across all namespaces (`ns == ""`)
+        let l3 = list<TestWidget>("", ListOptions.new().with_field_selector("metadata.namespace=other,metadata.name=w-d"))?
+        assert l3.len() == 1
+        assert l3.items[0].metadata.name == "w-d"
+
+        // Pagination: limit=2 across default (3 items: w-a, w-b, w-c)
+        let p1 = list<TestWidget>("default", ListOptions.new().with_limit(2))?
+        assert p1.len() == 2
+        assert p1.items[0].metadata.name == "w-a"
+        assert p1.items[1].metadata.name == "w-b"
+        assert p1.has_more()
+        assert p1.metadata.remaining_item_count == .Some(1)
+
+        let p2 = list<TestWidget>("default", ListOptions.new().with_limit(2).with_continue_token(p1.metadata.continue_token))?
+        assert p2.len() == 1
+        assert p2.items[0].metadata.name == "w-c"
+        assert !p2.has_more()
+        assert p2.metadata.remaining_item_count.is_none()
+
+        // Malformed continue token -> 410 Expired
+        let r_tok = try list<TestWidget>("default", ListOptions.new().with_continue_token("bogus"))
+        let .Err(e_tok) = r_tok else { assert false }
+        assert e_tok.is_gone()
+
+        // --- OwnerReference GC: .Orphan ---
+        let p_orphan = create<TestWidget>("gc", make_widget("gc", "parent-orphan", 1, "p"))?
+        let c_orphan = make_widget("gc", "child-orphan", 1, "c")
+        c_orphan.metadata = c_orphan.metadata.with_owner(
+            marrow.core.OwnerReference.controller_of(Resource.gvk<TestWidget>(), p_orphan.metadata.name, p_orphan.metadata.uid),
+        )
+        let _ = create<TestWidget>("gc", c_orphan)?
+        delete<TestWidget>("gc", "parent-orphan", DeleteOptions.new().with_propagation(.Orphan))?
+        let kept_orphan = get<TestWidget>("gc", "child-orphan")?
+        assert kept_orphan.metadata.owner_references.is_empty()
+
+        // --- OwnerReference GC: .Background ---
+        let p_bg = create<TestWidget>("gc", make_widget("gc", "parent-bg", 1, "p"))?
+        let c_bg = make_widget("gc", "child-bg", 1, "c")
+        c_bg.metadata = c_bg.metadata.with_owner(
+            marrow.core.OwnerReference.controller_of(Resource.gvk<TestWidget>(), p_bg.metadata.name, p_bg.metadata.uid),
+        )
+        let _ = create<TestWidget>("gc", c_bg)?
+        delete<TestWidget>("gc", "parent-bg", DeleteOptions.new().with_propagation(.Background))?
+        assert (get_opt<TestWidget>("gc", "parent-bg")?).is_none()
+        // Child still exists until gc_sweep runs (auto_gc == false).
+        assert (get_opt<TestWidget>("gc", "child-bg")?).is_some()
+        let swept = cluster.gc_sweep()
+        assert swept == 1
+        assert (get_opt<TestWidget>("gc", "child-bg")?).is_none()
+
+        // --- OwnerReference GC: .Foreground ---
+        let p_fg = create<TestWidget>("gc", make_widget("gc", "parent-fg", 1, "p"))?
+        let c_fg = make_widget("gc", "child-fg", 1, "c")
+        c_fg.metadata = c_fg.metadata
+            .with_owner(marrow.core.OwnerReference.controller_of(Resource.gvk<TestWidget>(), p_fg.metadata.name, p_fg.metadata.uid))
+            .with_finalizer("marrow.io/child-lock")
+        let _ = create<TestWidget>("gc", c_fg)?
+
+        delete<TestWidget>("gc", "parent-fg", DeleteOptions.new().with_propagation(.Foreground))?
+        // Parent stays alive with `foregroundDeletion` finalizer while child holds its finalizer!
+        let p_fg_del = get<TestWidget>("gc", "parent-fg")?
+        assert p_fg_del.metadata.is_deleting()
+        assert p_fg_del.metadata.has_finalizer("foregroundDeletion")
+        let c_fg_del = get<TestWidget>("gc", "child-fg")?
+        assert c_fg_del.metadata.is_deleting()
+
+        // Removing child's finalizer purges child AND automatically unblocks & purges parent!
+        let c_fg_clear = c_fg_del.clone()
+        assert c_fg_clear.metadata.remove_finalizer("marrow.io/child-lock")
+        let _ = update<TestWidget>(c_fg_clear)?
+        assert (get_opt<TestWidget>("gc", "child-fg")?).is_none()
+        assert (get_opt<TestWidget>("gc", "parent-fg")?).is_none()
+    }
+}
+
+test "AC-207 Api.Memory watch replay, live fan-out, bookmarks, 410 Gone compaction, and cleanup" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+        .with_history_capacity(16)
+    defer cluster.close()
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let w1 = create<TestWidget>("default", make_widget("default", "alpha", 1, "v1"))?
+        let rv_after_alpha = w1.metadata.resource_version.clone()
+        let _ = create<TestWidget>("default", make_widget("default", "beta", 2, "v1"))?
+
+        // Watch starting strictly after alpha replays ONLY beta!
+        let h = watch<TestWidget>("default", WatchOptions.from_resource_version(rv_after_alpha))?
+        defer WatchHandle.close(move h)
+        assert cluster.active_watcher_count() == 1
+
+        let .Some(ev1) = h.try_next_typed<TestWidget>()? else { assert false }
+        match ev1 {
+            .Added(obj) => assert obj.metadata.name == "beta"
+            _ => assert false
+        }
+
+        // Emit bookmark and receive it on live watch.
+        cluster.emit_bookmark(Resource.gvr<TestWidget>(), "default")
+        let .Some(ev_bm) = h.try_next_typed<TestWidget>()? else { assert false }
+        assert ev_bm == WatchEvent.Bookmark { resource_version: "${cluster.current_rv()}" }
+
+        // Live modification fans out immediately.
+        let _ = patch<TestWidget>("default", "beta", .Merge, "{\"spec\":{\"replicas\":10}}")?
+        let .Some(ev_mod) = h.try_next_typed<TestWidget>()? else { assert false }
+        match ev_mod {
+            .Modified(obj) => assert obj.spec.replicas == 10
+            _ => assert false
+        }
+
+        // Compact history past rv_after_alpha -> new watch requesting rv_after_alpha fails 410 Gone!
+        cluster.compact_to(cluster.current_rv())
+        let r_gone = try watch<TestWidget>("default", WatchOptions.from_resource_version(rv_after_alpha))
+        match move r_gone {
+            .Ok(gh) => {
+                WatchHandle.close(move gh)
+                assert false
+            }
+            .Err(e_gone) => assert e_gone.is_gone()
+        }
+    }
+
+    // WatchHandle.close unregistered the watcher cleanly.
+    assert cluster.active_watcher_count() == 0
+}

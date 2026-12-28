@@ -1,0 +1,341 @@
+namespace examples.cronjob
+
+/// Finalizer attached to every `CronJob` so owned `Job` children are explicitly cleaned up before
+/// the `CronJob` is purged from Kubernetes.
+pub const FINALIZER: str = "batch.example.io/cronjob-cleanup"
+
+/// Formats a UTC Unix epoch second as an RFC 3339 timestamp string (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_epoch_rfc3339(epoch_secs: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: (epoch_secs * 1_000_000_000u64).to_i64() })
+}
+
+/// Parses an RFC 3339 timestamp string into non-negative UTC Unix epoch seconds.
+pub fn parse_rfc3339_epoch_secs(ts: str) -> Option<u64> {
+    if ts.is_empty() { return .None }
+    let .Ok(parsed) = try std.time.parse_rfc3339(ts) else { return .None }
+    if parsed.ns < 0 { .None } else { .Some((parsed.ns / 1_000_000_000).to_u64()) }
+}
+
+/// Computes the wait duration until the next scheduled tick strictly after `now_epoch_secs`, or
+/// `.None` if `spec.suspend` is `true`, `spec.schedule` is invalid, or no tick falls within 4 years.
+pub fn next_requeue_delay(spec: CronJobSpec, now_epoch_secs: u64) -> Option<std.time.Duration> {
+    if spec.suspend { return .None }
+    let .Ok(sched) = try marrow.cron.Schedule.parse(spec.schedule) else { return .None }
+    delay_until_tick(sched, now_epoch_secs, 0)
+}
+
+priv fn delay_until_tick(sched: marrow.cron.Schedule, now_epoch_secs: u64, fraction_ns: u64) -> Option<std.time.Duration> {
+    let .Some(next_tick) = sched.next_after(now_epoch_secs) else { return .None }
+    let delta = if next_tick <= now_epoch_secs { 0u64 } else { next_tick - now_epoch_secs }
+    .Some(std.time.nanos(delta * 1_000_000_000u64 - fraction_ns))
+}
+
+priv fn emit_cronjob_event(
+    event_type: marrow.ctrl.EventType,
+    obj: CronJob,
+    reason: str,
+    message: str,
+    ts: str,
+) needs { marrow.ctrl.EventRecorder } {
+    let ns = if obj.metadata.ns.is_empty() { "default" } else { obj.metadata.ns.clone() }
+    marrow.ctrl.EventRecorder.record(marrow.ctrl.RecordedEvent {
+        event_type: event_type,
+        ns: move ns,
+        involved_kind: "CronJob",
+        involved_name: obj.metadata.name.clone(),
+        involved_uid: obj.metadata.uid.clone(),
+        reason: reason.clone(),
+        message: message.clone(),
+        timestamp: ts.clone(),
+    })
+}
+
+/// Returns the deterministic child `Job` name for `cronjob_name` at UTC epoch second `tick_secs`.
+pub fn job_name_for_tick(cronjob_name: str, tick_secs: u64) -> str {
+    "${cronjob_name}-${tick_secs}"
+}
+
+priv fn build_child_job(owner: CronJob, tick_secs: u64) -> Job {
+    let meta = marrow.core.ObjectMeta.named(owner.metadata.ns, job_name_for_tick(owner.metadata.name, tick_secs))
+        .with_label("cronjob", owner.metadata.name)
+        .with_annotation(SCHEDULED_AT_ANNOTATION, format_epoch_rfc3339(tick_secs))
+    meta.owner_references.push(marrow.core.OwnerReference.controller_of(
+        marrow.kube.Resource.gvk<CronJob>(),
+        owner.metadata.name,
+        owner.metadata.uid,
+    ))
+    Job {
+        type_meta: marrow.core.TypeMeta.new("batch/v1", "Job"),
+        metadata: move meta,
+        spec: JobSpec {
+            template: JobPodTemplateSpec {
+                spec: JobPodSpec {
+                    restart_policy: "OnFailure",
+                    containers: [JobContainer {
+                        name: "worker",
+                        image: owner.spec.job_image.clone(),
+                        command: owner.spec.job_command.clone(),
+                    }],
+                },
+            },
+        },
+        status: JobStatus {},
+    }
+}
+
+priv fn cmp_jobs_oldest_first(a: Job, b: Job) -> Ordering {
+    let a_secs = a.scheduled_at_epoch_secs()
+    let b_secs = b.scheduled_at_epoch_secs()
+    if a_secs < b_secs { return .Less }
+    if a_secs > b_secs { return .Greater }
+    a.metadata.name.cmp(b.metadata.name)
+}
+
+priv fn delete_job_if_exists(ns: str, name: str) needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
+    if (try marrow.kube.delete<Job>(ns, name, marrow.kube.DeleteOptions.new())) is .Err(err) {
+        if !err.is_not_found() { fail marrow.ctrl.Error.from_api(err) }
+    }
+}
+
+priv fn prune_history(jobs: Vec<Job>, limit: u32) -> u64 needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
+    let lim = limit.to_u64()
+    if jobs.len() <= lim { return 0u64 }
+    let sorted = jobs.clone()
+    sorted.sort_by { a, b => cmp_jobs_oldest_first(a, b) }
+    let excess = sorted.len() - lim
+    for i in 0..excess {
+        delete_job_if_exists(sorted[i].metadata.ns, sorted[i].metadata.name)?
+    }
+    excess
+}
+
+priv fn list_owned_jobs(owner: CronJob) -> Vec<Job> needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
+    let all = marrow.kube.list<Job>(owner.metadata.ns, marrow.kube.ListOptions.new()) catch {
+        err => fail marrow.ctrl.Error.from_api(err)
+    }
+    let owned: Vec<Job> = []
+    for i in 0..all.items.len() {
+        let item = all.items[i]
+        let matches = if !owner.metadata.uid.is_empty() {
+            item.metadata.is_owned_by(owner.metadata.uid)
+        } else {
+            item.metadata.label("cronjob") == .Some(owner.metadata.name.clone())
+        }
+        if matches { owned.push(item.clone()) }
+    }
+    owned
+}
+
+priv fn has_job_named(jobs: Vec<Job>, name: str) -> bool {
+    for i in 0..jobs.len() {
+        if jobs[i].metadata.name == name { return true }
+    }
+    false
+}
+
+priv fn compute_due_tick(sched: marrow.cron.Schedule, obj: CronJob, now_secs: u64) -> Option<u64> {
+    if obj.status.last_schedule_time is .Some(last_ts) {
+        if parse_rfc3339_epoch_secs(last_ts) is .Some(last_secs) {
+            if now_secs <= last_secs { return .None }
+            if sched.prev_at_or_before(now_secs) is .Some(t) {
+                if t > last_secs { return .Some(t) }
+            }
+            return .None
+        }
+    }
+    if obj.metadata.creation_timestamp is .Some(ct) {
+        if parse_rfc3339_epoch_secs(ct) is .Some(created_secs) {
+            if now_secs < created_secs { return .None }
+            if sched.prev_at_or_before(now_secs) is .Some(t) {
+                if t >= created_secs { return .Some(t) }
+            }
+            return .None
+        }
+    }
+    if sched.matches_epoch_secs(now_secs) { .Some((now_secs / 60u64) * 60u64) } else { .None }
+}
+
+priv fn compute_latest_successful_time(prev: Option<str>, succeeded: Vec<Job>) -> Option<str> {
+    let best = prev.clone()
+    for i in 0..succeeded.len() {
+        let candidate = match succeeded[i].status.completion_time {
+            .Some(ct) => ct.clone()
+            .None => format_epoch_rfc3339(succeeded[i].scheduled_at_epoch_secs())
+        }
+        best = match best {
+            .Some(cur) => if candidate > cur { .Some(move candidate) } else { .Some(cur) }
+            .None => .Some(move candidate)
+        }
+    }
+    best
+}
+
+priv fn update_cronjob_status_fields(
+    mut status: marrow.ctrl.StatusPatch<CronJobStatus>,
+    active_names: Vec<str>,
+    last_schedule_time: Option<str>,
+    last_successful_time: Option<str>,
+) {
+    let sorted_active = active_names.clone()
+    sorted_active.sort()
+    let cur = status.current()
+    if cur.active_jobs != sorted_active
+        || cur.last_schedule_time != last_schedule_time
+        || cur.last_successful_time != last_successful_time
+    {
+        status.set(CronJobStatus {
+            observed_generation: cur.observed_generation,
+            active_jobs: move sorted_active,
+            last_schedule_time: last_schedule_time.clone(),
+            last_successful_time: last_successful_time.clone(),
+            conditions: cur.conditions.clone(),
+        })
+    }
+}
+
+priv fn spawn_tick_job(
+    obj: CronJob,
+    due_tick: u64,
+    target_name: str,
+    event_msg: str,
+    now_rfc3339: str,
+    mut active_names: Vec<str>,
+) needs { marrow.kube.Api, marrow.ctrl.EventRecorder } fails { marrow.ctrl.Error } {
+    let desired = build_child_job(obj, due_tick)
+    match try marrow.kube.create<Job>(obj.metadata.ns, desired) {
+        .Ok(_) => {
+            active_names.push(target_name.clone())
+            emit_cronjob_event(.Normal, obj, "Scheduled", event_msg, now_rfc3339)
+        }
+        .Err(err) => {
+            if !err.is_already_exists() { fail marrow.ctrl.Error.from_api(err) }
+            if !active_names.contains(target_name) { active_names.push(target_name.clone()) }
+        }
+    }
+}
+
+/// Hermetic (`caps: []`) typestate `ReconcileHandler` for `batch.example.io/v1` `CronJob`.
+///
+/// Features:
+/// - Finalizer attachment & clean owned-Job deletion on `CronJob` deletion.
+/// - Pure UTC cron schedule parsing and deterministic virtual/wall clock scheduling via
+///   the controller-supplied `now_rfc3339` timestamp (staying 100% `caps: []`).
+/// - `ConcurrencyPolicy` enforcement (`Allow`, `Forbid`, `Replace`).
+/// - Automatic oldest-first `successfulJobsHistoryLimit` and `failedJobsHistoryLimit` pruning.
+/// - Zero-write idempotency on converged resources and crash/409-safe duplicate-Job detection.
+pub layer CronJobReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api, marrow.ctrl.EventRecorder } {
+    fn finalizer_name() -> Option<str> { .Some(FINALIZER) }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<CronJob, CronJobStatus>(obj_json) { obj, mut status =>
+            let now_ns = match try std.time.parse_rfc3339(now_rfc3339) {
+                .Ok(ts) => if ts.ns > 0 { ts.ns.to_u64() } else { 0u64 }
+                .Err(_) => fail marrow.ctrl.Error.reconcile("invalid reconciliation timestamp")
+            }
+            let now_secs = now_ns / 1_000_000_000u64
+
+            // 1. Validate schedule expression first.
+            let sched = match try marrow.cron.Schedule.parse(obj.spec.schedule) {
+                .Ok(s) => s
+                .Err(err) => {
+                    let msg = "invalid cron schedule '${obj.spec.schedule}': ${std.text.show(err)}"
+                    emit_cronjob_event(.Warning, obj, "InvalidSchedule", msg, now_rfc3339)
+                    let _ = status.set_ready(false, "InvalidSchedule", msg, now_rfc3339)
+                    return .Done
+                }
+            }
+
+            // 2. List owned Jobs and partition into active / succeeded / failed.
+            let owned = list_owned_jobs(obj)?
+            let active: Vec<Job> = []
+            let succeeded: Vec<Job> = []
+            let failed: Vec<Job> = []
+            for i in 0..owned.len() {
+                match owned[i].phase() {
+                    .Running => active.push(owned[i].clone())
+                    .Succeeded => succeeded.push(owned[i].clone())
+                    .Failed => failed.push(owned[i].clone())
+                }
+            }
+
+            // 3. Enforce history limits by pruning oldest excess finished Jobs.
+            let _ = prune_history(succeeded, obj.spec.successful_jobs_history_limit)?
+            let _ = prune_history(failed, obj.spec.failed_jobs_history_limit)?
+
+            let active_names: Vec<str> = []
+            for i in 0..active.len() { active_names.push(active[i].metadata.name.clone()) }
+            let last_sched = obj.status.last_schedule_time.clone()
+            let last_succ = compute_latest_successful_time(obj.status.last_successful_time, succeeded)
+
+            // 4. Suspended CronJobs update status cleanly without spawning any new Jobs.
+            if obj.spec.suspend {
+                update_cronjob_status_fields(mut status, active_names, last_sched, last_succ)
+                let _ = status.set_ready(true, "Suspended", "CronJob scheduling is suspended", now_rfc3339)
+                return .Done
+            }
+
+            // 5. Evaluate whether a scheduled tick is due at `now_secs`.
+            if compute_due_tick(sched, obj, now_secs) is .Some(due_tick) {
+                let tick_rfc3339 = format_epoch_rfc3339(due_tick)
+                let target_name = job_name_for_tick(obj.metadata.name, due_tick)
+                let missed_deadline = match obj.spec.starting_deadline_seconds {
+                    .Some(deadline) => now_secs > due_tick && (now_secs - due_tick) > deadline
+                    .None => false
+                }
+                if missed_deadline {
+                    emit_cronjob_event(.Warning, obj, "MissDeadline", "missed starting deadline for scheduled tick ${tick_rfc3339}", now_rfc3339)
+                    last_sched = .Some(move tick_rfc3339)
+                } else if has_job_named(owned, target_name) {
+                    // Crash/409 recovery: Job already created in a prior attempt whose status write failed.
+                    last_sched = .Some(move tick_rfc3339)
+                } else {
+                    match obj.spec.concurrency_policy {
+                        .Allow => {
+                            let msg = "created Job ${target_name} for tick ${tick_rfc3339}"
+                            spawn_tick_job(obj, due_tick, target_name, msg, now_rfc3339, mut active_names)?
+                        }
+                        .Forbid => {
+                            if !active.is_empty() {
+                                emit_cronjob_event(.Normal, obj, "ForbidConcurrent", "skipped tick ${tick_rfc3339} because ${active.len()} active Job(s) remain", now_rfc3339)
+                            } else {
+                                let msg = "created Job ${target_name} for tick ${tick_rfc3339}"
+                                spawn_tick_job(obj, due_tick, target_name, msg, now_rfc3339, mut active_names)?
+                            }
+                        }
+                        .Replace => {
+                            for ai in 0..active.len() {
+                                delete_job_if_exists(active[ai].metadata.ns, active[ai].metadata.name)?
+                            }
+                            active_names.clear()
+                            let msg = "replaced active Job(s) with ${target_name} for tick ${tick_rfc3339}"
+                            spawn_tick_job(obj, due_tick, target_name, msg, now_rfc3339, mut active_names)?
+                        }
+                    }
+                    last_sched = .Some(move tick_rfc3339)
+                }
+            }
+
+            // 6. Stamp deterministic status (zero-write idempotent when unchanged).
+            update_cronjob_status_fields(mut status, active_names, last_sched, last_succ)
+            let _ = status.set_ready(true, "Synced", "CronJob schedule reconciled", now_rfc3339)
+            // The keyed workqueue supersedes this timer when a newer watch event arrives.
+            match delay_until_tick(sched, now_secs, now_ns % 1_000_000_000u64) {
+                .Some(wait) => .RequeueAfter(wait)
+                .None => .Done
+            }
+        }?
+    }
+
+    fn cleanup_raw(obj_json: str, now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_cleanup_json<CronJob>(obj_json) { obj =>
+            let owned = list_owned_jobs(obj)?
+            for i in 0..owned.len() {
+                delete_job_if_exists(owned[i].metadata.ns, owned[i].metadata.name)?
+            }
+            if !owned.is_empty() {
+                emit_cronjob_event(.Normal, obj, "CleanedUp", "deleted ${owned.len()} owned Job(s) during CronJob cleanup", now_rfc3339)
+            }
+            .Cleaned
+        }?
+    }
+}

@@ -1,0 +1,74 @@
+namespace marrow.webhook
+
+test "FR-505 ValidatingConfigSpec and MutatingConfigSpec emit deterministic admissionregistration.k8s.io/v1 YAML" {
+    let val_ep = Endpoint.new(
+        "vcronjob.batch.marrow.io",
+        "/validate-batch-marrow-io-v1-cronjob",
+        marrow.core.NamespacedName.new("marrow-system", "webhook-service"),
+    )
+        .port(443u16)
+        .failure_policy(.Fail)
+        .side_effects(.None)
+        .rule(Rule.new(["batch.marrow.io"], ["v1"], ["cronjobs"], [.Create, .Update]))
+
+    let val_cfg = ValidatingConfigSpec.new("marrow-validating-webhook-configuration")
+        .label("app.kubernetes.io/managed-by", "marrow")
+        .annotation("cert-manager.io/inject-ca-from", "marrow-system/serving-cert")
+        .webhook(move val_ep)
+
+    let val_yaml = val_cfg.to_yaml()?
+    assert val_yaml.ends_with("\n")
+    assert !val_yaml.ends_with("\n\n")
+
+    // Verify valid YAML via pkg/yaml test_dep
+    let doc = yaml.parse(val_yaml)?
+    let .Some(root) = doc.root_id() else { assert false; return }
+    let .Some(api_ver) = doc.get(root, "apiVersion") else { assert false; return }
+    let .Some(kind) = doc.get(root, "kind") else { assert false; return }
+    assert doc.as_str(api_ver) == .Some("admissionregistration.k8s.io/v1")
+    assert doc.as_str(kind) == .Some("ValidatingWebhookConfiguration")
+
+    let .Some(webhooks) = doc.get(root, "webhooks") else { assert false; return }
+    assert doc.child_count(webhooks) == 1
+    let .Some(w0) = doc.at(webhooks, 0) else { assert false; return }
+    let .Some(w0_name) = doc.get(w0, "name") else { assert false; return }
+    let .Some(w0_fp) = doc.get(w0, "failurePolicy") else { assert false; return }
+    let .Some(w0_se) = doc.get(w0, "sideEffects") else { assert false; return }
+    assert doc.as_str(w0_name) == .Some("vcronjob.batch.marrow.io")
+    assert doc.as_str(w0_fp) == .Some("Fail")
+    assert doc.as_str(w0_se) == .Some("None")
+
+    let .Some(cc) = doc.get(w0, "clientConfig") else { assert false; return }
+    let .Some(svc) = doc.get(cc, "service") else { assert false; return }
+    let .Some(svc_ns) = doc.get(svc, "namespace") else { assert false; return }
+    let .Some(svc_path) = doc.get(svc, "path") else { assert false; return }
+    assert doc.as_str(svc_ns) == .Some("marrow-system")
+    assert doc.as_str(svc_path) == .Some("/validate-batch-marrow-io-v1-cronjob")
+
+    // MutatingWebhookConfiguration
+    let mut_ep = Endpoint.new(
+        "mcronjob.batch.marrow.io",
+        "/mutate-batch-marrow-io-v1-cronjob",
+        marrow.core.NamespacedName.new("marrow-system", "webhook-service"),
+    )
+        .failure_policy(.Ignore)
+        .side_effects(.NoneOnDryRun)
+        .rule(Rule.new(["batch.marrow.io"], ["v1"], ["cronjobs"], [.Create]))
+
+    let mut_cfg = MutatingConfigSpec.new("marrow-mutating-webhook-configuration")
+        .webhook(move mut_ep)
+
+    let mut_yaml = mut_cfg.to_yaml()?
+    let mdoc = yaml.parse(mut_yaml)?
+    let .Some(mroot) = mdoc.root_id() else { assert false; return }
+    let .Some(mkind) = mdoc.get(mroot, "kind") else { assert false; return }
+    assert mdoc.as_str(mkind) == .Some("MutatingWebhookConfiguration")
+
+    // Validation catches invalid configs cleanly
+    let bad_empty = ValidatingConfigSpec.new("empty-webhooks")
+    assert (try bad_empty.to_yaml()).is_err()
+
+    let bad_path = ValidatingConfigSpec.new("bad-path")
+        .webhook(Endpoint.new("v.example.io", "no-leading-slash", marrow.core.NamespacedName.new("ns", "svc")).rule(Rule.new([""], ["v1"], ["pods"], [.Create])))
+    assert (try bad_path.to_yaml()).is_err()
+}

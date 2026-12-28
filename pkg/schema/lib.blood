@@ -1,0 +1,65 @@
+namespace marrow.schema
+
+/// Maximum permitted nesting depth for recursive OpenAPI v3 `Schema` definitions.
+pub const MAX_SCHEMA_DEPTH: u64 = 64
+
+/// Actionable error returned when validating or serializing a CRD, OpenAPI v3 schema, or RBAC
+/// manifest.
+@derive(std.Eq)
+pub struct Error {
+    /// Dot-separated path to the offending field (for example `"crd.versions"` or
+    /// `"crd.versions.v1.spec.replicas.minimum"`).
+    pub path: str,
+    /// Human-readable description of the validation or serialization failure.
+    pub message: str,
+    /// Concrete remediation hint for fixing the error, or `""` if none applies.
+    pub hint: str,
+}
+
+/// Constructs an `Error` with `path`, `message`, and `hint`.
+pub fn Error.new(path: str, message: str, hint: str) -> Error {
+    Error {
+        path: path.clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        if !x.path.is_empty() {
+            s.push(x.path)
+            s.push(": ")
+        }
+        s.push(x.message)
+        if !x.hint.is_empty() {
+            s.push(" — ")
+            s.push(x.hint)
+        }
+    }
+}
+
+/// Joins non-empty YAML documents into a single multi-document Kubernetes manifest separated by
+/// `"---\n"`, ending with a single trailing newline when non-empty.
+pub fn join_yaml_documents(docs: [str]) -> str {
+    let out: str = ""
+    let emitted: u64 = 0
+    for i in 0..docs.len {
+        let doc = docs[i]
+        if doc.is_empty() {
+            continue
+        }
+        if emitted > 0 {
+            if !out.is_empty() && out.byte(out.len() - 1) != '\n' {
+                out.push("\n")
+            }
+            out.push("---\n")
+        }
+        out.push(doc)
+        if doc.byte(doc.len() - 1) != '\n' {
+            out.push("\n")
+        }
+        emitted += 1
+    }
+    out
+}

@@ -1,0 +1,390 @@
+namespace marrow.ctrl
+
+impl StatusResource for TestWidget {
+    fn get_status_json(obj: TestWidget) -> str {
+        std.json.encode(obj.status)
+    }
+    fn with_status_json(obj: TestWidget, status_json: str) -> TestWidget fails { Error } {
+        let st = std.json.decode<TestWidgetStatus>(status_json) catch {
+            err => fail Error.decode("TestWidget.with_status_json", err.format())
+        }
+        TestWidget {
+            type_meta: obj.type_meta.clone(),
+            metadata: obj.metadata.clone(),
+            spec: obj.spec.clone(),
+            status: move st,
+        }
+    }
+}
+
+impl ObservedGeneration for TestWidgetStatus {
+    fn stamp_observed_generation(status: TestWidgetStatus, generation: u64) -> TestWidgetStatus {
+        TestWidgetStatus {
+            observed_generation: generation,
+            ready_replicas: status.ready_replicas,
+            conditions: status.conditions.clone(),
+        }
+    }
+}
+
+impl HasConditions for TestWidgetStatus {
+    fn get_conditions(status: TestWidgetStatus) -> Vec<marrow.core.Condition> {
+        status.conditions.clone()
+    }
+    fn with_conditions(
+        status: TestWidgetStatus,
+        move conds: Vec<marrow.core.Condition>,
+    ) -> TestWidgetStatus {
+        TestWidgetStatus {
+            observed_generation: status.observed_generation,
+            ready_replicas: status.ready_replicas,
+            conditions: move conds,
+        }
+    }
+}
+
+priv struct WidgetHandlerState {
+    finalizer: Option<str>,
+    cleanup_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    apply_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    cleanup_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    always_requeue: bool,
+}
+
+priv fn widget_handler_state_new(
+    finalizer: Option<str>,
+    cleanup_ready_init: bool,
+    always_requeue: bool,
+) -> WidgetHandlerState {
+    WidgetHandlerState {
+        finalizer: finalizer.clone(),
+        cleanup_ready: std.sync.Shared.new_atomic<bool>(cleanup_ready_init),
+        apply_calls: std.sync.Shared.new_atomic<u64>(0),
+        cleanup_calls: std.sync.Shared.new_atomic<u64>(0),
+        always_requeue: always_requeue,
+    }
+}
+
+priv fn widget_handler_state_close(move r: WidgetHandlerState) {
+    let WidgetHandlerState {
+        finalizer: _,
+        cleanup_ready,
+        apply_calls,
+        cleanup_calls,
+        always_requeue: _,
+    } = move r
+    std.sync.Shared.release_atomic(move cleanup_ready)
+    std.sync.Shared.release_atomic(move apply_calls)
+    std.sync.Shared.release_atomic(move cleanup_calls)
+}
+
+priv layer WidgetReconcileHandler(state: WidgetHandlerState): ReconcileHandler needs { EventRecorder } {
+    fn finalizer_name() -> Option<str> {
+        state.finalizer.clone()
+    }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> RawApplyResult fails { Error } {
+        handle_apply_json<TestWidget, TestWidgetStatus>(obj_json) { obj, mut status =>
+            let _ = state.apply_calls.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+            let cur = status.current()
+            if cur.ready_replicas != obj.spec.replicas {
+                let next = TestWidgetStatus {
+                    observed_generation: cur.observed_generation,
+                    ready_replicas: obj.spec.replicas,
+                    conditions: cur.conditions.clone(),
+                }
+                status.set(next)
+            }
+            let _ = status.set_ready(true, "Synced", "Widget ready", now_rfc3339)
+            EventRecorder.record(RecordedEvent {
+                event_type: .Normal,
+                ns: obj.metadata.ns.clone(),
+                involved_kind: "Widget",
+                involved_name: obj.metadata.name.clone(),
+                involved_uid: obj.metadata.uid.clone(),
+                reason: "Synced",
+                message: "Applied widget",
+                timestamp: now_rfc3339.clone(),
+            })
+            if state.always_requeue {
+                .Requeue
+            } else {
+                .Done
+            }
+        }?
+    }
+
+    fn cleanup_raw(obj_json: str, now_rfc3339: str) -> marrow.core.CleanupOutcome fails { Error } {
+        handle_cleanup_json<TestWidget>(obj_json) { obj =>
+            let _ = state.cleanup_calls.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+            let ready = state.cleanup_ready.with { a => a.load(std.sync.Ordering.SeqCst) }
+            if ready {
+                EventRecorder.record(RecordedEvent {
+                    event_type: .Normal,
+                    ns: obj.metadata.ns.clone(),
+                    involved_kind: "Widget",
+                    involved_name: obj.metadata.name.clone(),
+                    involved_uid: obj.metadata.uid.clone(),
+                    reason: "Cleaned",
+                    message: "Cleanup finished",
+                    timestamp: now_rfc3339.clone(),
+                })
+                .Cleaned
+            } else {
+                .RetryAfter(std.time.millis(20))
+            }
+        }?
+    }
+}
+
+priv layer SlowReconcileHandler(delay: std.time.Duration): ReconcileHandler {
+    fn finalizer_name() -> Option<str> { .None }
+    fn apply_raw(obj_json: str, _now_rfc3339: str) -> RawApplyResult fails { Error } {
+        handle_apply_json<TestWidget, TestWidgetStatus>(obj_json) { _obj, mut _status =>
+            if delay.ns > 0 {
+                let f = std.sync.WaitFlag.new()
+                let _ = f.wait_cancel(.Some(delay.ns.to_u64()))
+                std.sync.WaitFlag.close(move f)
+            }
+            .Done
+        }?
+    }
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { Error } {
+        .Cleaned
+    }
+}
+
+test "Typestate reconciler finalizer fencing, cleanup retry, ObservedGeneration, and 0-write idempotency" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            let cluster = marrow.kube.MemoryCluster.new()
+                .with_resource(
+                    marrow.kube.Resource.gvr<TestWidget>(),
+                    marrow.kube.ResourceOptions.namespaced_with_status(),
+                )
+            defer marrow.kube.MemoryCluster.close(move cluster)
+
+            let w = make_widget("default", "app", "nginx:1", 1)
+            w.spec.replicas = 3
+            let _ = cluster.seed<TestWidget>("default", w)?
+
+            let events = MemoryEvents.new()
+            defer MemoryEvents.close(move events)
+            let metrics = MetricsRegistry.new()
+            defer MetricsRegistry.close(move metrics)
+
+            let hstate = widget_handler_state_new(.Some("demo.marrow.io/finalizer"), false, false)
+            defer widget_handler_state_close(move hstate)
+
+            let cfg = ControllerConfig.new("widget-ctrl")
+                .with_queue_config(RateLimiterConfig.fast_for_tests())
+            let ctrl = Controller.new<TestWidget>(cfg).with_metrics(metrics)
+            defer Controller.close(move ctrl)
+
+            let key = marrow.core.NamespacedName.new("default", "app")
+            provide {
+                marrow.kube.Api.Memory(cluster),
+                EventRecorder.Memory(events),
+                WidgetReconcileHandler(hstate),
+            } {
+                // 1. First run_until_quiescent: step 1 attaches finalizer, step 2 runs apply & writes status
+                ctrl.enqueue(key)
+                let q1 = ctrl.run_until_quiescent(10)?
+                assert q1.steps == 2
+                assert q1.reports[0].action == ReconcileAction.FinalizerAdded
+                assert q1.reports[1].action == ReconcileAction.Applied
+                assert q1.reports[1].status_written
+                assert hstate.apply_calls.with { a => a.load(std.sync.Ordering.SeqCst) } == 1
+                assert hstate.cleanup_calls.with { a => a.load(std.sync.Ordering.SeqCst) } == 0
+                assert events.len() == 1
+
+                let stored = marrow.kube.get<TestWidget>("default", "app")?
+                assert stored.metadata.has_finalizer("demo.marrow.io/finalizer")
+                assert stored.status.observed_generation == stored.metadata.generation
+                assert stored.status.ready_replicas == 3
+                assert marrow.core.is_condition_true(stored.status.conditions.view_of(), "Ready")
+                assert stored.spec.replicas == 3
+
+                // 2. Zero-write idempotency: re-reconciling converged object issues 0 API writes!
+                let writes_before = cluster.write_count()
+                ctrl.enqueue(key)
+                let q2 = ctrl.run_until_quiescent(10)?
+                assert q2.steps == 1
+                assert q2.reports[0].action == ReconcileAction.Applied
+                assert !q2.reports[0].status_written
+                assert cluster.write_count() == writes_before
+
+                // 3. Delete object -> enters deletionTimestamp with finalizer intact
+                marrow.kube.delete<TestWidget>("default", "app", marrow.kube.DeleteOptions.new())?
+                ctrl.enqueue(key)
+                let .Some(r_pend) = ctrl.step_once()? else { assert false; return }
+                assert r_pend.action == ReconcileAction.CleanupPending
+                let still_there = marrow.kube.get<TestWidget>("default", "app")?
+                assert still_there.metadata.is_deleting()
+                assert still_there.metadata.has_finalizer("demo.marrow.io/finalizer")
+
+                // Flip cleanup ready -> run_until_quiescent advances virtual clock 20ms, runs cleanup,
+                // removes finalizer, and Api.Memory purges the object!
+                hstate.cleanup_ready.with { a => a.store(true, std.sync.Ordering.SeqCst) }
+                let q3 = ctrl.run_until_quiescent(10)?
+                assert q3.steps == 1
+                assert q3.reports[0].action == ReconcileAction.Cleaned
+                assert marrow.kube.get_opt<TestWidget>("default", "app")? is .None
+
+                // 4. NotFound tolerance: reconciling missing key acks cleanly
+                let r_nf = ctrl.reconcile_key(key)?
+                assert r_nf.action == ReconcileAction.NotFound
+                assert metrics.reconcile_count("widget-ctrl", "ok") >= 3
+            }
+        }
+    }
+}
+
+test "Controller.run_until_quiescent detects infinite requeue loop with DidNotConverge" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            let cluster = marrow.kube.MemoryCluster.new()
+                .with_resource(
+                    marrow.kube.Resource.gvr<TestWidget>(),
+                    marrow.kube.ResourceOptions.namespaced_with_status(),
+                )
+            defer marrow.kube.MemoryCluster.close(move cluster)
+            let _ = cluster.seed<TestWidget>("default", make_widget("default", "looper", "img", 1))?
+
+            let hstate = widget_handler_state_new(.None, true, true)
+            defer widget_handler_state_close(move hstate)
+
+            let cfg = ControllerConfig.new("loop-ctrl")
+                .with_queue_config(RateLimiterConfig.fast_for_tests())
+            let ctrl = Controller.new<TestWidget>(cfg)
+            defer Controller.close(move ctrl)
+
+            let key = marrow.core.NamespacedName.new("default", "looper")
+            provide {
+                marrow.kube.Api.Memory(cluster),
+                EventRecorder.Noop,
+                WidgetReconcileHandler(hstate),
+            } {
+                ctrl.enqueue(key)
+                let res = try ctrl.run_until_quiescent(4)
+                match res {
+                    .Ok(_) => assert false
+                    .Err(Error.DidNotConverge { controller, max_steps, last_key }) => {
+                        assert controller == "loop-ctrl"
+                        assert max_steps == 4
+                        assert last_key == key
+                    }
+                    .Err(_) => assert false
+                }
+            }
+        }
+    }
+}
+
+test "reconcile_one_timed enforces timeout and Controller.run_workers drains on cancel" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+        if !vm_virtual_clock {
+            return
+        }
+
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(
+                marrow.kube.Resource.gvr<TestWidget>(),
+                marrow.kube.ResourceOptions.namespaced_with_status(),
+            )
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "slow", "img", 1))?
+        let key = marrow.core.NamespacedName.new("default", "slow")
+
+        // 1. reconcile_one_timed fails with Error.Timeout when reconcile exceeds limit
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            SlowReconcileHandler(std.time.seconds(5)),
+        } {
+            let timed_res = try reconcile_one_timed<TestWidget>(
+                "slow-ctrl",
+                key,
+                .Some(std.time.millis(50)),
+            )
+            match timed_res {
+                .Err(Error.Timeout { controller, key: tkey, .. }) => {
+                    assert controller == "slow-ctrl"
+                    assert tkey == key
+                }
+                _ => assert false
+            }
+        }
+
+        // 2. Controller.run_workers processes queued items concurrently and drains on cancel
+        let metrics = MetricsRegistry.new()
+        defer MetricsRegistry.close(move metrics)
+        let cfg = ControllerConfig.new("worker-ctrl")
+            .with_concurrency(2)
+            .with_queue_config(RateLimiterConfig.fast_for_tests())
+        let ctrl = Controller.new<TestWidget>(cfg).with_metrics(metrics)
+        defer Controller.close(move ctrl)
+        ctrl.enqueue(key)
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            SlowReconcileHandler(std.time.millis(1)),
+        } {
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+            let cancel_tok = cancel_src.token()
+            scope {
+                let runner = fork {
+                    ctrl.run_workers(cancel_tok)
+                }
+                let slept = (try std.tasks.sleep(std.time.millis(30))).is_ok()
+                let ok_count = metrics.reconcile_count("worker-ctrl", "ok")
+                cancel_src.cancel()
+                runner.join_ok()
+                assert slept
+                assert ok_count == 1
+            }
+        }
+    }
+}
+
+test "json_semantic_eq and apply_if_changed skip no-op writes" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        assert json_semantic_eq("{\"a\":1,\"b\":[true,{\"x\":2,\"y\":3}]}", " { \"b\" : [ true, { \"y\": 3, \"x\": 2.0 } ], \"a\": 1 } ")?
+        assert !json_semantic_eq("{\"a\":1}", "{\"a\":2}")?
+        assert !json_semantic_eq("[1,2]", "[2,1]")?
+
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(
+                marrow.kube.Resource.gvr<TestWidget>(),
+                marrow.kube.ResourceOptions.namespaced_with_status(),
+            )
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let desired = make_widget("default", "ssa-w", "img:1", 0)
+        desired.spec.replicas = 2
+        let opts = marrow.core.ApplyOptions.new("widget-controller")
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let r1 = apply_if_changed<TestWidget>("default", "ssa-w", opts, desired, .None)?
+            let .Applied(created) = r1 else { assert false; return }
+            let writes_after_first = cluster.write_count()
+
+            // Identical object -> Unchanged with 0 API calls!
+            let r2 = apply_if_changed<TestWidget>(
+                "default",
+                "ssa-w",
+                opts,
+                created,
+                .Some(created.clone()),
+            )?
+            assert r2 is .Unchanged
+            assert cluster.write_count() == writes_after_first
+        }
+    }
+}

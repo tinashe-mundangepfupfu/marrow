@@ -1,0 +1,172 @@
+namespace marrow.kube
+
+test "AC-211 parse_kubeconfig current-context, override, bearer, base64 certs, basic, file refs" {
+    // Base64 fixtures:
+    // "CA-PEM-DATA"   -> "Q0EtUEVNLURBVEE="
+    // "CERT-PEM-DATA" -> "Q0VSVC1QRU0tREFUQQ=="
+    // "KEY-PEM-DATA"  -> "S0VZLVBFTS1EQVRB"
+    let yaml_doc = """
+apiVersion: v1
+kind: Config
+current-context: kind-marrow
+clusters:
+  - name: kind-cluster
+    cluster:
+      server: https://127.0.0.1:6443
+      certificate-authority-data: |
+        Q0EtUEVN
+        LURBVEE=
+  - name: dev-cluster
+    cluster:
+      server: http://127.0.0.1:8001
+      insecure-skip-tls-verify: true
+      certificate-authority: /etc/kube/ca.crt
+contexts:
+  - name: kind-marrow
+    context:
+      cluster: kind-cluster
+      user: kind-admin
+      namespace: marrow-system
+  - name: dev-token
+    context:
+      cluster: dev-cluster
+      user: dev-user
+  - name: dev-basic
+    context:
+      cluster: dev-cluster
+      user: basic-user
+users:
+  - name: kind-admin
+    user:
+      client-certificate-data: Q0VSVC1QRU0tREFUQQ==
+      client-key-data: S0VZLVBFTS1EQVRB
+  - name: dev-user
+    user:
+      token: secret-bearer-123
+      tokenFile: /var/run/token
+      client-certificate: ./cert.pem
+      client-key: ./key.pem
+  - name: basic-user
+    user:
+      username: alice
+      password: s3cr3t
+"""
+
+    // Default current-context (`kind-marrow`) with base64 CA + mTLS client cert/key
+    let cfg1 = parse_kubeconfig(yaml_doc, .None)?
+    assert cfg1.server_url == "https://127.0.0.1:6443"
+    assert cfg1.default_ns == "marrow-system"
+    assert cfg1.ca_pem == .Some("CA-PEM-DATA")
+    assert !cfg1.insecure_skip_tls_verify
+    assert cfg1.auth == AuthConfig.ClientCert {
+        cert_pem: "CERT-PEM-DATA",
+        key_pem: "KEY-PEM-DATA",
+    }
+
+    // Explicit context override (`dev-token`) with bearer token, default ns, file refs
+    let cfg2 = ClusterConfig.from_kubeconfig_yaml(yaml_doc, .Some("dev-token"))?
+    assert cfg2.server_url == "http://127.0.0.1:8001"
+    assert cfg2.default_ns == "default"
+    assert cfg2.insecure_skip_tls_verify
+    assert cfg2.ca_file == .Some("/etc/kube/ca.crt")
+    assert cfg2.token_file == .Some("/var/run/token")
+    assert cfg2.client_cert_file == .Some("./cert.pem")
+    assert cfg2.client_key_file == .Some("./key.pem")
+    assert cfg2.auth == AuthConfig.BearerToken("secret-bearer-123")
+
+    // Explicit context override (`dev-basic`) with HTTP Basic auth
+    let cfg3 = parse_kubeconfig(yaml_doc, .Some("dev-basic"))?
+    assert cfg3.auth == AuthConfig.Basic { username: "alice", password: "s3cr3t" }
+}
+
+test "AC-211 parse_kubeconfig actionable ConfigError diagnostics" {
+    // Missing context lists available contexts.
+    let minimal = """
+current-context: missing
+clusters:
+  - name: c1
+    cluster:
+      server: https://127.0.0.1:6443
+contexts:
+  - name: alpha
+    context:
+      cluster: c1
+  - name: beta
+    context:
+      cluster: c1
+"""
+    let r1 = try parse_kubeconfig(minimal, .None)
+    assert r1.is_err()
+    let .Err(e1) = r1 else { assert false }
+    assert e1 is .ContextNotFound { .. }
+    let msg1 = std.text.show(e1)
+    assert msg1.contains("missing")
+    assert msg1.contains("alpha, beta")
+
+    // Missing cluster referenced by context.
+    let bad_cluster = """
+current-context: ctx1
+clusters: []
+contexts:
+  - name: ctx1
+    context:
+      cluster: nope
+"""
+    let r2 = try parse_kubeconfig(bad_cluster, .None)
+    let .Err(e2) = r2 else { assert false }
+    assert e2 == ConfigError.ClusterNotFound { name: "nope" }
+
+    // Invalid base64 in certificate-authority-data.
+    let bad_b64 = """
+current-context: ctx1
+clusters:
+  - name: c1
+    cluster:
+      server: https://127.0.0.1:6443
+      certificate-authority-data: "not*valid!base64"
+contexts:
+  - name: ctx1
+    context:
+      cluster: c1
+"""
+    let r3 = try parse_kubeconfig(bad_b64, .None)
+    let .Err(e3) = r3 else { assert false }
+    assert e3 is .InvalidBase64 { .. }
+
+    // Invalid server URL scheme.
+    let bad_url = """
+current-context: ctx1
+clusters:
+  - name: c1
+    cluster:
+      server: ftp://127.0.0.1:21
+contexts:
+  - name: ctx1
+    context:
+      cluster: c1
+"""
+    let r4 = try parse_kubeconfig(bad_url, .None)
+    let .Err(e4) = r4 else { assert false }
+    assert e4 is .InvalidUrl { .. }
+
+    // Client cert without client key fails with MissingField.
+    let half_mtls = """
+current-context: ctx1
+clusters:
+  - name: c1
+    cluster:
+      server: https://127.0.0.1:6443
+contexts:
+  - name: ctx1
+    context:
+      cluster: c1
+      user: u1
+users:
+  - name: u1
+    user:
+      client-certificate-data: Q0VSVC1QRU0tREFUQQ==
+"""
+    let r5 = try parse_kubeconfig(half_mtls, .None)
+    let .Err(e5) = r5 else { assert false }
+    assert e5 is .MissingField { .. }
+}

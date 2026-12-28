@@ -1,0 +1,639 @@
+namespace marrow.cli
+
+@derive(std.Eq, std.Show, Copy)
+priv enum CheckStatus {
+    Pass,
+    Info,
+    Warn,
+    Fail,
+}
+
+priv fn check_status_tag(s: CheckStatus) -> str {
+    match s {
+        .Pass => "PASS"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Fail => "FAIL"
+    }
+}
+
+@derive(std.Eq, std.Show)
+priv struct DoctorCheck {
+    priv status: CheckStatus,
+    priv category: str,
+    priv message: str,
+    priv hint: str = "",
+}
+
+@derive(std.Eq, std.Show)
+priv struct DoctorReport {
+    priv checks: Vec<DoctorCheck> = [],
+}
+
+priv fn doctor_add_check(mut r: DoctorReport, status: CheckStatus, category: str, message: str, hint: str) {
+    r.checks.push(DoctorCheck {
+        status: status,
+        category: category.clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+    })
+}
+
+priv fn doctor_failure_count(r: DoctorReport) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.checks.len() {
+        if r.checks[i].status == .Fail {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn doctor_warning_count(r: DoctorReport) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.checks.len() {
+        if r.checks[i].status == .Warn {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn doctor_passed(r: DoctorReport) -> bool {
+    doctor_failure_count(r) == 0
+}
+
+priv fn render_doctor_report(r: DoctorReport) -> str {
+    let out: str = ""
+    out.push("Marrow Doctor Audit\n")
+    out.push("-------------------\n")
+    for i in 0..r.checks.len() {
+        let c = r.checks[i]
+        let tag = check_status_tag(c.status)
+        out.push("[${tag}] ${c.category}: ${c.message}\n")
+        if !c.hint.is_empty() {
+            out.push("       hint: ${c.hint}\n")
+        }
+    }
+    let fails = doctor_failure_count(r)
+    let warns = doctor_warning_count(r)
+    out.push("-------------------\n")
+    if fails == 0 {
+        out.push("Summary: OK (${r.checks.len()} checks, ${warns} warnings, 0 failures)\n")
+    } else {
+        out.push("Summary: FAILED (${r.checks.len()} checks, ${warns} warnings, ${fails} failures)\n")
+    }
+    out
+}
+
+@derive(std.Eq, std.Show)
+priv struct WorkspaceManifest {
+    priv members: Vec<str> = [],
+    priv toolchain: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+priv struct PackageManifest {
+    priv name: Option<str> = .None,
+    priv entry: Option<str> = .None,
+    priv toolchain: Option<str> = .None,
+    priv has_caps: bool = false,
+    priv caps: Vec<str> = [],
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn skip_ws_and_comments(src: str, start: u64) -> u64 {
+    let i: u64 = start
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' {
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn read_quoted_string(src: str, start: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    if start >= n || src.byte(start) != '"' {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    let i: u64 = start + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            out.push_byte(src.byte(i + 1))
+            i += 2
+            continue
+        }
+        if b == '"' {
+            let s = out.to_str() catch { std.Malformed { .. } => return .None }
+            return .Some((s, i + 1))
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .None
+}
+
+priv fn read_bracket_list(src: str, start: u64) -> Option<(Vec<str>, u64)> {
+    let n = src.len()
+    if start >= n || src.byte(start) != '[' {
+        return .None
+    }
+    let items: Vec<str> = []
+    let i: u64 = start + 1
+    while i < n {
+        i = skip_ws_and_comments(src, i)
+        if i >= n {
+            break
+        }
+        let b = src.byte(i)
+        if b == ']' {
+            return .Some((items, i + 1))
+        }
+        if b == '"' {
+            if read_quoted_string(src, i) is .Some((s, next_i)) {
+                items.push(s)
+                i = next_i
+                continue
+            }
+            return .None
+        }
+        if b == '{' || b == '[' {
+            let open_b = b
+            let close_b: u8 = if open_b == '{' { '}' } else { ']' }
+            let depth: u64 = 1
+            i += 1
+            while i < n && depth > 0 {
+                let c = src.byte(i)
+                if c == '"' {
+                    if read_quoted_string(src, i) is .Some((_, next_i)) {
+                        i = next_i
+                        continue
+                    }
+                    break
+                }
+                if c == open_b {
+                    depth += 1
+                } else if c == close_b {
+                    depth -= 1
+                }
+                i += 1
+            }
+            continue
+        }
+        let tok_start = i
+        while i < n && is_ident_byte(src.byte(i)) {
+            i += 1
+        }
+        if i > tok_start {
+            items.push(src[tok_start..i].clone())
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_balanced(src: str, start: u64) -> u64 {
+    let n = src.len()
+    if start >= n {
+        return start
+    }
+    let open_b = src.byte(start)
+    let close_b: u8 = if open_b == '[' { ']' } else { '}' }
+    let depth: u64 = 1
+    let i: u64 = start + 1
+    while i < n && depth > 0 {
+        let c = src.byte(i)
+        if c == '"' {
+            if read_quoted_string(src, i) is .Some((_, next_i)) {
+                i = next_i
+                continue
+            }
+            return n
+        }
+        if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == open_b {
+            depth += 1
+        } else if c == close_b {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn skip_value(src: str, start: u64) -> u64 {
+    let i = skip_ws_and_comments(src, start)
+    let n = src.len()
+    if i >= n {
+        return i
+    }
+    let b = src.byte(i)
+    if b == '"' {
+        if read_quoted_string(src, i) is .Some((_, next_i)) {
+            return next_i
+        }
+        return n
+    }
+    if b == '[' || b == '{' {
+        return skip_balanced(src, i)
+    }
+    while i < n {
+        let c = src.byte(i)
+        if c == '{' || c == '[' {
+            return skip_balanced(src, i)
+        }
+        if c == '\n' || c == '\r' || c == ',' || c == '}' || c == ']' {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn find_body_start(src: str) -> Option<u64> {
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        i = skip_ws_and_comments(src, i)
+        if i >= n {
+            break
+        }
+        let b = src.byte(i)
+        if b == '{' {
+            return .Some(i + 1)
+        }
+        if b == '"' {
+            if read_quoted_string(src, i) is .Some((_, next_i)) {
+                i = next_i
+                continue
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_workspace_manifest(src: str) -> WorkspaceManifest {
+    let ws = WorkspaceManifest {}
+    let .Some(mut_i) = find_body_start(src) else {
+        return ws
+    }
+    let i: u64 = mut_i
+    let n = src.len()
+    while i < n {
+        i = skip_ws_and_comments(src, i)
+        if i >= n || src.byte(i) == '}' {
+            break
+        }
+        let key_start = i
+        while i < n && is_ident_byte(src.byte(i)) {
+            i += 1
+        }
+        if i == key_start {
+            i += 1
+            continue
+        }
+        let key = src[key_start..i].clone()
+        i = skip_ws_and_comments(src, i)
+        if i >= n || src.byte(i) != ':' {
+            continue
+        }
+        i = skip_ws_and_comments(src, i + 1)
+        if key == "toolchain" {
+            if read_quoted_string(src, i) is .Some((ver, next_i)) {
+                ws.toolchain = .Some(ver)
+                i = next_i
+                continue
+            }
+        } else if key == "members" {
+            if read_bracket_list(src, i) is .Some((items, next_i)) {
+                ws.members = items
+                i = next_i
+                continue
+            }
+        }
+        i = skip_value(src, i)
+    }
+    ws
+}
+
+priv fn parse_package_manifest(src: str) -> PackageManifest {
+    let pkg = PackageManifest {}
+    let .Some(mut_i) = find_body_start(src) else {
+        return pkg
+    }
+    let i: u64 = mut_i
+    let n = src.len()
+    while i < n {
+        i = skip_ws_and_comments(src, i)
+        if i >= n || src.byte(i) == '}' {
+            break
+        }
+        let key_start = i
+        while i < n && is_ident_byte(src.byte(i)) {
+            i += 1
+        }
+        if i == key_start {
+            i += 1
+            continue
+        }
+        let key = src[key_start..i].clone()
+        i = skip_ws_and_comments(src, i)
+        if i >= n || src.byte(i) != ':' {
+            continue
+        }
+        i = skip_ws_and_comments(src, i + 1)
+        if key == "name" {
+            if read_quoted_string(src, i) is .Some((val, next_i)) {
+                pkg.name = .Some(val)
+                i = next_i
+                continue
+            }
+        } else if key == "entry" {
+            if read_quoted_string(src, i) is .Some((val, next_i)) {
+                pkg.entry = .Some(val)
+                i = next_i
+                continue
+            }
+        } else if key == "toolchain" {
+            if read_quoted_string(src, i) is .Some((val, next_i)) {
+                pkg.toolchain = .Some(val)
+                i = next_i
+                continue
+            }
+        } else if key == "caps" {
+            if read_bracket_list(src, i) is .Some((items, next_i)) {
+                pkg.has_caps = true
+                pkg.caps = items
+                i = next_i
+                continue
+            }
+        }
+        i = skip_value(src, i)
+    }
+    pkg
+}
+
+priv fn is_host_adapter_or_binary(member_path: str, pkg: PackageManifest) -> bool {
+    if pkg.entry.is_some() {
+        return true
+    }
+    if member_path.starts_with("cmd/") || member_path == "cmd" {
+        return true
+    }
+    if member_path.ends_with("_http") || member_path.ends_with("_ffitls") || member_path.ends_with("/manager") || member_path.ends_with("_manager") {
+        return true
+    }
+    false
+}
+
+priv fn parse_blood_version_line(stdout: str) -> str {
+    let trimmed = stdout.trim()
+    let rest = if trimmed.starts_with("blood ") {
+        trimmed[6..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            break
+        }
+        end += 1
+    }
+    rest[0..end].clone()
+}
+
+priv fn first_non_empty_line(s: str) -> str {
+    let lines = s.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    ""
+}
+
+priv fn probe_tool(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0 {
+                let line = first_non_empty_line(out.stdout)
+                if !line.is_empty() {
+                    return .Some(line)
+                }
+                return .Some(first_non_empty_line(out.stderr))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn run_doctor(dir: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process } {
+    let report = DoctorReport {}
+    let ws_path = join_path(dir, "workspace.blood")
+    let ws_exists = std.sys.Fs.exists(ws_path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ws_exists {
+        doctor_add_check(mut report, 
+            .Fail,
+            "workspace",
+            "missing '${ws_path}'",
+            "run 'marrow init --domain <domain> --name <name>' or pass --dir <workspace>",
+        )
+        return report
+    }
+
+    let ws_raw = std.sys.Fs.read_text(ws_path) catch {
+        std.sys.IoError { kind, .. } => {
+            doctor_add_check(mut report, .Fail, "workspace", "failed to read '${ws_path}': ${kind.message()}", "check file permissions")
+            return report
+        }
+        std.Malformed { .. } => {
+            doctor_add_check(mut report, .Fail, "workspace", "'${ws_path}' is not valid UTF-8", "fix file encoding")
+            return report
+        }
+    }
+
+    let ws = parse_workspace_manifest(ws_raw)
+    let pinned_toolchain: str = match ws.toolchain {
+        .Some(ver) => {
+            if ver.trim().is_empty() {
+                doctor_add_check(mut report, 
+                    .Fail,
+                    "toolchain",
+                    "workspace.blood declares an empty toolchain pin",
+                    "set toolchain: \"0.0.23\" in workspace.blood",
+                )
+                ""
+            } else {
+                doctor_add_check(mut report, .Pass, "toolchain", "workspace.blood pins toolchain \"${ver}\"", "")
+                ver
+            }
+        }
+        .None => {
+            doctor_add_check(mut report, 
+                .Fail,
+                "toolchain",
+                "workspace.blood is missing a top-level toolchain pin",
+                "add 'toolchain: \"0.0.23\"' to workspace.blood",
+            )
+            ""
+        }
+    }
+
+    if ws.members.is_empty() {
+        doctor_add_check(mut report, .Warn, "workspace", "workspace.blood declares no members", "add package paths to 'members: [...]'")
+    } else {
+        let dup_toolchain: Vec<str> = []
+        let pure_checked: u64 = 0
+        let host_checked: u64 = 0
+        let cap_failures: u64 = 0
+
+        for i in 0..ws.members.len() {
+            let member = ws.members[i]
+            let pkg_path = join_path(join_path(dir, member), "package.blood")
+            let pkg_raw = std.sys.Fs.read_text(pkg_path) catch {
+                std.sys.IoError { kind, .. } => {
+                    doctor_add_check(mut report, 
+                        .Fail,
+                        "member",
+                        "cannot read '${pkg_path}': ${kind.message()}",
+                        "verify member '${member}' exists in workspace.blood",
+                    )
+                    continue
+                }
+                std.Malformed { .. } => {
+                    doctor_add_check(mut report, .Fail, "member", "'${pkg_path}' is not valid UTF-8", "fix file encoding")
+                    continue
+                }
+            }
+            let pkg = parse_package_manifest(pkg_raw)
+            if pkg.toolchain is .Some(member_tc) {
+                dup_toolchain.push("${member} (${member_tc})")
+            }
+
+            if is_host_adapter_or_binary(member, pkg) {
+                host_checked += 1
+            } else {
+                pure_checked += 1
+                if !pkg.has_caps {
+                    cap_failures += 1
+                    doctor_add_check(mut report, 
+                        .Fail,
+                        "caps",
+                        "pure/reconciler package '${member}' omits explicit 'caps: []'",
+                        "add 'caps: []' to ${pkg_path} to enforce hermetic capability isolation",
+                    )
+                } else if !pkg.caps.is_empty() {
+                    cap_failures += 1
+                    let granted = std.text.join(pkg.caps, ", ")
+                    doctor_add_check(mut report, 
+                        .Fail,
+                        "caps",
+                        "pure/reconciler package '${member}' grants host capabilities [${granted}]",
+                        "set 'caps: []' in ${pkg_path} and isolate host I/O into a dedicated adapter or cmd/ package",
+                    )
+                }
+            }
+        }
+
+        if dup_toolchain.is_empty() {
+            doctor_add_check(mut report, 
+                .Pass,
+                "toolchain-pin",
+                "single-point toolchain pin verified across ${ws.members.len()} workspace members",
+                "",
+            )
+        } else {
+            let listed = std.text.join(dup_toolchain, ", ")
+            doctor_add_check(mut report, 
+                .Fail,
+                "toolchain-pin",
+                "duplicate toolchain pin found in member package(s): ${listed}",
+                "remove 'toolchain:' from member package.blood files; pin toolchain solely in workspace.blood",
+            )
+        }
+
+        if cap_failures == 0 {
+            doctor_add_check(mut report, 
+                .Pass,
+                "caps",
+                "capability isolation verified (${pure_checked} pure/reconciler packages with caps: [], ${host_checked} host/binary packages)",
+                "",
+            )
+        }
+    }
+
+    match probe_tool("blood", ["--version"]) {
+        .Some(line) => {
+            let installed = parse_blood_version_line(line)
+            if !pinned_toolchain.is_empty() && !installed.is_empty() && installed != pinned_toolchain {
+                doctor_add_check(mut report, 
+                    .Warn,
+                    "blood-cli",
+                    "installed blood '${installed}' differs from workspace pin '${pinned_toolchain}' (${line})",
+                    "run 'blood toolchain use ${pinned_toolchain}'",
+                )
+            } else {
+                doctor_add_check(mut report, .Pass, "blood-cli", "${line}", "")
+            }
+        }
+        .None => {
+            doctor_add_check(mut report, 
+                .Warn,
+                "blood-cli",
+                "'blood' not found on PATH",
+                "ensure '$$HOME/.blood/bin' is on PATH",
+            )
+        }
+    }
+
+    match probe_tool("kubectl", ["version", "--client"]) {
+        .Some(line) => doctor_add_check(mut report, .Pass, "kubectl", "${line}", "")
+        .None => doctor_add_check(mut report, .Info, "kubectl", "not installed (optional for offline verification)", "")
+    }
+
+    match probe_tool("kind", ["version"]) {
+        .Some(line) => doctor_add_check(mut report, .Pass, "kind", "${line}", "")
+        .None => doctor_add_check(mut report, .Info, "kind", "not installed (optional for offline verification)", "")
+    }
+
+    report
+}

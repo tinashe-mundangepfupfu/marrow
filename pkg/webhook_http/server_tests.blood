@@ -1,0 +1,300 @@
+namespace marrow.webhook.http
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct CronSpecWire {
+    pub schedule: str,
+    pub replicas: i64 = 0,
+    pub concurrency_policy: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct CronObjWire {
+    @std.Json(rename: "apiVersion")
+    pub api_version: str,
+    pub kind: str,
+    pub spec: CronSpecWire,
+}
+
+priv fn cron_schema() -> marrow.schema.Schema {
+    marrow.schema.Schema.object()
+        .req("schedule", marrow.schema.Schema.string().min_len(5).immutable())
+        .req("replicas", marrow.schema.Schema.int32().min(1).max(10))
+        .opt("concurrency_policy", marrow.schema.Schema.string().enum_values(["Allow", "Forbid", "Replace"]))
+}
+
+priv fn validate_cron_endpoint(body: str) -> Result<str, marrow.webhook.Error> {
+    try marrow.webhook.handle_validate_with_schema(body, cron_schema())
+}
+
+priv fn mutate_cron_endpoint(body: str) -> Result<str, marrow.webhook.Error> {
+    try marrow.webhook.handle_mutate<CronObjWire>(body) { obj, _op =>
+        let next = obj.clone()
+        if next.spec.replicas == 0 {
+            next.spec.replicas = 1
+        }
+        if next.spec.concurrency_policy.is_empty() {
+            next.spec.concurrency_policy = "Allow"
+        }
+        next
+    }
+}
+
+priv fn convert_cron_endpoint(body: str) -> Result<str, marrow.webhook.Error> {
+    try marrow.webhook.handle_convert_result(body) { raw_obj, desired =>
+        if desired != "batch.marrow.io/v1" {
+            return .Err(marrow.webhook.Error.invalid_review("unsupported conversion target '${desired}'"))
+        }
+        let decoded = try std.json.decode<CronObjWire>(raw_obj)
+        match decoded {
+            .Err(err) => .Err(marrow.webhook.Error.decode("object", err.format()))
+            .Ok(obj) => {
+                let upgraded = CronObjWire {
+                    api_version: desired.clone(),
+                    kind: obj.kind.clone(),
+                    spec: CronSpecWire {
+                        schedule: obj.spec.schedule.clone(),
+                        replicas: if obj.spec.replicas == 0 { 1 } else { obj.spec.replicas },
+                        concurrency_policy: if obj.spec.concurrency_policy.is_empty() { "Allow" } else { obj.spec.concurrency_policy.clone() },
+                    },
+                }
+                .Ok(std.json.encode(upgraded))
+            }
+        }
+    }
+}
+
+priv fn build_test_router() -> Router {
+    let r = Router.new()
+    r.add_route("/validate", validate_cron_endpoint)
+    r.add_route("/mutate", mutate_cron_endpoint)
+    r.add_route("/convert", convert_cron_endpoint)
+    r
+}
+
+priv fn sample_cert_pem(tag: str) -> str {
+    "-----BEGIN CERTIFICATE-----\n${tag}\n-----END CERTIFICATE-----\n"
+}
+
+priv fn sample_key_pem(tag: str) -> str {
+    "-----BEGIN PRIVATE KEY-----\n${tag}\n-----END PRIVATE KEY-----\n"
+}
+
+test "AC-505 CertReloader loads, detects changes, increments generation, and preserves active cert on bad reload via MemFs" {
+    provide { std.sys.MemFs } {
+        let cert_path = "/certs/tls.crt"
+        let key_path = "/certs/tls.key"
+
+        // Missing file fails cleanly
+        assert (try CertReloader.load(cert_path, key_path)).is_err()
+
+        std.sys.Fs.make_dir_all("/certs")?
+        std.sys.write_text(cert_path, sample_cert_pem("V1_CERT"))?
+        std.sys.write_text(key_path, sample_key_pem("V1_KEY"))?
+
+        // Initial load -> generation 1
+        let reloader = CertReloader.load(cert_path, key_path)?
+        assert reloader.generation() == 1u64
+        assert reloader.current().cert_pem.contains("V1_CERT")
+        assert reloader.current().key_pem.contains("V1_KEY")
+
+        // No-op reload returns false without incrementing generation
+        assert !reloader.reload_if_changed()?
+        assert reloader.generation() == 1u64
+
+        // Updated cert + key increments generation to 2
+        std.sys.write_text(cert_path, sample_cert_pem("V2_CERT"))?
+        std.sys.write_text(key_path, sample_key_pem("V2_KEY"))?
+        assert reloader.reload_if_changed()?
+        assert reloader.generation() == 2u64
+        assert reloader.current().cert_pem.contains("V2_CERT")
+        assert reloader.current().key_pem.contains("V2_KEY")
+
+        // Corrupt/empty PEM update is rejected while preserving V2 active bundle
+        std.sys.write_text(cert_path, "not-a-valid-pem")?
+        assert (try reloader.reload_if_changed()).is_err()
+        assert reloader.generation() == 2u64
+        assert reloader.current().cert_pem.contains("V2_CERT")
+    }
+}
+
+test "AC-506 DX-503 socketless http.Call.Loopback end-to-end /validate, /mutate, /convert, /healthz, 400, 404, 405" {
+    let router = build_test_router()
+    assert router.route_count() == 3
+
+    provide {
+        WebhookApp(router),
+        http.Call.Loopback,
+    } {
+        // 1. GET /healthz -> 200 ok\n
+        let h_resp = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:9443/healthz"))?
+        assert h_resp.status == 200u16
+        assert std.text.from_utf8(h_resp.body)? == "ok\n"
+
+        // 2a. POST /validate (valid CronJob) -> 200 allowed: true
+        let val_ok_body = """
+        {
+          "apiVersion": "admission.k8s.io/v1",
+          "kind": "AdmissionReview",
+          "request": {
+            "uid": "val-ok-1",
+            "operation": "CREATE",
+            "object": {
+              "apiVersion": "batch.marrow.io/v1",
+              "kind": "CronJob",
+              "spec": {"schedule": "*/5 * * * *", "replicas": 2, "concurrency_policy": "Forbid"}
+            }
+          }
+        }
+        """
+        let r_val_ok = http.Call.execute(
+            http.ClientRequest.post("http://127.0.0.1:9443/validate").with_json_body(val_ok_body),
+        )?
+        assert r_val_ok.status == 200u16
+        let parsed_ok = marrow.webhook.parse_admission_review(std.text.from_utf8(r_val_ok.body)?)?
+        let .Some(resp_ok) = parsed_ok.response else { assert false; return }
+        assert resp_ok.uid == "val-ok-1"
+        assert resp_ok.allowed
+
+        // 2b. POST /validate (schema violation: replicas 99 > max 10) -> 200 allowed: false + 422
+        let val_bad_body = """
+        {
+          "apiVersion": "admission.k8s.io/v1",
+          "kind": "AdmissionReview",
+          "request": {
+            "uid": "val-bad-2",
+            "operation": "CREATE",
+            "object": {
+              "apiVersion": "batch.marrow.io/v1",
+              "kind": "CronJob",
+              "spec": {"schedule": "*/5 * * * *", "replicas": 99}
+            }
+          }
+        }
+        """
+        let r_val_bad = http.Call.execute(
+            http.ClientRequest.post("http://127.0.0.1:9443/validate").with_json_body(val_bad_body),
+        )?
+        assert r_val_bad.status == 200u16
+        let parsed_bad = marrow.webhook.parse_admission_review(std.text.from_utf8(r_val_bad.body)?)?
+        let .Some(resp_bad) = parsed_bad.response else { assert false; return }
+        assert resp_bad.uid == "val-bad-2"
+        assert !resp_bad.allowed
+        let .Some(bad_st) = resp_bad.status else { assert false; return }
+        assert bad_st.code == 422u16
+        assert bad_st.message.contains("$.spec.replicas")
+
+        // 3a. POST /mutate -> defaults replicas=1 & concurrency_policy="Allow" as base64 RFC 6902 patch
+        let mut_body = """
+        {
+          "apiVersion": "admission.k8s.io/v1",
+          "kind": "AdmissionReview",
+          "request": {
+            "uid": "mut-1",
+            "operation": "CREATE",
+            "object": {
+              "apiVersion": "batch.marrow.io/v1",
+              "kind": "CronJob",
+              "spec": {"schedule": "*/5 * * * *", "replicas": 0, "concurrency_policy": ""}
+            }
+          }
+        }
+        """
+        let r_mut = http.Call.execute(
+            http.ClientRequest.post("http://127.0.0.1:9443/mutate").with_json_body(mut_body),
+        )?
+        assert r_mut.status == 200u16
+        let parsed_mut = marrow.webhook.parse_admission_review(std.text.from_utf8(r_mut.body)?)?
+        let .Some(resp_mut) = parsed_mut.response else { assert false; return }
+        assert resp_mut.uid == "mut-1"
+        assert resp_mut.allowed
+        assert resp_mut.patch_type == .Some("JSONPatch")
+        let .Some(b64) = resp_mut.patch_base64 else { assert false; return }
+        let decoded_patch = marrow.webhook.decode_base64(b64)?
+        assert decoded_patch.contains("\"/spec/replicas\"")
+        assert decoded_patch.contains("\"/spec/concurrency_policy\"")
+
+        // 3b. POST /mutate no-op -> omits patch and patchType
+        let mut_noop = """
+        {
+          "apiVersion": "admission.k8s.io/v1",
+          "kind": "AdmissionReview",
+          "request": {
+            "uid": "mut-2",
+            "operation": "CREATE",
+            "object": {
+              "apiVersion": "batch.marrow.io/v1",
+              "kind": "CronJob",
+              "spec": {"schedule": "*/5 * * * *", "replicas": 2, "concurrency_policy": "Forbid"}
+            }
+          }
+        }
+        """
+        let r_noop = http.Call.execute(
+            http.ClientRequest.post("http://127.0.0.1:9443/mutate").with_json_body(mut_noop),
+        )?
+        assert r_noop.status == 200u16
+        let parsed_noop = marrow.webhook.parse_admission_review(std.text.from_utf8(r_noop.body)?)?
+        let .Some(resp_noop) = parsed_noop.response else { assert false; return }
+        assert resp_noop.uid == "mut-2"
+        assert resp_noop.allowed
+        assert resp_noop.patch_base64.is_none()
+        assert resp_noop.patch_type.is_none()
+
+        // 4. POST /convert (v1alpha1 -> v1 ConversionReview)
+        let conv_body = """
+        {
+          "apiVersion": "apiextensions.k8s.io/v1",
+          "kind": "ConversionReview",
+          "request": {
+            "uid": "conv-loop-1",
+            "desiredAPIVersion": "batch.marrow.io/v1",
+            "objects": [
+              {"apiVersion": "batch.marrow.io/v1alpha1", "kind": "CronJob", "spec": {"schedule": "0 * * * *", "replicas": 0, "concurrency_policy": ""}}
+            ]
+          }
+        }
+        """
+        let r_conv = http.Call.execute(
+            http.ClientRequest.post("http://127.0.0.1:9443/convert").with_json_body(conv_body),
+        )?
+        assert r_conv.status == 200u16
+        let parsed_conv = marrow.webhook.parse_conversion_review(std.text.from_utf8(r_conv.body)?)?
+        let .Some(resp_conv) = parsed_conv.response else { assert false; return }
+        assert resp_conv.uid == "conv-loop-1"
+        assert resp_conv.result.is_success()
+        assert resp_conv.converted_objects_json.len() == 1
+        assert resp_conv.converted_objects_json[0].contains("\"batch.marrow.io/v1\"")
+        assert resp_conv.converted_objects_json[0].contains("\"Allow\"")
+
+        // 5. Malformed JSON -> 400 Bad Request
+        let r_400 = http.Call.execute(
+            http.ClientRequest.post("http://127.0.0.1:9443/validate").with_json_body("{not json"),
+        )?
+        assert r_400.status == 400u16
+
+        // 6. Unknown path -> 404 Not Found
+        let r_404 = http.Call.execute(
+            http.ClientRequest.post("http://127.0.0.1:9443/unknown").with_json_body("{}"),
+        )?
+        assert r_404.status == 404u16
+
+        // 7. Wrong HTTP method (GET on POST webhook route) -> 405 Method Not Allowed
+        let r_405 = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:9443/validate"))?
+        assert r_405.status == 405u16
+    }
+}
+
+test "ServerConfig defaults and validation" {
+    let cfg = ServerConfig.default()
+    assert cfg.bind_addr == "0.0.0.0:9443"
+    assert cfg.cert_path.is_none()
+    assert cfg.key_path.is_none()
+    validate_server_config(cfg)?
+
+    let tls_cfg = ServerConfig.new("127.0.0.1:9443").with_tls_files("/certs/tls.crt", "/certs/tls.key")
+    validate_server_config(tls_cfg)?
+
+    // Mismatched cert without key is rejected
+    let half_cfg = ServerConfig { bind_addr: "127.0.0.1:9443", cert_path: .Some("/certs/tls.crt"), key_path: .None }
+    assert (try validate_server_config(half_cfg)).is_err()
+}

@@ -1,0 +1,176 @@
+namespace marrow.webhook
+
+test "AC-503 RFC 6901 pointer escaping and RFC 4648 base64 round-trip" {
+    assert escape_pointer_segment("plain") == "plain"
+    assert escape_pointer_segment("a/b") == "a~1b"
+    assert escape_pointer_segment("m~n") == "m~0n"
+    assert escape_pointer_segment("app.kubernetes.io/managed-by~1") == "app.kubernetes.io~1managed-by~01"
+
+    assert unescape_pointer_segment("app.kubernetes.io~1managed-by~01")? == "app.kubernetes.io/managed-by~1"
+    assert (try unescape_pointer_segment("bad~2escape")).is_err()
+    assert (try unescape_pointer_segment("trailing~")).is_err()
+
+    // RFC 4648 test vectors
+    assert encode_base64("") == ""
+    assert encode_base64("f") == "Zg=="
+    assert encode_base64("fo") == "Zm8="
+    assert encode_base64("foo") == "Zm9v"
+    assert encode_base64("foob") == "Zm9vYg=="
+    assert encode_base64("fooba") == "Zm9vYmE="
+    assert encode_base64("foobar") == "Zm9vYmFy"
+
+    assert decode_base64("")? == ""
+    assert decode_base64("Zg==")? == "f"
+    assert decode_base64("Zm8=")? == "fo"
+    assert decode_base64("Zm9v")? == "foo"
+    assert decode_base64("Zm9vYg==")? == "foob"
+    assert decode_base64("Zm9vYmE=")? == "fooba"
+    assert decode_base64("Zm9vYmFy")? == "foobar"
+
+    let sample_patch = "[{\"op\":\"add\",\"path\":\"/spec/suspend\",\"value\":false}]"
+    let b64 = encode_base64(sample_patch)
+    assert decode_base64(b64)? == sample_patch
+
+    // Invalid base64 rejected cleanly
+    assert (try decode_base64("abc")).is_err()
+    assert (try decode_base64("Zm9!")).is_err()
+    assert (try decode_base64("Zh==")).is_err()
+}
+
+test "AC-503 diff_json_patch emits empty patch on semantically equal documents" {
+    let a = "{\"b\": 2, \"a\": [1, true, {\"y\": \"hi\", \"x\": null}]}"
+    let b = "{\"a\":[1,true,{\"x\":null,\"y\":\"hi\"}],\"b\":2}"
+    let ops = diff_json_patch(a, b)?
+    assert ops.is_empty()
+    assert encode_json_patch(ops) == "[]"
+}
+
+test "AC-503 diff_json_patch handles add, replace, remove, nested objects, arrays, and RFC 6901 keys" {
+    let old_doc = """
+    {
+      "metadata": {
+        "name": "nightly",
+        "labels": {
+          "app.kubernetes.io/name": "cron",
+          "tilde~key/slash": "old",
+          "remove-me": "bye"
+        }
+      },
+      "spec": {
+        "replicas": 1,
+        "tags": ["a", "b", "c"],
+        "ports": [80]
+      }
+    }
+    """
+    let new_doc = """
+    {
+      "metadata": {
+        "name": "nightly",
+        "labels": {
+          "app.kubernetes.io/name": "cron",
+          "tilde~key/slash": "new",
+          "app.kubernetes.io/managed-by": "marrow"
+        }
+      },
+      "spec": {
+        "replicas": 3,
+        "suspend": false,
+        "tags": ["a", "B"],
+        "ports": [80, 443, 8443]
+      }
+    }
+    """
+
+    let ops = diff_json_patch(old_doc, new_doc)?
+    assert !ops.is_empty()
+
+    // Confirm RFC 6901 escaping on keys containing '/' and '~'
+    let patch_json = encode_json_patch(ops)
+    assert patch_json.contains("/metadata/labels/tilde~0key~1slash")
+    assert patch_json.contains("/metadata/labels/app.kubernetes.io~1managed-by")
+    assert patch_json.contains("/metadata/labels/remove-me")
+    assert patch_json.contains("/spec/suspend")
+    assert patch_json.contains("/spec/replicas")
+
+    // Round-trip apply the generated patch to old_doc and prove semantic equality with new_doc
+    let applied = apply_json_patch(old_doc, ops)?
+    assert json_semantically_equal(applied, new_doc)?
+}
+
+test "AC-503 diff_json_patch shrinking arrays removes indices in reverse order" {
+    let old_doc = "{\"items\":[10,20,30,40,50]}"
+    let new_doc = "{\"items\":[10,25]}"
+    let ops = diff_json_patch(old_doc, new_doc)?
+    let applied = apply_json_patch(old_doc, ops)?
+    assert json_semantically_equal(applied, new_doc)?
+}
+
+test "AC-502 AdmissionReview and ConversionReview wire JSON round-trip" {
+    let req_fixture = """
+    {
+      "apiVersion": "admission.k8s.io/v1",
+      "kind": "AdmissionReview",
+      "request": {
+        "uid": "705ab4f5-6393-11e8-b7cc-42010a800002",
+        "kind": {"group": "batch.marrow.io", "version": "v1", "kind": "CronJob"},
+        "resource": {"group": "batch.marrow.io", "version": "v1", "resource": "cronjobs"},
+        "subResource": "",
+        "name": "nightly",
+        "namespace": "prod",
+        "operation": "UPDATE",
+        "userInfo": {
+          "username": "system:admin",
+          "uid": "u-1",
+          "groups": ["system:masters"]
+        },
+        "object": {"apiVersion": "batch.marrow.io/v1", "kind": "CronJob", "spec": {"replicas": 2}},
+        "oldObject": {"apiVersion": "batch.marrow.io/v1", "kind": "CronJob", "spec": {"replicas": 1}},
+        "dryRun": true
+      }
+    }
+    """
+
+    let parsed = parse_admission_review(req_fixture)?
+    assert parsed.api_version == "admission.k8s.io/v1"
+    assert parsed.kind == "AdmissionReview"
+    let .Some(req) = parsed.request else { assert false; return }
+    assert req.uid == "705ab4f5-6393-11e8-b7cc-42010a800002"
+    assert req.ns == "prod"
+    assert req.name == "nightly"
+    assert req.operation == .Update
+    assert req.dry_run
+    assert req.kind.to_gvk() == marrow.core.Gvk.new("batch.marrow.io", "v1", "CronJob")
+    assert req.resource.to_gvr() == marrow.core.Gvr.new("batch.marrow.io", "v1", "cronjobs")
+    assert req.user_info.username == "system:admin"
+    assert req.user_info.groups.len() == 1
+    assert req.object_json.is_some()
+    assert req.old_object_json.is_some()
+
+    let reencoded = encode_admission_review(parsed)
+    let reparsed = parse_admission_review(reencoded)?
+    assert reparsed == parsed
+
+    // ConversionReview wire round-trip
+    let conv_fixture = """
+    {
+      "apiVersion": "apiextensions.k8s.io/v1",
+      "kind": "ConversionReview",
+      "request": {
+        "uid": "conv-uid-42",
+        "desiredAPIVersion": "batch.marrow.io/v1",
+        "objects": [
+          {"apiVersion": "batch.marrow.io/v1alpha1", "kind": "CronJob", "metadata": {"name": "a"}}
+        ]
+      }
+    }
+    """
+    let conv = parse_conversion_review(conv_fixture)?
+    let .Some(creq) = conv.request else { assert false; return }
+    assert creq.uid == "conv-uid-42"
+    assert creq.desired_api_version == "batch.marrow.io/v1"
+    assert creq.objects_json.len() == 1
+
+    let conv_re = parse_conversion_review(encode_conversion_review(conv))?
+    assert conv_re == conv
+}

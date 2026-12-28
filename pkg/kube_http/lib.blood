@@ -1,0 +1,4 @@
+namespace marrow.kube.http
+
+/// Returns the Marrow kube_http package version.
+pub fn version() -> str { marrow.kube.version() }

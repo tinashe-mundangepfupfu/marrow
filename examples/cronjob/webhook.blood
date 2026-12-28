@@ -1,0 +1,86 @@
+namespace examples.cronjob
+
+priv fn format_validation_findings(findings: [marrow.webhook.ValidationFinding]) -> str {
+    let parts: Vec<str> = Vec.with_capacity<str>(findings.len)
+    for i in 0..findings.len {
+        parts.push(std.text.show(findings[i]))
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Mutating admission webhook for `CronJob` (`batch.example.io/v1`).
+///
+/// Decodes `request.object` into `CronJob` (which fills default `concurrencyPolicy: "Allow"`,
+/// `suspend: false`, `successfulJobsHistoryLimit: 3`, `failedJobsHistoryLimit: 1`, and
+/// `jobImage: "busybox:latest"`), normalizes empty `jobImage`, and emits a minimal base64-encoded
+/// RFC 6902 JSON Patch via `marrow.webhook.handle_mutate`.
+pub fn handle_defaulting(review_json: str) -> str fails { marrow.webhook.Error } {
+    marrow.webhook.handle_mutate<CronJob>(review_json) { obj, _op =>
+        let image = if obj.spec.job_image.trim().is_empty() {
+            "busybox:latest"
+        } else {
+            obj.spec.job_image.clone()
+        }
+        CronJob {
+            type_meta: obj.type_meta.clone(),
+            metadata: obj.metadata.clone(),
+            spec: CronJobSpec {
+                schedule: obj.spec.schedule.clone(),
+                concurrency_policy: obj.spec.concurrency_policy,
+                suspend: obj.spec.suspend,
+                successful_jobs_history_limit: obj.spec.successful_jobs_history_limit,
+                failed_jobs_history_limit: obj.spec.failed_jobs_history_limit,
+                starting_deadline_seconds: obj.spec.starting_deadline_seconds,
+                job_image: move image,
+                job_command: obj.spec.job_command.clone(),
+            },
+            status: obj.status.clone(),
+        }
+    }?
+}
+
+/// Validating admission webhook for `CronJob` (`batch.example.io/v1`).
+///
+/// Enforces Single-Source-of-Truth OpenAPI v3 schema rules via
+/// `marrow.webhook.validate_crd_spec_field(crd_spec(), "v1", ...)` AND validates the cron
+/// expression syntax via `marrow.cron.Schedule.parse(obj.spec.schedule)`.
+pub fn handle_validating(review_json: str) -> str fails { marrow.webhook.Error } {
+    marrow.webhook.handle_validate_raw(review_json) { req =>
+        if req.operation == .Delete && req.object_json.is_none() {
+            return marrow.webhook.ValidationDecision.allow()
+        }
+        let .Some(obj_raw) = req.object_json else {
+            return marrow.webhook.ValidationDecision.invalid(
+                "AdmissionRequest '${req.uid}' is missing 'object' payload",
+            )
+        }
+
+        // 1. Validate against Single-Source-of-Truth CRD schema.
+        let findings = marrow.webhook.validate_crd_spec_field(
+            crd_spec(),
+            "v1",
+            obj_raw,
+            req.old_object_json,
+        )?
+        if !findings.is_empty() {
+            return marrow.webhook.ValidationDecision.invalid(
+                format_validation_findings(findings.view_of()),
+            )
+        }
+
+        // 2. Decode typed CronJob and validate cron schedule expression.
+        let obj = std.json.decode<CronJob>(obj_raw) catch {
+            err => return marrow.webhook.ValidationDecision.invalid(
+                "failed to decode CronJob: ${err.format()}",
+            )
+        }
+        let parsed = try marrow.cron.Schedule.parse(obj.spec.schedule)
+        if parsed is .Err(sched_err) {
+            return marrow.webhook.ValidationDecision.invalid(
+                "$.spec.schedule: invalid cron expression '${obj.spec.schedule}' (${std.text.show(sched_err)})",
+            )
+        }
+
+        marrow.webhook.ValidationDecision.allow()
+    }?
+}

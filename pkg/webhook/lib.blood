@@ -1,0 +1,140 @@
+namespace marrow.webhook
+
+/// Returns the Marrow webhook package version.
+pub fn version() -> str { marrow.core.version() }
+
+/// Actionable error returned by admission/conversion webhook parsing, JSON Patch generation,
+/// runtime schema validation, manifest emission, and webhook server operations.
+@derive(std.Eq)
+pub enum Error {
+    /// Incoming `AdmissionReview` or `ConversionReview` payload is malformed or missing required
+    /// fields.
+    InvalidReview {
+        /// Human-readable description of the review envelope violation.
+        detail: str,
+    },
+    /// JSON decoding or encoding failed for a webhook payload or embedded resource object.
+    Decode {
+        /// Field or stage where decoding failed (for example `"request.object"`).
+        context: str,
+        /// Underlying JSON or type decode diagnostic.
+        detail: str,
+    },
+    /// RFC 6902 JSON Patch diffing, encoding, base64 coding, or application failed.
+    PatchFailed {
+        /// Human-readable description of the patch or base64 failure.
+        detail: str,
+    },
+    /// Runtime schema validation failed against a `marrow.schema.Schema`.
+    SchemaViolation {
+        /// JSONPath to the offending field (for example `"$.spec.replicas"`).
+        path: str,
+        /// Human-readable description of the schema violation.
+        message: str,
+        /// Concrete remediation hint for fixing the field value.
+        hint: str,
+    },
+    /// Webhook configuration or manifest specification is invalid.
+    InvalidConfig {
+        /// Offending configuration field path (for example `"webhooks[0].path"`).
+        field: str,
+        /// Human-readable description of the configuration error.
+        message: str,
+        /// Concrete remediation hint for fixing the configuration.
+        hint: str,
+    },
+    /// File or network I/O failed (for example loading TLS certificate files or binding a port).
+    Io {
+        /// File path or socket address associated with the I/O failure.
+        path: str,
+        /// Human-readable I/O diagnostic.
+        detail: str,
+    },
+}
+
+/// Constructs an `Error.InvalidReview` with `detail`.
+pub fn Error.invalid_review(detail: str) -> Error {
+    .InvalidReview { detail: detail.clone() }
+}
+
+/// Constructs an `Error.Decode` for `context` and `detail`.
+pub fn Error.decode(context: str, detail: str) -> Error {
+    .Decode { context: context.clone(), detail: detail.clone() }
+}
+
+/// Constructs an `Error.PatchFailed` with `detail`.
+pub fn Error.patch_failed(detail: str) -> Error {
+    .PatchFailed { detail: detail.clone() }
+}
+
+/// Constructs an `Error.SchemaViolation` with `path`, `message`, and `hint`.
+pub fn Error.schema_violation(path: str, message: str, hint: str) -> Error {
+    .SchemaViolation {
+        path: path.clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+/// Constructs an `Error.InvalidConfig` with `field`, `message`, and `hint`.
+pub fn Error.invalid_config(field: str, message: str, hint: str) -> Error {
+    .InvalidConfig {
+        field: field.clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+/// Constructs an `Error.Io` for `path` and `detail`.
+pub fn Error.io(path: str, detail: str) -> Error {
+    .Io { path: path.clone(), detail: detail.clone() }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .InvalidReview { detail } => {
+                s.push("invalid webhook review: ")
+                s.push(detail)
+            }
+            .Decode { context, detail } => {
+                s.push("webhook decode error (")
+                s.push(context)
+                s.push("): ")
+                s.push(detail)
+            }
+            .PatchFailed { detail } => {
+                s.push("json patch error: ")
+                s.push(detail)
+            }
+            .SchemaViolation { path, message, hint } => {
+                if !path.is_empty() {
+                    s.push(path)
+                    s.push(": ")
+                }
+                s.push(message)
+                if !hint.is_empty() {
+                    s.push(" — ")
+                    s.push(hint)
+                }
+            }
+            .InvalidConfig { field, message, hint } => {
+                if !field.is_empty() {
+                    s.push(field)
+                    s.push(": ")
+                }
+                s.push(message)
+                if !hint.is_empty() {
+                    s.push(" — ")
+                    s.push(hint)
+                }
+            }
+            .Io { path, detail } => {
+                s.push("webhook I/O error (")
+                s.push(path)
+                s.push("): ")
+                s.push(detail)
+            }
+        }
+    }
+}

@@ -1,0 +1,568 @@
+namespace marrow.cli
+
+priv struct InitOptions {
+    priv dir: str,
+    priv name: str,
+    priv domain: str,
+    priv toolchain: str,
+}
+
+priv struct CreateApiOptions {
+    priv dir: str,
+    priv group: str,
+    priv version: str,
+    priv kind: str,
+    priv plural: Option<str>,
+    priv scope: str,
+}
+
+priv struct CreateWebhookOptions {
+    priv dir: str,
+    priv group: str,
+    priv version: str,
+    priv kind: str,
+    priv defaulting: bool,
+    priv validating: bool,
+}
+
+priv fn render_workspace_blood(toolchain: str) -> str {
+    let out: str = ""
+    out.push("Workspace {\n")
+    out.push("    members: [\"pkg/reconciler\", \"cmd/manager\", \"vendor/core\", \"vendor/schema\", \"vendor/kube\", \"vendor/ctrl\", \"vendor/verify\", \"vendor/webhook\"]\n")
+    out.push("    toolchain: \"${toolchain}\"\n")
+    out.push("}\n")
+    out
+}
+
+priv fn render_reconciler_package_blood(slug: str) -> str {
+    let out: str = ""
+    out.push("Package {\n")
+    out.push("    name: \"${slug}_reconciler\"\n")
+    out.push("    caps: []\n")
+    out.push("    deps: [\n")
+    out.push("        Dep { name: \"marrow_core\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_schema\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_kube\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_ctrl\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_verify\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_webhook\", caps: [] }\n")
+    out.push("    ]\n")
+    out.push("}\n")
+    out
+}
+
+priv fn render_reconciler_lib_blood(slug: str, project_name: str, domain: str) -> str {
+    let out: str = ""
+    out.push("namespace ${slug}.reconciler\n\n")
+    out.push("/// Operator project name registered in `marrow.json`.\n")
+    out.push("pub const OPERATOR_NAME: str = \"${project_name}\"\n\n")
+    out.push("/// Operator API domain registered in `marrow.json`.\n")
+    out.push("pub const OPERATOR_DOMAIN: str = \"${domain}\"\n\n")
+    out.push("/// Returns the canonical field manager identity for Server-Side Apply.\n")
+    out.push("pub fn field_manager() -> str {\n")
+    out.push("    \"${project_name}-controller\"\n")
+    out.push("}\n")
+    out
+}
+
+priv fn render_manager_package_blood(slug: str) -> str {
+    let out: str = ""
+    out.push("Package {\n")
+    out.push("    name: \"${slug}_manager\"\n")
+    out.push("    entry: \"${slug}.manager.main\"\n")
+    out.push("    caps: [.Stdio]\n")
+    out.push("    deps: [\n")
+    out.push("        Dep { name: \"${slug}_reconciler\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_core\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_ctrl\", caps: [] }\n")
+    out.push("    ]\n")
+    out.push("}\n")
+    out
+}
+
+priv fn render_manager_main_blood(slug: str, project_name: str) -> str {
+    let out: str = ""
+    out.push("namespace ${slug}.manager\n\n")
+    out.push("/// Entrypoint for the `${project_name}` Kubernetes operator manager.\n")
+    out.push("pub fn main() -> u8 {\n")
+    out.push("    provide { std.sys.SystemStdio } {\n")
+    out.push("        let domain = ${slug}.reconciler.OPERATOR_DOMAIN\n")
+    out.push("        std.sys.Stdio.write_out(\"starting ${project_name} manager (domain: $${domain})\\n\") catch {\n")
+    out.push("            err => {\n")
+    out.push("                std.sys.Stdio.eprintln(err.kind.message())\n")
+    out.push("                return 1\n")
+    out.push("            }\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("    0\n")
+    out.push("}\n")
+    out
+}
+
+priv fn render_dockerfile() -> str {
+    let out: str = ""
+    out.push("FROM gcr.io/distroless/cc-debian12:nonroot\n")
+    out.push("COPY --chmod=0555 manager /manager\n")
+    out.push("USER 65532:65532\n")
+    out.push("ENTRYPOINT [\"/manager\"]\n")
+    out
+}
+
+priv fn render_readme(slug: str, opts: InitOptions) -> str {
+    let out: str = ""
+    out.push("# ${opts.name}\n")
+    out.push("\n")
+    out.push("Use Blood ${opts.toolchain} and a trusted Marrow ${marrow.core.version()} checkout.\n")
+    out.push("From this directory, copy the six pure packages before running doctor or building.\n")
+    out.push("Keep their license and commit the resulting package.lock with your project.\n")
+    out.push("\n")
+    out.push("```sh\n")
+    out.push("MARROW=/path/to/marrow\n")
+    out.push("mkdir -p vendor\n")
+    out.push("for pkg in core schema kube ctrl verify webhook; do\n")
+    out.push("    cp -R \"$$MARROW/pkg/$$pkg\" vendor/\n")
+    out.push("done\n")
+    out.push("cp \"$$MARROW/LICENSE\" vendor/LICENSE\n")
+    out.push("blood pkg lock\n")
+    out.push("blood check\n")
+    out.push("blood test\n")
+    out.push("blood build ${slug}.manager.main -o manager\n")
+    out.push("```\n")
+    out.push("\n")
+    out.push("The starter manager prints a startup message and exits. Wire a live controller before deployment.\n")
+    out.push("To package it, build the executable on Linux for the image architecture with a Debian 12-compatible\n")
+    out.push("C runtime, then run `docker build -t ${opts.name} .`. The Dockerfile copies only the executable.\n")
+    out
+}
+
+priv fn render_gitignore() -> str {
+    let out: str = ""
+    out.push(".blood/\n")
+    out.push(".DS_Store\n")
+    out.push("/manager\n")
+    out.push("*.profdata\n")
+    out
+}
+
+priv fn render_api_types_blood(slug: str, api: ApiEntry) -> str {
+    let kind = api.kind
+    let snake = camel_to_snake(kind)
+    let api_version = "${api.group}/${api.version}"
+    let namespaced = api.scope != "Cluster"
+    let scope_variant = if api.scope == "Cluster" { ".Cluster" } else { ".Namespaced" }
+    let out: str = ""
+
+    out.push("namespace ${slug}.reconciler\n\n")
+    out.push("/// Desired state specification for `${kind}`.\n")
+    out.push("@derive(std.Eq, std.Show, std.Json, Copy)\n")
+    out.push("pub struct ${kind}Spec {\n")
+    out.push("    /// Desired replica count for this `${kind}`.\n")
+    out.push("    pub replicas: u32 = 1,\n")
+    out.push("    /// Optional suspend toggle pausing reconciliation side effects.\n")
+    out.push("    pub suspend: bool = false,\n")
+    out.push("}\n\n")
+
+    out.push("/// Observed state status subresource for `${kind}`.\n")
+    out.push("@derive(std.Eq, std.Show, std.Json)\n")
+    out.push("pub struct ${kind}Status {\n")
+    out.push("    /// Last `.metadata.generation` observed by the reconciler.\n")
+    out.push("    @std.Json(rename: \"observedGeneration\")\n")
+    out.push("    pub observed_generation: u64 = 0,\n")
+    out.push("    /// Standard Kubernetes condition entries (`Ready`, etc.).\n")
+    out.push("    pub conditions: Vec<marrow.core.Condition> = [],\n")
+    out.push("}\n\n")
+
+    out.push("/// Kubernetes custom resource `${kind}` (`${api_version}`).\n")
+    out.push("@derive(std.Eq, std.Show, std.Json)\n")
+    out.push("pub struct ${kind} {\n")
+    out.push("    /// Kubernetes API version (`\"${api_version}\"`).\n")
+    out.push("    @std.Json(rename: \"apiVersion\")\n")
+    out.push("    pub api_version: str = \"${api_version}\",\n")
+    out.push("    /// Kubernetes kind (`\"${kind}\"`).\n")
+    out.push("    pub kind: str = \"${kind}\",\n")
+    out.push("    /// Standard Kubernetes object metadata.\n")
+    out.push("    pub metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},\n")
+    out.push("    /// Desired state specification.\n")
+    out.push("    pub spec: ${kind}Spec = ${kind}Spec {},\n")
+    out.push("    /// Observed status subresource.\n")
+    out.push("    pub status: ${kind}Status = ${kind}Status {},\n")
+    out.push("}\n\n")
+
+    out.push("/// Returns the `marrow.core.Gvr` for `${kind}`.\n")
+    out.push("pub fn ${snake}_gvr() -> marrow.core.Gvr {\n")
+    out.push("    marrow.core.Gvr.new(\"${api.group}\", \"${api.version}\", \"${api.plural}\")\n")
+    out.push("}\n\n")
+
+    out.push("/// Returns the `marrow.core.Gvk` for `${kind}`.\n")
+    out.push("pub fn ${snake}_gvk() -> marrow.core.Gvk {\n")
+    out.push("    marrow.core.Gvk.new(\"${api.group}\", \"${api.version}\", \"${kind}\")\n")
+    out.push("}\n\n")
+
+    out.push("impl marrow.kube.Resource for ${kind} {\n")
+    out.push("    fn gvk() -> marrow.core.Gvk { ${snake}_gvk() }\n")
+    out.push("    fn gvr() -> marrow.core.Gvr { ${snake}_gvr() }\n")
+    out.push("    fn is_namespaced() -> bool { ${namespaced} }\n")
+    out.push("    fn meta(obj: ${kind}) -> view marrow.core.ObjectMeta { obj.metadata }\n")
+    out.push("}\n")
+    out.push("\n")
+    out.push("impl marrow.ctrl.StatusResource for ${kind} {\n")
+    out.push("    fn get_status_json(obj: ${kind}) -> str { std.json.encode(obj.status) }\n")
+    out.push("    fn with_status_json(obj: ${kind}, status_json: str) -> ${kind} fails { marrow.ctrl.Error } {\n")
+    out.push("        let next = obj.clone()\n")
+    out.push("        next.status = std.json.decode<${kind}Status>(status_json) catch {\n")
+    out.push("            err => fail marrow.ctrl.Error.decode(\"${kind}.with_status_json\", err.format())\n")
+    out.push("        }\n")
+    out.push("        next\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out.push("\n")
+    out.push("impl marrow.ctrl.ObservedGeneration for ${kind}Status {\n")
+    out.push("    fn stamp_observed_generation(status: ${kind}Status, generation: u64) -> ${kind}Status {\n")
+    out.push("        ${kind}Status { observed_generation: generation, conditions: status.conditions.clone() }\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out.push("\n")
+    out.push("impl marrow.ctrl.HasConditions for ${kind}Status {\n")
+    out.push("    fn get_conditions(status: ${kind}Status) -> Vec<marrow.core.Condition> { status.conditions.clone() }\n")
+    out.push("    fn with_conditions(status: ${kind}Status, move conds: Vec<marrow.core.Condition>) -> ${kind}Status {\n")
+    out.push("        ${kind}Status { observed_generation: status.observed_generation, conditions: move conds }\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out.push("\n")
+    out.push("/// OpenAPI v3 structural schema for `${kind}.spec` (single source of truth for CRD & webhooks).\n")
+    out.push("pub fn ${snake}_spec_schema() -> marrow.schema.Schema {\n")
+    out.push("    marrow.schema.Schema.object()\n")
+    out.push("        .req(\"replicas\", marrow.schema.Schema.int32().min(0).max(1000).default_int(1).description(\"Desired replica count\"))\n")
+    out.push("        .opt(\"suspend\", marrow.schema.Schema.boolean().default_bool(false).description(\"Pause reconciliation when true\"))\n")
+    out.push("}\n\n")
+
+    out.push("/// OpenAPI v3 structural schema for `${kind}.status`.\n")
+    out.push("pub fn ${snake}_status_schema() -> marrow.schema.Schema {\n")
+    out.push("    marrow.schema.Schema.object()\n")
+    out.push("        .opt(\"observedGeneration\", marrow.schema.Schema.int64().min(0))\n")
+    out.push("        .opt(\"conditions\", marrow.schema.Schema.conditions_array())\n")
+    out.push("}\n\n")
+
+    out.push("/// Declarative Kubernetes CRD specification for `${kind}`.\n")
+    out.push("pub fn ${snake}_crd() -> marrow.schema.CrdSpec {\n")
+    out.push("    let ver = marrow.schema.CrdVersion.new(\"${api.version}\", ${snake}_spec_schema())\n")
+    out.push("        .status(${snake}_status_schema())\n")
+    out.push("        .column(\"Ready\", .String, \".status.conditions[?(@.type=='Ready')].status\")\n")
+    out.push("        .column(\"Age\", .Date, \".metadata.creationTimestamp\")\n")
+    out.push("    marrow.schema.CrdSpec.new(\"${api.group}\", \"${kind}\", \"${api.plural}\")\n")
+    out.push("        .scope(${scope_variant})\n")
+    out.push("        .version(move ver)\n")
+    out.push("}\n\n")
+
+    out.push("/// Declarative RBAC ClusterRole rules required to reconcile `${kind}`.\n")
+    out.push("pub fn ${snake}_rbac(role_name: str) -> marrow.schema.ClusterRoleSpec {\n")
+    out.push("    let gvr = ${snake}_gvr()\n")
+    out.push("    marrow.schema.ClusterRoleSpec.new(role_name)\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(gvr, marrow.schema.Verb.read_write()))\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_status(gvr))\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_finalizers(gvr))\n")
+    out.push("}\n")
+
+    out
+}
+
+priv fn render_api_reconciler_blood(slug: str, api: ApiEntry) -> str {
+    let kind = api.kind
+    let snake = camel_to_snake(kind)
+    let finalizer = "${api.plural}.${api.group}/finalizer"
+    let out: str = ""
+
+    out.push("namespace ${slug}.reconciler\n\n")
+    out.push("/// Finalizer protecting external cleanup for `${kind}`.\n")
+    out.push("pub const ${snake}_finalizer: str = \"${finalizer}\"\n\n")
+
+    out.push("/// Reconciles `${kind}` with automatic finalizer handling and status updates.\n")
+    out.push("pub layer ${kind}Reconciler: marrow.ctrl.ReconcileHandler {\n")
+    out.push("    fn finalizer_name() -> Option<str> { .Some(${snake}_finalizer) }\n")
+    out.push("\n")
+    out.push("    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {\n")
+    out.push("        marrow.ctrl.handle_apply_json<${kind}, ${kind}Status>(obj_json) { obj, mut status =>\n")
+    out.push("            if !obj.spec.suspend {\n")
+    out.push("                let _ = status.set_ready(true, \"Reconciled\", \"${kind} is up to date\", now_rfc3339)\n")
+    out.push("            }\n")
+    out.push("            .Done\n")
+    out.push("        }?\n")
+    out.push("    }\n")
+    out.push("\n")
+    out.push("    fn cleanup_raw(obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {\n")
+    out.push("        marrow.ctrl.handle_cleanup_json<${kind}>(obj_json) { _obj => .Cleaned }?\n")
+    out.push("    }\n")
+    out.push("}\n")
+
+    out
+}
+
+priv fn render_api_verify_tests_blood(slug: str, api: ApiEntry) -> str {
+    let kind = api.kind
+    let snake = camel_to_snake(kind)
+    let api_version = "${api.group}/${api.version}"
+    let ns = if api.scope == "Cluster" { "" } else { "default" }
+    let out: str = ""
+
+    out.push("namespace ${slug}.reconciler\n\n")
+    out.push("test \"${snake}_satisfies_all_five_marrow_invariants\" {\n")
+    out.push("    let key = marrow.core.NamespacedName.new(\"${ns}\", \"sample\")\n")
+    out.push("    let initial = \"{\\\"apiVersion\\\":\\\"${api_version}\\\",\\\"kind\\\":\\\"${kind}\\\",\\\"metadata\\\":{\\\"name\\\":\\\"sample\\\",\\\"namespace\\\":\\\"${ns}\\\",\\\"uid\\\":\\\"uid-1\\\",\\\"generation\\\":1},\\\"spec\\\":{\\\"replicas\\\":1,\\\"suspend\\\":false},\\\"status\\\":{}}\"\n")
+    out.push("    let spec = marrow.verify.ModelSpec.new(\"${snake}-controller\", ${snake}_gvr(), key, initial)\n")
+    out.push("        .with_has_status_subresource(true)\n")
+    out.push("    let cfg = marrow.verify.Config.quick()\n")
+    out.push("        .with_invariants(marrow.verify.InvariantSuite.all())\n")
+    out.push("    provide { marrow.verify.Runtime, ${kind}Reconciler } {\n")
+    out.push("        marrow.verify.verify_model<${kind}>(spec, cfg).assert_proved()\n")
+    out.push("    }\n")
+    out.push("}\n")
+
+    out
+}
+
+priv fn render_webhook_blood(slug: str, project_name: str, wh: WebhookEntry) -> str {
+    let kind = wh.kind
+    let snake = camel_to_snake(kind)
+    let lower_kind = ascii_lower(kind)
+    let group_slug = dots_to_dashes(wh.group)
+    let svc_ns = "${project_name}-system"
+    let svc_name = "${project_name}-webhook-service"
+    let out: str = ""
+
+    out.push("namespace ${slug}.reconciler\n\n")
+
+    if wh.validating {
+        out.push("/// Validates `${kind}` admission requests against the single-source-of-truth `${snake}_spec_schema()`.\n")
+        out.push("pub fn handle_validate_${snake}(req_json: str) -> str fails { marrow.webhook.Error } {\n")
+        out.push("    marrow.webhook.handle_validate_with_schema(req_json, ${snake}_spec_schema())?\n")
+        out.push("}\n\n")
+
+        out.push("/// Declarative `ValidatingWebhookConfiguration` for `${kind}`.\n")
+        out.push("pub fn ${snake}_validating_webhook_config() -> marrow.webhook.ValidatingConfigSpec {\n")
+        out.push("    let svc = marrow.core.NamespacedName.new(\"${svc_ns}\", \"${svc_name}\")\n")
+        out.push("    let rule = marrow.webhook.Rule.new([\"${wh.group}\"], [\"${wh.version}\"], [\"${wh.plural}\"], [.Create, .Update])\n")
+        out.push("    let ep = marrow.webhook.Endpoint.new(\"v${lower_kind}.${wh.group}\", \"/validate-${group_slug}-${wh.version}-${lower_kind}\", svc)\n")
+        out.push("        .rule(move rule)\n")
+        out.push("    marrow.webhook.ValidatingConfigSpec.new(\"${project_name}-validating-webhook-configuration\")\n")
+        out.push("        .webhook(move ep)\n")
+        out.push("}\n\n")
+    }
+
+    if wh.defaulting {
+        out.push("/// Applies defaults to `${kind}` and emits a minimal RFC 6902 JSON Patch automatically.\n")
+        out.push("pub fn handle_mutate_${snake}(req_json: str) -> str fails { marrow.webhook.Error } {\n")
+        out.push("    marrow.webhook.handle_mutate<${kind}>(req_json) { obj, _op =>\n")
+        out.push("        let next = obj.clone()\n")
+        out.push("        if next.spec.replicas == 0 {\n")
+        out.push("            next.spec.replicas = 1\n")
+        out.push("        }\n")
+        out.push("        next\n")
+        out.push("    }?\n")
+        out.push("}\n\n")
+
+        out.push("/// Declarative `MutatingWebhookConfiguration` for `${kind}`.\n")
+        out.push("pub fn ${snake}_mutating_webhook_config() -> marrow.webhook.MutatingConfigSpec {\n")
+        out.push("    let svc = marrow.core.NamespacedName.new(\"${svc_ns}\", \"${svc_name}\")\n")
+        out.push("    let rule = marrow.webhook.Rule.new([\"${wh.group}\"], [\"${wh.version}\"], [\"${wh.plural}\"], [.Create, .Update])\n")
+        out.push("    let ep = marrow.webhook.Endpoint.new(\"m${lower_kind}.${wh.group}\", \"/mutate-${group_slug}-${wh.version}-${lower_kind}\", svc)\n")
+        out.push("        .rule(move rule)\n")
+        out.push("    marrow.webhook.MutatingConfigSpec.new(\"${project_name}-mutating-webhook-configuration\")\n")
+        out.push("        .webhook(move ep)\n")
+        out.push("}\n")
+    }
+
+    out
+}
+
+priv fn render_webhook_tests_blood(slug: str, wh: WebhookEntry) -> str {
+    let kind = wh.kind
+    let snake = camel_to_snake(kind)
+    let api_version = "${wh.group}/${wh.version}"
+    let out: str = ""
+
+    out.push("namespace ${slug}.reconciler\n\n")
+    if wh.validating {
+        out.push("test \"${snake}_validating_webhook_allows_valid_spec\" {\n")
+        out.push("    let review = \"{\\\"apiVersion\\\":\\\"admission.k8s.io/v1\\\",\\\"kind\\\":\\\"AdmissionReview\\\",\\\"request\\\":{\\\"uid\\\":\\\"req-1\\\",\\\"operation\\\":\\\"CREATE\\\",\\\"object\\\":{\\\"apiVersion\\\":\\\"${api_version}\\\",\\\"kind\\\":\\\"${kind}\\\",\\\"metadata\\\":{\\\"name\\\":\\\"demo\\\"},\\\"spec\\\":{\\\"replicas\\\":2}}}}\"\n")
+        out.push("    let review_out = marrow.webhook.parse_admission_review(handle_validate_${snake}(review)?)?\n")
+        out.push("    let .Some(response) = review_out.response else { assert false; return }\n")
+        out.push("    assert response.allowed\n")
+        out.push("}\n\n")
+    }
+    if wh.defaulting {
+        out.push("test \"${snake}_mutating_webhook_defaults_replicas\" {\n")
+        out.push("    let review = \"{\\\"apiVersion\\\":\\\"admission.k8s.io/v1\\\",\\\"kind\\\":\\\"AdmissionReview\\\",\\\"request\\\":{\\\"uid\\\":\\\"req-2\\\",\\\"operation\\\":\\\"CREATE\\\",\\\"object\\\":{\\\"apiVersion\\\":\\\"${api_version}\\\",\\\"kind\\\":\\\"${kind}\\\",\\\"metadata\\\":{\\\"name\\\":\\\"demo\\\"},\\\"spec\\\":{\\\"replicas\\\":0}}}}\"\n")
+        out.push("    let review_out = marrow.webhook.parse_admission_review(handle_mutate_${snake}(review)?)?\n")
+        out.push("    let .Some(response) = review_out.response else { assert false; return }\n")
+        out.push("    assert response.allowed\n")
+        out.push("    assert response.patch_type == .Some(\"JSONPatch\")\n")
+        out.push("}\n")
+    }
+
+    out
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { CliError } {
+    if path.is_empty() || path == "." {
+        return
+    }
+    std.sys.Fs.make_dir_all(path) catch {
+        err => fail cli_error("failed to create directory '${path}': ${err.kind.message()}", "check parent directory permissions")
+    }
+}
+
+priv fn write_scaffold_file(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    std.sys.write_text(path, content) catch {
+        err => fail cli_error("failed to write '${path}': ${err.kind.message()}", "check directory write permissions")
+    }
+}
+
+priv fn scaffold_init_workspace(opts: InitOptions) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    validate_project_name(opts.name)?
+    validate_domain(opts.domain)?
+    validate_toolchain(opts.toolchain)?
+
+    let slug = ident_slug(opts.name)
+    ensure_dir(opts.dir)?
+    ensure_dir(join_path(opts.dir, "pkg/reconciler"))?
+    ensure_dir(join_path(opts.dir, "cmd/manager"))?
+
+    let written: Vec<str> = []
+
+    let ws_path = join_path(opts.dir, "workspace.blood")
+    write_scaffold_file(ws_path, render_workspace_blood(opts.toolchain))?
+    written.push(ws_path)
+
+    let cfg = project_config_new(opts.name, opts.domain, opts.toolchain)
+    save_project(opts.dir, cfg)?
+    written.push(join_path(opts.dir, PROJECT_CONFIG_FILE))
+
+    let rec_pkg = join_path(opts.dir, "pkg/reconciler/package.blood")
+    write_scaffold_file(rec_pkg, render_reconciler_package_blood(slug))?
+    written.push(rec_pkg)
+
+    let rec_lib = join_path(opts.dir, "pkg/reconciler/lib.blood")
+    write_scaffold_file(rec_lib, render_reconciler_lib_blood(slug, opts.name, opts.domain))?
+    written.push(rec_lib)
+
+    let mgr_pkg = join_path(opts.dir, "cmd/manager/package.blood")
+    write_scaffold_file(mgr_pkg, render_manager_package_blood(slug))?
+    written.push(mgr_pkg)
+
+    let mgr_main = join_path(opts.dir, "cmd/manager/main.blood")
+    write_scaffold_file(mgr_main, render_manager_main_blood(slug, opts.name))?
+    written.push(mgr_main)
+
+    let docker_path = join_path(opts.dir, "Dockerfile")
+    write_scaffold_file(docker_path, render_dockerfile())?
+    written.push(docker_path)
+
+    let readme_path = join_path(opts.dir, "README.md")
+    let exists = std.sys.Fs.exists(readme_path) catch {
+        err => fail cli_error("failed to inspect README.md: ${err.kind.message()}", "check directory permissions")
+    }
+    if !exists {
+        write_scaffold_file(readme_path, render_readme(slug, opts))?
+        written.push(readme_path)
+    }
+
+    let gi_path = join_path(opts.dir, ".gitignore")
+    write_scaffold_file(gi_path, render_gitignore())?
+    written.push(gi_path)
+
+    written
+}
+
+priv fn scaffold_create_api(opts: CreateApiOptions) -> (ApiEntry, Vec<str>) needs { std.sys.Fs } fails { CliError } {
+    let cfg = load_project(opts.dir)?
+    let group = resolve_api_group(opts.group, cfg.domain)?
+    validate_version(opts.version)?
+    validate_kind(opts.kind)?
+    let plural = match opts.plural {
+        .Some(p) => p.clone()
+        .None => default_plural(opts.kind)
+    }
+    validate_plural(plural)?
+    let scope = normalize_scope(opts.scope)?
+
+    let entry = ApiEntry {
+        group: group,
+        version: opts.version.clone(),
+        kind: opts.kind.clone(),
+        plural: plural,
+        scope: scope,
+    }
+
+    let slug = ident_slug(cfg.name)
+    let snake = camel_to_snake(entry.kind)
+    let rec_dir = join_path(opts.dir, "pkg/reconciler")
+    ensure_dir(rec_dir)?
+
+    let written: Vec<str> = []
+
+    let types_path = join_path(rec_dir, "${snake}_types.blood")
+    write_scaffold_file(types_path, render_api_types_blood(slug, entry))?
+    written.push(types_path)
+
+    let rec_path = join_path(rec_dir, "${snake}_reconciler.blood")
+    write_scaffold_file(rec_path, render_api_reconciler_blood(slug, entry))?
+    written.push(rec_path)
+
+    let verify_path = join_path(rec_dir, "${snake}_verify_tests.blood")
+    write_scaffold_file(verify_path, render_api_verify_tests_blood(slug, entry))?
+    written.push(verify_path)
+
+    let entry_ret = entry.clone()
+    project_upsert_api(mut cfg, move entry)
+    save_project(opts.dir, cfg)?
+    written.push(join_path(opts.dir, PROJECT_CONFIG_FILE))
+
+    (entry_ret, written)
+}
+
+priv fn scaffold_create_webhook(opts: CreateWebhookOptions) -> (WebhookEntry, Vec<str>) needs { std.sys.Fs } fails { CliError } {
+    let cfg = load_project(opts.dir)?
+    let group = resolve_api_group(opts.group, cfg.domain)?
+    validate_version(opts.version)?
+    validate_kind(opts.kind)?
+
+    let plural = match project_find_api_plural(cfg, group, opts.version, opts.kind) {
+        .Some(p) => p
+        .None => default_plural(opts.kind)
+    }
+    validate_plural(plural)?
+
+    let defaulting = if !opts.defaulting && !opts.validating { true } else { opts.defaulting }
+    let validating = if !opts.defaulting && !opts.validating { true } else { opts.validating }
+
+    let entry = WebhookEntry {
+        group: group,
+        version: opts.version.clone(),
+        kind: opts.kind.clone(),
+        plural: plural,
+        defaulting: defaulting,
+        validating: validating,
+    }
+
+    let slug = ident_slug(cfg.name)
+    let snake = camel_to_snake(entry.kind)
+    let rec_dir = join_path(opts.dir, "pkg/reconciler")
+    ensure_dir(rec_dir)?
+
+    let written: Vec<str> = []
+
+    let wh_path = join_path(rec_dir, "${snake}_webhook.blood")
+    write_scaffold_file(wh_path, render_webhook_blood(slug, cfg.name, entry))?
+    written.push(wh_path)
+
+    let wh_tests_path = join_path(rec_dir, "${snake}_webhook_tests.blood")
+    write_scaffold_file(wh_tests_path, render_webhook_tests_blood(slug, entry))?
+    written.push(wh_tests_path)
+
+    let entry_ret = entry.clone()
+    project_upsert_webhook(mut cfg, move entry)
+    save_project(opts.dir, cfg)?
+    written.push(join_path(opts.dir, PROJECT_CONFIG_FILE))
+
+    (entry_ret, written)
+}

@@ -1,0 +1,280 @@
+namespace marrow.ctrl.http
+
+priv const KB_BYTES: u64 = 1024u64
+priv const PS_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+/// Point-in-time snapshot of OS process CPU, memory, thread, and open file-descriptor metrics.
+@derive(std.Eq, std.Show, Copy)
+pub struct ProcessSnapshot {
+    /// Cumulative user and system CPU time for this process in nanoseconds.
+    pub cpu_ns: u64 = 0u64,
+    /// Resident set size (RSS) in bytes (`process_resident_memory_bytes`).
+    pub rss_bytes: u64 = 0u64,
+    /// Virtual memory size (VSZ) in bytes (`process_virtual_memory_bytes`).
+    pub vsz_bytes: u64 = 0u64,
+    /// Number of OS threads currently belonging to this process (`process_threads`).
+    pub threads: u64 = 0u64,
+    /// Number of currently open file descriptors (`process_open_fds`).
+    pub open_fds: u64 = 0u64,
+}
+
+impl std.Default for ProcessSnapshot {
+    fn default() -> ProcessSnapshot {
+        ProcessSnapshot {
+            rss_bytes: 0u64,
+            vsz_bytes: 0u64,
+            threads: 0u64,
+            open_fds: 0u64,
+        }
+    }
+}
+
+/// Returns a zeroed `ProcessSnapshot`.
+pub fn ProcessSnapshot.default() -> ProcessSnapshot {
+    std.Default.default()
+}
+
+priv fn kb_to_bytes(kb: u64) -> u64 {
+    if kb > std.u64.MAX / KB_BYTES {
+        std.u64.MAX
+    } else {
+        kb * KB_BYTES
+    }
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn parse_u64_at(s: str, start_idx: u64) -> (Option<u64>, u64) {
+    let i = start_idx
+    let n = s.len()
+    while i < n && is_ascii_space(s.byte(i)) {
+        i += 1
+    }
+    let digit_start = i
+    while i < n && is_ascii_digit(s.byte(i)) {
+        i += 1
+    }
+    if i == digit_start {
+        return (.None, i)
+    }
+    let slice = "${s[digit_start..i]}"
+    let parsed: Option<u64> = try std.num.parse_u64(slice)
+    (parsed, i)
+}
+
+/// Parses Linux `/proc/self/status` text, extracting `VmRSS:` (kB), `VmSize:` (kB), and
+/// `Threads:` into a `ProcessSnapshot`. Unrecognized or malformed lines are ignored and
+/// `open_fds` defaults to `0`.
+pub fn parse_proc_status(text: str) -> ProcessSnapshot {
+    let snap = ProcessSnapshot.default()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("VmRSS:") {
+            let (val, _) = parse_u64_at(line, 6u64)
+            if val is .Some(kb) {
+                snap.rss_bytes = kb_to_bytes(kb)
+            }
+        } else if line.starts_with("VmSize:") {
+            let (val, _) = parse_u64_at(line, 7u64)
+            if val is .Some(kb) {
+                snap.vsz_bytes = kb_to_bytes(kb)
+            }
+        } else if line.starts_with("Threads:") {
+            let (val, _) = parse_u64_at(line, 8u64)
+            if val is .Some(t) {
+                snap.threads = t
+            }
+        }
+    }
+    snap
+}
+
+priv const NS_PER_CENTISECOND: u64 = 10_000_000u64
+
+// Linux x86_64 and aarch64 expose process times in USER_HZ (100 Hz).
+// The parenthesized comm field can itself contain spaces and closing parentheses.
+priv fn parse_proc_cpu_ns(stat: str) -> u64 {
+    let pos = stat.len()
+    while pos > 0 && stat.byte(pos - 1) != ')' {
+        pos -= 1
+    }
+    if pos == 0 { return 0 }
+    // Skip fields 3 through 13. Only utime and stime count, excluding children.
+    for _ in 3..14 {
+        while pos < stat.len() && is_ascii_space(stat.byte(pos)) { pos += 1 }
+        while pos < stat.len() && !is_ascii_space(stat.byte(pos)) { pos += 1 }
+    }
+    let (utime, next) = parse_u64_at(stat, pos)
+    let (stime, end) = parse_u64_at(stat, next)
+    let .Some(user) = utime else { return 0 }
+    let .Some(system) = stime else { return 0 }
+    if end < stat.len() && !is_ascii_space(stat.byte(end)) { return 0 }
+    let limit = std.u64.MAX / NS_PER_CENTISECOND
+    if user > limit || system > limit - user { return 0 }
+    (user + system) * NS_PER_CENTISECOND
+}
+
+// Darwin ps reports total CPU in minutes:seconds.hundredths.
+priv fn parse_ps_cpu_ns(line: str, offset: u64) -> u64 {
+    let (mins, colon) = parse_u64_at(line, offset)
+    let .Some(minutes) = mins else { return 0 }
+    if colon >= line.len() || line.byte(colon) != ':' { return 0 }
+    let (secs, dot) = parse_u64_at(line, colon + 1)
+    let .Some(seconds) = secs else { return 0 }
+    if seconds >= 60 || dot >= line.len() || line.byte(dot) != '.' { return 0 }
+    let (frac, end) = parse_u64_at(line, dot + 1)
+    let .Some(hundredths) = frac else { return 0 }
+    if end != dot + 3 || (end < line.len() && !is_ascii_space(line.byte(end))) { return 0 }
+    if minutes > (std.u64.MAX / NS_PER_CENTISECOND - 5999) / 6000 { return 0 }
+    (minutes * 6000 + seconds * 100 + hundredths) * NS_PER_CENTISECOND
+}
+
+/// Parses macOS `ps -o rss=,vsz=,time= -p <pid>` output (`ps_line`, in kB), combining it with the
+/// non-empty line count of `ps -M -p <pid>` (`thread_lines`, which includes 1 header line) and
+/// `open_fds`. Malformed inputs gracefully default affected fields to `0`.
+pub fn parse_ps_output(ps_line: str, thread_lines: u64, open_fds: u64) -> ProcessSnapshot {
+    let (rss_opt, next_idx) = parse_u64_at(ps_line, 0u64)
+    let (vsz_opt, cpu_offset) = parse_u64_at(ps_line, next_idx)
+    let rss_bytes = if rss_opt is .Some(kb) { kb_to_bytes(kb) } else { 0u64 }
+    let vsz_bytes = if vsz_opt is .Some(kb) { kb_to_bytes(kb) } else { 0u64 }
+    let threads = if thread_lines > 1u64 { thread_lines - 1u64 } else { 0u64 }
+    ProcessSnapshot {
+        cpu_ns: parse_ps_cpu_ns(ps_line, cpu_offset),
+        rss_bytes: rss_bytes,
+        vsz_bytes: vsz_bytes,
+        threads: threads,
+        open_fds: open_fds,
+    }
+}
+
+/// Renders `snap` in standard Prometheus text exposition format (`0.0.4`), emitting
+/// `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_open_fds`, and
+/// `process_threads` gauges plus the `process_cpu_seconds_total` counter.
+pub fn render_process_metrics(snap: ProcessSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.\n")
+    out.push_str("# TYPE process_cpu_seconds_total counter\n")
+    out.push_str("process_cpu_seconds_total ")
+    out.push_u64(snap.cpu_ns / 1_000_000_000)
+    out.push_byte('.')
+    // Pad the fractional part to nine places without floating-point rounding.
+    let fraction = snap.cpu_ns % 1_000_000_000
+    let place = 100_000_000u64
+    while place > 1 && fraction < place {
+        out.push_byte('0')
+        place = place / 10
+    }
+    out.push_u64(fraction)
+    out.push_byte('\n')
+    out.push_str("# HELP process_resident_memory_bytes Resident memory size in bytes.\n")
+    out.push_str("# TYPE process_resident_memory_bytes gauge\n")
+    out.push_str("process_resident_memory_bytes ")
+    out.push_u64(snap.rss_bytes)
+    out.push_byte('\n')
+    out.push_str("# HELP process_virtual_memory_bytes Virtual memory size in bytes.\n")
+    out.push_str("# TYPE process_virtual_memory_bytes gauge\n")
+    out.push_str("process_virtual_memory_bytes ")
+    out.push_u64(snap.vsz_bytes)
+    out.push_byte('\n')
+    out.push_str("# HELP process_open_fds Number of open file descriptors.\n")
+    out.push_str("# TYPE process_open_fds gauge\n")
+    out.push_str("process_open_fds ")
+    out.push_u64(snap.open_fds)
+    out.push_byte('\n')
+    out.push_str("# HELP process_threads Number of OS threads created.\n")
+    out.push_str("# TYPE process_threads gauge\n")
+    out.push_str("process_threads ")
+    out.push_u64(snap.threads)
+    out.push_byte('\n')
+    out.to_str() catch { std.Malformed { .. } => "# render error\n" }
+}
+
+priv fn count_dir_entries(path: str) -> u64 needs { std.sys.Fs } {
+    let res = try std.sys.Fs.list(path)
+    if res is .Ok(entries) {
+        entries.len()
+    } else {
+        0u64
+    }
+}
+
+priv fn count_non_empty_lines(text: str) -> u64 {
+    let lines = text.lines()
+    let count = 0u64
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn run_ps_stdout(move args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    cmd.args = move args
+    cmd.timeout_ns = PS_TIMEOUT_NS
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res is .Some(out) {
+        .Some(out.stdout)
+    } else {
+        .None
+    }
+}
+
+/// Collects a best-effort `ProcessSnapshot` for the current running process.
+///
+/// - On Linux and macOS, the process CPU clock measures all threads and excludes child processes.
+/// - On Linux, reads `/proc/self/status` and lists `/proc/self/fd`.
+/// - On macOS, lists `/dev/fd` and queries `ps` for the current PID's RSS, VSZ, and thread count.
+/// - On unsupported targets or any OS error, affected fields gracefully fall back to `0` so
+///   `/metrics` scrapes never fail.
+pub fn collect_process_snapshot() -> ProcessSnapshot needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux {
+        let status_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+        let snap = if status_opt is .Some(status_text) {
+            parse_proc_status(status_text)
+        } else {
+            ProcessSnapshot.default()
+        }
+        let stat: Option<str> = try std.sys.Fs.read_text("/proc/self/stat")
+        if stat is .Some(text) { snap.cpu_ns = parse_proc_cpu_ns(text) }
+        snap.open_fds = count_dir_entries("/proc/self/fd")
+        return snap
+    }
+    if std.os.target() is .MacOs {
+        let open_fds = count_dir_entries("/dev/fd")
+        let pid_str = "${std.sys.Process.pid()}"
+        let ps_mem = run_ps_stdout(["-o", "rss=,vsz=,time=", "-p", pid_str.clone()]) ?? ""
+        let ps_threads = run_ps_stdout(["-M", "-p", move pid_str]) ?? ""
+        let thread_lines = count_non_empty_lines(ps_threads)
+        return parse_ps_output(ps_mem, thread_lines, open_fds)
+    }
+    ProcessSnapshot.default()
+}
+
+/// Shareable effect service providing on-demand OS `ProcessSnapshot` readings for `/metrics`.
+pub shareable service ProcessCollector {
+    /// Collects a point-in-time `ProcessSnapshot` for the current process.
+    fn snapshot() -> ProcessSnapshot;
+}
+
+/// Live `ProcessCollector` layer backed by `collect_process_snapshot()`.
+pub layer ProcessCollector.Live: ProcessCollector needs { std.sys.Fs, std.sys.Process } {
+    fn snapshot() -> ProcessSnapshot {
+        collect_process_snapshot()
+    }
+}
+
+/// Deterministic `ProcessCollector` layer returning a fixed `snapshot` for hermetic tests.
+pub layer ProcessCollector.Fixed(snapshot: ProcessSnapshot): ProcessCollector {
+    fn snapshot() -> ProcessSnapshot {
+        snapshot
+    }
+}

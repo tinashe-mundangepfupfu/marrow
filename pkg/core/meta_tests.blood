@@ -1,0 +1,138 @@
+namespace marrow.core
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct StubResource {
+    @std.Json(flatten)
+    pub type_meta: TypeMeta,
+    pub metadata: ObjectMeta = ObjectMeta.named("", ""),
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_meta_lookups_zero_alloc(meta: ObjectMeta) -> bool {
+    let has_lbl = if meta.label("app") is .Some(v) { v == "cronjob" } else { false }
+    let has_ann = if meta.annotation("marrow.io/owner") is .Some(v) { v == "platform" } else { false }
+    let has_fin = meta.has_finalizer("batch.marrow.io/cleanup")
+    let missing_fin = !meta.has_finalizer("batch.marrow.io/absent")
+    has_lbl && has_ann && has_fin && missing_fin
+}
+
+test "AC-105 ObjectMeta lifecycle, finalizers, labels, annotations, and zero-alloc lookups" {
+    let meta = ObjectMeta.named("prod", "nightly-backup")
+        .with_label("app", "cronjob")
+        .with_annotation("marrow.io/owner", "platform")
+        .with_finalizer("batch.marrow.io/cleanup")
+
+    assert meta.key() == NamespacedName.new("prod", "nightly-backup")
+    assert !meta.is_deleting()
+    assert bench_meta_lookups_zero_alloc(meta)
+
+    // Idempotent add_finalizer
+    assert !meta.add_finalizer("batch.marrow.io/cleanup")
+    assert meta.add_finalizer("batch.marrow.io/metrics")
+    assert meta.finalizers == ["batch.marrow.io/cleanup", "batch.marrow.io/metrics"]
+
+    // Remove finalizer (present and absent)
+    assert meta.remove_finalizer("batch.marrow.io/cleanup")
+    assert !meta.remove_finalizer("batch.marrow.io/cleanup")
+    assert meta.finalizers == ["batch.marrow.io/metrics"]
+
+    // Deletion state
+    meta.deletion_timestamp = .Some("2026-01-15T12:34:56Z")
+    assert meta.is_deleting()
+
+    // Cluster-scoped convenience
+    let cl = ObjectMeta.cluster_scoped("cluster-admin")
+    assert cl.key().is_cluster_scoped()
+}
+
+test "OwnerReference construction and ObjectMeta controller_ref management" {
+    let gvk = Gvk.new("batch.marrow.io", "v1", "CronJob")
+    let parent = ObjectMeta.named("prod", "nightly")
+    assert (try OwnerReference.from_meta(gvk, parent)).is_err()
+
+    parent.uid = "uid-parent-1"
+    let owner_ref = OwnerReference.from_meta(gvk, parent)?
+    assert owner_ref == OwnerReference.controller_of(gvk, "nightly", "uid-parent-1")
+    assert owner_ref.is_controller()
+    assert owner_ref.block_owner_deletion == .Some(true)
+
+    let child = ObjectMeta.named("prod", "nightly-job-1")
+    assert child.controller_ref() is .None
+    child.set_controller_ref(owner_ref)?
+    assert child.is_owned_by("uid-parent-1")
+    let .Some(ctrl) = child.controller_ref() else { assert false }
+    assert ctrl.name == "nightly"
+
+    // Setting same controller again succeeds idempotently.
+    child.set_controller_ref(owner_ref)?
+    assert child.owner_references.len() == 1
+
+    // Setting a different controller fails with AlreadyControlled.
+    let other = OwnerReference.controller_of(gvk, "other", "uid-parent-2")
+    let err = try child.set_controller_ref(other)
+    assert err == .Err(.AlreadyControlled { existing_name: "nightly", existing_uid: "uid-parent-1" })
+
+    // Fluent with_owner
+    let child2 = ObjectMeta.named("prod", "pod-1").with_owner(owner_ref)
+    assert child2.is_owned_by("uid-parent-1")
+}
+
+test "AC-103 and AC-111 ObjectMeta and ObjectList Kubernetes v1 JSON round-trip and determinism" {
+    let fixture = "{\"apiVersion\":\"batch.marrow.io/v1\",\"kind\":\"CronJobList\",\"metadata\":{\"resourceVersion\":\"4201\",\"continue\":\"eyJ2Ijoia2V5In0\",\"remainingItemCount\":7},\"items\":[{\"apiVersion\":\"batch.marrow.io/v1\",\"kind\":\"CronJob\",\"metadata\":{\"name\":\"nightly\",\"namespace\":\"prod\",\"uid\":\"1111-2222\",\"resourceVersion\":\"4200\",\"generation\":3,\"creationTimestamp\":\"2026-01-15T08:00:00Z\",\"labels\":{\"z\":\"last\",\"a\":\"first\"},\"annotations\":{\"k2\":\"v2\",\"k1\":\"v1\"},\"finalizers\":[\"batch.marrow.io/cleanup\"],\"ownerReferences\":[{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"name\":\"root\",\"uid\":\"0000-1111\",\"controller\":true,\"blockOwnerDeletion\":true}],\"managedFields\":[{\"manager\":\"kubectl\"}]}}]}"
+
+    let list = std.json.decode<ObjectList<StubResource>>(fixture)?
+    assert list.type_meta == TypeMeta.new("batch.marrow.io/v1", "CronJobList")
+    assert list.resource_version() == "4201"
+    assert list.has_more()
+    assert list.metadata.continue_token == "eyJ2Ijoia2V5In0"
+    assert list.metadata.remaining_item_count == .Some(7)
+    assert list.len() == 1
+    assert !list.is_empty()
+
+    let .Some(item) = list.items.get_view(0) else { assert false }
+    assert item.metadata.name == "nightly"
+    assert item.metadata.ns == "prod"
+    assert item.metadata.uid == "1111-2222"
+    assert item.metadata.resource_version == "4200"
+    assert item.metadata.generation == 3
+    assert item.metadata.creation_timestamp == .Some("2026-01-15T08:00:00Z")
+    assert item.metadata.deletion_timestamp is .None
+    let .Some(lbl_a) = item.metadata.label("a") else { assert false }
+    assert lbl_a == "first"
+    let .Some(ann_k1) = item.metadata.annotation("k1") else { assert false }
+    assert ann_k1 == "v1"
+    assert item.metadata.has_finalizer("batch.marrow.io/cleanup")
+    assert item.metadata.is_owned_by("0000-1111")
+
+    // Re-encode and decode round-trip must be lossless and deterministic (sorted labels/annotations).
+    let encoded = std.json.encode(list)
+    assert encoded.contains("\"labels\":{\"a\":\"first\",\"z\":\"last\"}")
+    assert encoded.contains("\"annotations\":{\"k1\":\"v1\",\"k2\":\"v2\"}")
+    assert encoded.contains("\"continue\":\"eyJ2Ijoia2V5In0\"")
+    let list2 = std.json.decode<ObjectList<StubResource>>(encoded)?
+    assert list2 == list
+
+    // Omitted empty fields on minimal ObjectMeta.
+    let minimal = ObjectMeta.named("", "solo")
+    assert std.json.encode(minimal) == "{\"name\":\"solo\"}"
+
+    // Determinism across shuffled insertion orders.
+    let m_a = ObjectMeta.named("ns", "obj")
+        .with_label("c", "3")
+        .with_label("a", "1")
+        .with_label("b", "2")
+        .with_annotation("y", "2")
+        .with_annotation("x", "1")
+    let m_b = ObjectMeta.named("ns", "obj")
+        .with_label("b", "2")
+        .with_label("c", "3")
+        .with_label("a", "1")
+        .with_annotation("x", "1")
+        .with_annotation("y", "2")
+    assert std.json.encode(m_a) == std.json.encode(m_b)
+
+    // ObjectList.empty
+    let empty_list = ObjectList.empty<StubResource>("v1", "PodList")
+    assert empty_list.is_empty()
+    assert !empty_list.has_more()
+}

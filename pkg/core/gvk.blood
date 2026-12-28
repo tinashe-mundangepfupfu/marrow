@@ -1,0 +1,288 @@
+namespace marrow.core
+
+/// Kubernetes Group, Version, and Kind tuple identifying a resource schema.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct Gvk {
+    /// API group name (`""` for the core `v1` group).
+    pub group: str,
+    /// API version (for example `"v1"` or `"v1beta1"`).
+    pub version: str,
+    /// Resource kind in PascalCase (for example `"Pod"` or `"CronJob"`).
+    pub kind: str,
+}
+
+/// Constructs a `Gvk` for a named API group.
+pub fn Gvk.new(group: str, version: str, kind: str) -> Gvk {
+    Gvk { group: group.clone(), version: version.clone(), kind: kind.clone() }
+}
+
+/// Constructs a `Gvk` in the core (`""`) API group.
+pub fn Gvk.core(version: str, kind: str) -> Gvk {
+    Gvk { group: "", version: version.clone(), kind: kind.clone() }
+}
+
+/// Parses a Kubernetes `apiVersion` string (`"v1"` or `"apps/v1"`) and `kind` into a `Gvk`.
+///
+/// Rejects empty strings, empty group/version segments, and multiple `'/'` separators.
+pub fn Gvk.from_api_version(api_version: str, kind: str) -> Gvk fails { ParseError } {
+    if api_version.is_empty() {
+        fail .InvalidApiVersion { input: api_version.clone(), reason: "apiVersion must not be empty" }
+    }
+    let slash: Option<u64> = .None
+    for i in 0..api_version.len() {
+        if api_version.byte(i) == '/' {
+            if slash is .Some(_) {
+                fail .InvalidApiVersion {
+                    input: api_version.clone(),
+                    reason: "apiVersion must contain at most one '/'",
+                }
+            }
+            slash = .Some(i)
+        }
+    }
+    if slash is .Some(idx) {
+        if idx == 0 {
+            fail .InvalidApiVersion {
+                input: api_version.clone(),
+                reason: "apiVersion group before '/' must not be empty",
+            }
+        }
+        if idx + 1 >= api_version.len() {
+            fail .InvalidApiVersion {
+                input: api_version.clone(),
+                reason: "apiVersion version after '/' must not be empty",
+            }
+        }
+        let grp: str = api_version[0..idx].clone()
+        let ver: str = api_version[idx + 1 .. api_version.len()].clone()
+        Gvk { group: move grp, version: move ver, kind: kind.clone() }
+    } else {
+        Gvk { group: "", version: api_version.clone(), kind: kind.clone() }
+    }
+}
+
+/// Returns `true` if `g` belongs to the core (`""`) Kubernetes API group.
+pub fn Gvk.is_core(g: Gvk) -> bool {
+    g.group.is_empty()
+}
+
+/// Writes the Kubernetes `apiVersion` string for `g` into `out` without allocating when `out` has
+/// sufficient capacity.
+pub fn Gvk.write_api_version(g: Gvk, mut out: std.bytes.Bytes) {
+    if !g.group.is_empty() {
+        out.push_str(g.group)
+        out.push_byte('/')
+    }
+    out.push_str(g.version)
+}
+
+/// Formats `g` as a Kubernetes `apiVersion` string (`"v1"` or `"group/version"`).
+pub fn Gvk.api_version(g: Gvk) -> str {
+    if g.group.is_empty() {
+        g.version.clone()
+    } else {
+        "${g.group}/${g.version}"
+    }
+}
+
+/// Converts `g` into a wire `TypeMeta`.
+pub fn Gvk.to_type_meta(g: Gvk) -> TypeMeta {
+    TypeMeta { api_version: g.api_version(), kind: g.kind.clone() }
+}
+
+/// Kubernetes Group, Version, and plural Resource tuple identifying a REST API endpoint.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct Gvr {
+    /// API group name (`""` for the core `v1` group).
+    pub group: str,
+    /// API version (for example `"v1"`).
+    pub version: str,
+    /// Plural lowercase resource name (for example `"pods"` or `"cronjobs"`).
+    pub resource: str,
+}
+
+/// Constructs a `Gvr` for a named API group.
+pub fn Gvr.new(group: str, version: str, resource: str) -> Gvr {
+    Gvr { group: group.clone(), version: version.clone(), resource: resource.clone() }
+}
+
+/// Constructs a `Gvr` in the core (`""`) API group.
+pub fn Gvr.core(version: str, resource: str) -> Gvr {
+    Gvr { group: "", version: version.clone(), resource: resource.clone() }
+}
+
+/// Returns `true` if `g` belongs to the core (`""`) Kubernetes API group.
+pub fn Gvr.is_core(g: Gvr) -> bool {
+    g.group.is_empty()
+}
+
+/// Writes the Kubernetes REST collection path for `g` (namespaced if `ns` is non-empty,
+/// cluster-scoped if empty) into `out` with zero heap allocations when `out` has capacity.
+pub fn Gvr.write_collection_path(g: Gvr, ns: str, mut out: std.bytes.Bytes) {
+    if g.group.is_empty() {
+        out.push_str("/api/")
+        out.push_str(g.version)
+    } else {
+        out.push_str("/apis/")
+        out.push_str(g.group)
+        out.push_byte('/')
+        out.push_str(g.version)
+    }
+    if !ns.is_empty() {
+        out.push_str("/namespaces/")
+        out.push_str(ns)
+    }
+    out.push_byte('/')
+    out.push_str(g.resource)
+}
+
+/// Writes the Kubernetes REST item path for `g` (`.../resource/name`) into `out` with zero heap
+/// allocations when `out` has capacity.
+pub fn Gvr.write_item_path(g: Gvr, ns: str, name: str, mut out: std.bytes.Bytes) {
+    g.write_collection_path(ns, mut out)
+    out.push_byte('/')
+    out.push_str(name)
+}
+
+/// Returns the Kubernetes REST collection path for `g` and `ns` (`""` for cluster scope).
+pub fn Gvr.collection_path(g: Gvr, ns: str) -> str {
+    let out: str = ""
+    if g.group.is_empty() {
+        out.push("/api/")
+        out.push(g.version)
+    } else {
+        out.push("/apis/")
+        out.push(g.group)
+        out.push("/")
+        out.push(g.version)
+    }
+    if !ns.is_empty() {
+        out.push("/namespaces/")
+        out.push(ns)
+    }
+    out.push("/")
+    out.push(g.resource)
+    out
+}
+
+/// Returns the Kubernetes REST item path for `g`, `ns`, and `name`.
+pub fn Gvr.item_path(g: Gvr, ns: str, name: str) -> str {
+    let out = g.collection_path(ns)
+    out.push("/")
+    out.push(name)
+    out
+}
+
+/// Canonical `(ns, name)` identifier for a Kubernetes object.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct NamespacedName {
+    /// Namespace name (`""` for cluster-scoped resources; serialized as `"namespace"` in JSON).
+    @std.Json(rename: "namespace")
+    pub ns: str,
+    /// Object name.
+    pub name: str,
+}
+
+/// Constructs a namespaced `NamespacedName`.
+pub fn NamespacedName.new(ns: str, name: str) -> NamespacedName {
+    NamespacedName { ns: ns.clone(), name: name.clone() }
+}
+
+/// Constructs a cluster-scoped `NamespacedName` with an empty namespace.
+pub fn NamespacedName.cluster(name: str) -> NamespacedName {
+    NamespacedName { ns: "", name: name.clone() }
+}
+
+/// Returns `true` when `nn` identifies a cluster-scoped object (`ns` is empty).
+pub fn NamespacedName.is_cluster_scoped(nn: NamespacedName) -> bool {
+    nn.ns.is_empty()
+}
+
+/// Writes the canonical workqueue key (`"$ns/$name"` or `"$name"`) into `out` without heap
+/// allocation when `out` has capacity.
+pub fn NamespacedName.write_key_into(nn: NamespacedName, mut out: std.bytes.Bytes) {
+    if !nn.ns.is_empty() {
+        out.push_str(nn.ns)
+        out.push_byte('/')
+    }
+    out.push_str(nn.name)
+}
+
+/// Formats `nn` as its canonical key (`"$ns/$name"` or `"$name"`).
+pub fn NamespacedName.key(nn: NamespacedName) -> str {
+    if nn.ns.is_empty() {
+        nn.name.clone()
+    } else {
+        "${nn.ns}/${nn.name}"
+    }
+}
+
+/// Alias for `NamespacedName.key`.
+pub fn NamespacedName.to_key(nn: NamespacedName) -> str {
+    nn.key()
+}
+
+/// Splits a canonical object key (`"ns/name"` or `"name"`) into borrowed `(namespace, name)` views
+/// without allocating.
+pub fn split_key(key: str) -> (view str, view str) from { key } fails { ParseError } {
+    if key.is_empty() {
+        fail .InvalidNamespacedName { input: key.clone(), reason: "key must not be empty" }
+    }
+    let slash: Option<u64> = .None
+    for i in 0..key.len() {
+        if key.byte(i) == '/' {
+            if slash is .Some(_) {
+                fail .InvalidNamespacedName {
+                    input: key.clone(),
+                    reason: "key must contain at most one '/'",
+                }
+            }
+            slash = .Some(i)
+        }
+    }
+    if slash is .Some(idx) {
+        if idx == 0 {
+            fail .InvalidNamespacedName {
+                input: key.clone(),
+                reason: "namespace before '/' must not be empty",
+            }
+        }
+        if idx + 1 >= key.len() {
+            fail .InvalidNamespacedName {
+                input: key.clone(),
+                reason: "name after '/' must not be empty",
+            }
+        }
+        (key[0..idx], key[idx + 1 .. key.len()])
+    } else {
+        ("", key[0..key.len()])
+    }
+}
+
+/// Parses a canonical key (`"ns/name"` or `"name"`) into a `NamespacedName`.
+pub fn NamespacedName.parse(key: str) -> NamespacedName fails { ParseError } {
+    let (ns, name) = split_key(key)?
+    NamespacedName { ns: ns.to_owned(), name: name.to_owned() }
+}
+
+/// Kubernetes `metav1.TypeMeta` (`apiVersion` and `kind`) wire structure.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, std.Default, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TypeMeta {
+    /// API version string (serialized as `"apiVersion"`).
+    @std.Json(omit_empty)
+    pub api_version: str = "",
+    /// Resource kind string (serialized as `"kind"`).
+    @std.Json(omit_empty)
+    pub kind: str = "",
+}
+
+/// Constructs a `TypeMeta` with `api_version` and `kind`.
+pub fn TypeMeta.new(api_version: str, kind: str) -> TypeMeta {
+    TypeMeta { api_version: api_version.clone(), kind: kind.clone() }
+}
+
+/// Parses `tm` into a structured `Gvk`.
+pub fn TypeMeta.to_gvk(tm: TypeMeta) -> Gvk fails { ParseError } {
+    Gvk.from_api_version(tm.api_version, tm.kind)?
+}

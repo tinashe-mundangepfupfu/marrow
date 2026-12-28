@@ -1,0 +1,638 @@
+namespace marrow.verify
+
+// ---------------------------------------------------------------------------
+// Test fixture types: App CR + owned ConfigMap child
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TestAppSpec {
+    image: str = "nginx:1.25",
+    replicas: u64 = 1,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TestAppStatus {
+    observed_generation: u64 = 0,
+    @std.Json(omit_empty)
+    synced_image: str = "",
+    @std.Json(omit_empty)
+    conditions: Vec<marrow.core.Condition> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TestApp {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: TestAppSpec = TestAppSpec {},
+    status: TestAppStatus = TestAppStatus {},
+}
+
+impl marrow.kube.Resource for TestApp {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("apps.marrow.io", "v1", "App")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("apps.marrow.io", "v1", "apps")
+    }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: TestApp) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+impl marrow.ctrl.StatusResource for TestApp {
+    fn get_status_json(obj: TestApp) -> str {
+        std.json.encode(obj.status)
+    }
+    fn with_status_json(obj: TestApp, status_json: str) -> TestApp fails { marrow.ctrl.Error } {
+        let st = std.json.decode<TestAppStatus>(status_json) catch {
+            err => fail marrow.ctrl.Error.decode("TestApp.with_status_json", err.format())
+        }
+        TestApp {
+            type_meta: obj.type_meta.clone(),
+            metadata: obj.metadata.clone(),
+            spec: obj.spec.clone(),
+            status: move st,
+        }
+    }
+}
+
+impl marrow.ctrl.ObservedGeneration for TestAppStatus {
+    fn stamp_observed_generation(status: TestAppStatus, generation: u64) -> TestAppStatus {
+        TestAppStatus {
+            observed_generation: generation,
+            synced_image: status.synced_image.clone(),
+            conditions: status.conditions.clone(),
+        }
+    }
+}
+
+impl marrow.ctrl.HasConditions for TestAppStatus {
+    fn get_conditions(status: TestAppStatus) -> Vec<marrow.core.Condition> {
+        status.conditions.clone()
+    }
+    fn with_conditions(
+        status: TestAppStatus,
+        move conds: Vec<marrow.core.Condition>,
+    ) -> TestAppStatus {
+        TestAppStatus {
+            observed_generation: status.observed_generation,
+            synced_image: status.synced_image.clone(),
+            conditions: move conds,
+        }
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TestConfigMap {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    data: marrow.core.StringMap = marrow.core.StringMap.new(),
+}
+
+impl marrow.kube.Resource for TestConfigMap {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.core("v1", "ConfigMap")
+    }
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.core("v1", "configmaps")
+    }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: TestConfigMap) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+priv fn make_test_app_json(ns: str, name: str, image: str, replicas: u64) -> str {
+    let app = TestApp {
+        type_meta: marrow.core.TypeMeta.new("apps.marrow.io/v1", "App"),
+        metadata: marrow.core.ObjectMeta.named(ns, name),
+        spec: TestAppSpec { image: image.clone(), replicas: replicas },
+        status: TestAppStatus {},
+    }
+    std.json.encode(app)
+}
+
+priv fn make_desired_child(owner: TestApp, attach_owner_ref: bool) -> TestConfigMap {
+    let child_name = "${owner.metadata.name}-cfg"
+    let meta = marrow.core.ObjectMeta.named(owner.metadata.ns, child_name)
+    if attach_owner_ref {
+        let oref = marrow.core.OwnerReference.controller_of(
+            marrow.kube.Resource.gvk<TestApp>(),
+            owner.metadata.name,
+            owner.metadata.uid,
+        )
+        meta.owner_references.push(move oref)
+    }
+    let data = marrow.core.StringMap.new()
+    data.set("image", owner.spec.image)
+    data.set("replicas", "${owner.spec.replicas}")
+    TestConfigMap {
+        type_meta: marrow.core.TypeMeta.new("v1", "ConfigMap"),
+        metadata: move meta,
+        data: move data,
+    }
+}
+
+priv fn child_matches_desired(existing: TestConfigMap, desired: TestConfigMap, check_owner: bool) -> bool {
+    let img_ok = match existing.data.get_view("image") {
+        .Some(v) => v == (desired.data.get_view("image") ?? "")
+        .None => false
+    }
+    let rep_ok = match existing.data.get_view("replicas") {
+        .Some(v) => v == (desired.data.get_view("replicas") ?? "")
+        .None => false
+    }
+    let owner_ok = if check_owner {
+        if desired.metadata.owner_references.is_empty() {
+            true
+        } else {
+            existing.metadata.is_owned_by(desired.metadata.owner_references[0].uid)
+        }
+    } else {
+        true
+    }
+    img_ok && rep_ok && owner_ok
+}
+
+priv fn make_app_model_spec() -> ModelSpec {
+    let initial = make_test_app_json("default", "demo", "nginx:1.25", 2)
+    let v2 = "{\"image\":\"nginx:1.26\",\"replicas\":3}"
+    let v3 = "{\"image\":\"nginx:1.27\",\"replicas\":5}"
+    ModelSpec.new(
+        "app-controller",
+        marrow.kube.Resource.gvr<TestApp>(),
+        marrow.core.NamespacedName.new("default", "demo"),
+        initial,
+    )
+        .with_child_gvr(marrow.kube.Resource.gvr<TestConfigMap>())
+        .with_spec_variants([v2, v3])
+}
+
+// ---------------------------------------------------------------------------
+// Reference well-behaved reconciler + 5 deliberately buggy mutants
+// ---------------------------------------------------------------------------
+
+/// Well-behaved reconciler satisfying all 5 universal invariants:
+/// finalizer attachment, owned child reconciliation with no-op skip, Ready=True +
+/// observedGeneration, clean child deletion + finalizer removal, and 409 safety.
+priv layer GoodReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api } {
+    fn finalizer_name() -> Option<str> {
+        .Some("apps.marrow.io/finalizer")
+    }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { obj, mut status =>
+            let child_name = "${obj.metadata.name}-cfg"
+            let desired = make_desired_child(obj, true)
+            let cur_opt = marrow.kube.get_opt<TestConfigMap>(obj.metadata.ns, child_name) catch {
+                err => fail marrow.ctrl.Error.from_api(err)
+            }
+            let needs_apply = match cur_opt {
+                .Some(existing) => !child_matches_desired(existing, desired, true)
+                .None => true
+            }
+            if needs_apply {
+                let apply_opts = marrow.core.ApplyOptions.new("app-controller")
+                let _ = marrow.ctrl.apply_if_changed<TestConfigMap>(
+                    obj.metadata.ns,
+                    child_name,
+                    apply_opts,
+                    desired,
+                    .None,
+                )?
+            }
+            let cur = status.current()
+            if cur.synced_image != obj.spec.image {
+                let next = TestAppStatus {
+                    observed_generation: cur.observed_generation,
+                    synced_image: obj.spec.image.clone(),
+                    conditions: cur.conditions.clone(),
+                }
+                status.set(next)
+            }
+            let _ = status.set_ready(true, "Synced", "App and ConfigMap reconciled", now_rfc3339)
+            .Done
+        }?
+    }
+
+    fn cleanup_raw(obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_cleanup_json<TestApp>(obj_json) { obj =>
+            let child_name = "${obj.metadata.name}-cfg"
+            let del_res = try marrow.kube.delete<TestConfigMap>(
+                obj.metadata.ns,
+                child_name,
+                marrow.kube.DeleteOptions.new(),
+            )
+            if del_res is .Err(err) {
+                if !err.is_not_found() {
+                    fail marrow.ctrl.Error.from_api(err)
+                }
+            }
+            .Cleaned
+        }?
+    }
+}
+
+/// Mutant 1: Infinite reconcile loop (always returns `.Requeue`, never converges).
+priv layer LoopingReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api } {
+    fn finalizer_name() -> Option<str> { .None }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { _obj, mut status =>
+            let _ = status.set_ready(true, "Synced", "Still looping", now_rfc3339)
+            .Requeue
+        }?
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        .Cleaned
+    }
+}
+
+/// Mutant 2: Finalizer deadlock on delete (always returns `.RetryAfter`, never `.Cleaned`).
+priv layer DeadlockFinalizerReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api } {
+    fn finalizer_name() -> Option<str> {
+        .Some("apps.marrow.io/stuck-finalizer")
+    }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { obj, mut status =>
+            let child_name = "${obj.metadata.name}-cfg"
+            let desired = make_desired_child(obj, true)
+            let cur_opt = marrow.kube.get_opt<TestConfigMap>(obj.metadata.ns, child_name) catch {
+                err => fail marrow.ctrl.Error.from_api(err)
+            }
+            let needs_apply = match cur_opt {
+                .Some(existing) => !child_matches_desired(existing, desired, true)
+                .None => true
+            }
+            if needs_apply {
+                let _ = marrow.kube.apply<TestConfigMap>(
+                    obj.metadata.ns,
+                    child_name,
+                    marrow.core.ApplyOptions.new("deadlock-ctrl"),
+                    desired,
+                ) catch { err => fail marrow.ctrl.Error.from_api(err) }
+            }
+            let _ = status.set_ready(true, "Synced", "Ready", now_rfc3339)
+            .Done
+        }?
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        .RetryAfter(std.time.millis(10))
+    }
+}
+
+/// Mutant 3: Non-idempotent child writer (issues SSA write on every single reconcile even when
+/// already converged).
+priv layer NonIdempotentChildReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api } {
+    fn finalizer_name() -> Option<str> {
+        .Some("apps.marrow.io/finalizer")
+    }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { obj, mut status =>
+            let child_name = "${obj.metadata.name}-cfg"
+            let desired = make_desired_child(obj, true)
+            // BUG: unconditionally writes to API server on every reconcile!
+            let _ = marrow.kube.apply<TestConfigMap>(
+                obj.metadata.ns,
+                child_name,
+                marrow.core.ApplyOptions.new("non-idempotent-ctrl"),
+                desired,
+            ) catch { err => fail marrow.ctrl.Error.from_api(err) }
+            let _ = status.set_ready(true, "Synced", "Ready", now_rfc3339)
+            .Done
+        }?
+    }
+
+    fn cleanup_raw(obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_cleanup_json<TestApp>(obj_json) { obj =>
+            let _ = try marrow.kube.delete<TestConfigMap>(
+                obj.metadata.ns,
+                "${obj.metadata.name}-cfg",
+                marrow.kube.DeleteOptions.new(),
+            )
+            .Cleaned
+        }?
+    }
+}
+
+/// Mutant 4: Creates child ConfigMap WITHOUT `OwnerReference` and leaves it orphaned.
+priv layer OrphanChildReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api } {
+    fn finalizer_name() -> Option<str> {
+        .Some("apps.marrow.io/finalizer")
+    }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { obj, mut status =>
+            let child_name = "${obj.metadata.name}-cfg"
+            // BUG: attach_owner_ref = false!
+            let desired = make_desired_child(obj, false)
+            let cur_opt = marrow.kube.get_opt<TestConfigMap>(obj.metadata.ns, child_name) catch {
+                err => fail marrow.ctrl.Error.from_api(err)
+            }
+            if cur_opt.is_none() {
+                let _ = marrow.kube.create<TestConfigMap>(obj.metadata.ns, desired) catch {
+                    err => fail marrow.ctrl.Error.from_api(err)
+                }
+            }
+            let _ = status.set_ready(true, "Synced", "Ready", now_rfc3339)
+            .Done
+        }?
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        // BUG: forgets to delete un-owned child too!
+        .Cleaned
+    }
+}
+
+/// Mutant 5: Corrupts user `.spec` during apply (violates ConflictSafety).
+priv layer SpecCorruptingReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api } {
+    fn finalizer_name() -> Option<str> { .None }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { obj, mut status =>
+            // BUG: overwrites user's spec.replicas = 999 directly on the API server!
+            if obj.spec.replicas != 999 {
+                let _ = marrow.kube.Api.patch(
+                    marrow.kube.Resource.gvr<TestApp>(),
+                    obj.metadata.ns,
+                    obj.metadata.name,
+                    .Merge,
+                    "{\"spec\":{\"replicas\":999}}",
+                ) catch { err => fail marrow.ctrl.Error.from_api(err) }
+            }
+            let _ = status.set_ready(true, "Synced", "Corrupted spec", now_rfc3339)
+            .Done
+        }?
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        .Cleaned
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (AC-401 – AC-406)
+// ---------------------------------------------------------------------------
+
+test "AC-402: GoodReconciler proves all 5 universal invariants across multi-seed exploration" {
+    let spec = make_app_model_spec()
+    let cfg = Config.quick().with_trials(10).with_max_steps(8).with_seed(0x5eed_cafe)
+    provide { Runtime, GoodReconciler } {
+        let verdict = verify_model<TestApp>(spec, cfg)
+        verdict.assert_proved()
+        assert verdict.is_proved()
+        assert !verdict.is_violated()
+        assert verdict.counterexample().is_none()
+        assert verdict.render().contains("PROVED")
+        assert verdict.render().contains("Idempotency")
+        assert verdict.render().contains("ConflictSafety")
+
+        // Second independent seed also proves all 5 invariants cleanly
+        let cfg2 = Config.quick().with_trials(8).with_max_steps(6).with_seed(0x1234_5678)
+        verify_model<TestApp>(spec, cfg2).assert_proved()
+    }
+}
+
+test "GoodReconciler handles 409 Conflict, 410 Gone, 503, ChildDeleted self-healing, and UserSpecUpdate" {
+    let spec = make_app_model_spec()
+    let trace: Vec<Action> = [
+        .InjectConflict409,
+        .Reconcile,
+        .InjectGone410,
+        .InjectTransient503,
+        .UserSpecUpdate { version: 0 },
+        .InjectConflict409,
+        .Reconcile,
+        .ChildDeleted { index: 0 },
+        .DuplicateDelivery,
+        .AdvanceClockMs(5000),
+        .UserSpecUpdate { version: 1 },
+        .Reconcile,
+    ]
+    provide { Runtime, GoodReconciler } {
+        let verdict = run_trace<TestApp>(spec, trace.view_of(), Config.default())
+        verdict.assert_proved()
+    }
+}
+
+test "AC-403 & AC-404: Synthetic 12-action noisy trace shrinks to <= 2 actions and replays verbatim" {
+    let spec = make_app_model_spec()
+    let noisy: Vec<Action> = [
+        .AdvanceClockMs(2500),
+        .DuplicateDelivery,
+        .InjectTransient503,
+        .UserSpecUpdate { version: 1 },
+        .Reconcile,
+        .InjectGone410,
+        .ChildDeleted { index: 2 },
+        .InjectConflict409,
+        .AdvanceClockMs(9000),
+        .UserDelete,
+        .DuplicateDelivery,
+        .AdvanceClockMs(3000),
+    ]
+    assert noisy.len() == 12
+
+    provide { Runtime, DeadlockFinalizerReconciler } {
+        let cfg = Config.default()
+            .with_seed(42)
+            .with_max_quiesce_steps(6)
+            .with_shrink_budget(64)
+        let verdict = shrink_actions<TestApp>(spec, noisy.view_of(), cfg)
+        let .Some(ce) = verdict.counterexample() else { assert false; return }
+
+        assert ce.invariant == InvariantKind.FinalizerTermination
+        assert ce.initial_len == 12
+        assert ce.shrunk_len <= 2
+        assert ce.shrunk_len == ce.actions.len()
+        assert ce.replay_token.starts_with("mv1_42_")
+
+        // Deterministic replay reproduces exact same violation twice identically
+        let r1 = replay_trace<TestApp>(spec, ce.replay_token, cfg)
+        let r2 = replay_trace<TestApp>(spec, ce.replay_token, cfg)
+        let .Some(ce1) = r1.counterexample() else { assert false; return }
+        let .Some(ce2) = r2.counterexample() else { assert false; return }
+        assert ce1.invariant == InvariantKind.FinalizerTermination
+        assert ce2.invariant == InvariantKind.FinalizerTermination
+        assert ce1.actions == ce.actions
+        assert ce2.actions == ce.actions
+        assert ce1.detail == ce2.detail
+
+        // DX-402: rendered output names invariant, shrunk ratio, and replay hint
+        let rendered = ce.render()
+        assert rendered.contains("VIOLATED FinalizerTermination")
+        assert rendered.contains("replay_trace")
+        assert rendered.contains(ce.replay_token)
+    }
+}
+
+test "AC-404: Replay token encode/decode round-trip covers all 9 Action variants" {
+    let all_actions: Vec<Action> = [
+        .Reconcile,
+        .UserSpecUpdate { version: 2 },
+        .UserDelete,
+        .ChildDeleted { index: 1 },
+        .InjectConflict409,
+        .InjectGone410,
+        .InjectTransient503,
+        .DuplicateDelivery,
+        .AdvanceClockMs(1500),
+    ]
+    let tok = encode_replay_token(987654, all_actions.view_of())
+    assert tok == "mv1_987654_R,U2,D,C1,F409,F410,F503,DUP,T1500"
+    let .Some((seed, decoded)) = decode_replay_token(tok) else { assert false; return }
+    assert seed == 987654
+    assert decoded == all_actions
+
+    // Empty action sequence token round-trips cleanly
+    let empty: Vec<Action> = []
+    let empty_tok = encode_replay_token(7, empty.view_of())
+    assert empty_tok == "mv1_7_"
+    let .Some((s0, a0)) = decode_replay_token(empty_tok) else { assert false; return }
+    assert s0 == 7
+    assert a0.is_empty()
+
+    // Malformed token returns .None
+    assert decode_replay_token("bad_token").is_none()
+    assert decode_replay_token("mv1_notanumber_R").is_none()
+    assert decode_replay_token("mv1_1_UNKNOWN").is_none()
+}
+
+test "AC-406: 3-Bug Mutation Proof (+ OrphanChild + SpecCorruption) caught, shrunk, and replayed" {
+    let spec = make_app_model_spec()
+    let cfg = Config.quick().with_seed(0xbeef)
+
+    // Bug 1: LoopingReconciler -> Convergence violation
+    provide { Runtime, LoopingReconciler } {
+        let m1 = expect_violation<TestApp>("LoopingReconciler", .Convergence, spec, cfg)
+        assert m1.caught
+        assert m1.render().contains("CAUGHT mutant 'LoopingReconciler'")
+        let .Some(ce1) = m1.verdict.counterexample() else { assert false; return }
+        assert ce1.shrunk_len <= ce1.initial_len
+        assert ce1.shrunk_len <= 1
+        let rep1 = replay_trace<TestApp>(spec, ce1.replay_token, cfg)
+        let .Some(rce1) = rep1.counterexample() else { assert false; return }
+        assert rce1.invariant == InvariantKind.Convergence
+    }
+
+    // Bug 2: DeadlockFinalizerReconciler -> FinalizerTermination violation
+    provide { Runtime, DeadlockFinalizerReconciler } {
+        let m2 = expect_violation<TestApp>("DeadlockFinalizerReconciler", .FinalizerTermination, spec, cfg)
+        assert m2.caught
+        let .Some(ce2) = m2.verdict.counterexample() else { assert false; return }
+        assert ce2.shrunk_len <= ce2.initial_len
+        assert ce2.shrunk_len <= 2
+        let rep2 = replay_trace<TestApp>(spec, ce2.replay_token, cfg)
+        let .Some(rce2) = rep2.counterexample() else { assert false; return }
+        assert rce2.invariant == InvariantKind.FinalizerTermination
+    }
+
+    // Bug 3: NonIdempotentChildReconciler -> Idempotency violation
+    provide { Runtime, NonIdempotentChildReconciler } {
+        let m3 = expect_violation<TestApp>("NonIdempotentChildReconciler", .Idempotency, spec, cfg)
+        assert m3.caught
+        let .Some(ce3) = m3.verdict.counterexample() else { assert false; return }
+        assert ce3.shrunk_len <= ce3.initial_len
+        assert ce3.shrunk_len <= 1
+        let rep3 = replay_trace<TestApp>(spec, ce3.replay_token, cfg)
+        let .Some(rce3) = rep3.counterexample() else { assert false; return }
+        assert rce3.invariant == InvariantKind.Idempotency
+    }
+
+    // Bug 4: OrphanChildReconciler -> NoOrphanedChildren violation
+    provide { Runtime, OrphanChildReconciler } {
+        let m4 = expect_violation<TestApp>("OrphanChildReconciler", .NoOrphanedChildren, spec, cfg)
+        assert m4.caught
+        let .Some(ce4) = m4.verdict.counterexample() else { assert false; return }
+        assert ce4.shrunk_len <= ce4.initial_len
+        assert ce4.shrunk_len <= 2
+        let rep4 = replay_trace<TestApp>(spec, ce4.replay_token, cfg)
+        let .Some(rce4) = rep4.counterexample() else { assert false; return }
+        assert rce4.invariant == InvariantKind.NoOrphanedChildren
+    }
+
+    // Bug 5: SpecCorruptingReconciler -> ConflictSafety violation
+    provide { Runtime, SpecCorruptingReconciler } {
+        let m5 = expect_violation<TestApp>("SpecCorruptingReconciler", .ConflictSafety, spec, cfg)
+        assert m5.caught
+        let .Some(ce5) = m5.verdict.counterexample() else { assert false; return }
+        assert ce5.shrunk_len <= ce5.initial_len
+        let rep5 = replay_trace<TestApp>(spec, ce5.replay_token, cfg)
+        let .Some(rce5) = rep5.counterexample() else { assert false; return }
+        assert rce5.invariant == InvariantKind.ConflictSafety
+    }
+}
+
+test "InvariantSuite toggles and check_mutant detects surviving good reconciler" {
+    let all = InvariantSuite.all()
+    assert all.enabled_list().len() == 5
+    let min = InvariantSuite.minimal()
+    assert min.enabled_list().len() == 2
+    let only_idem = InvariantSuite.only(.Idempotency)
+    assert only_idem.enabled_list() == [InvariantKind.Idempotency]
+    assert InvariantKind.parse("FinalizerTermination") == .Some(.FinalizerTermination)
+    assert InvariantKind.parse("Unknown").is_none()
+    assert version() == marrow.core.version()
+
+    let spec = make_app_model_spec()
+    provide { Runtime, GoodReconciler } {
+        let res = check_mutant<TestApp>(
+            "NotActuallyABug",
+            .Convergence,
+            spec,
+            Config.quick().with_trials(4),
+        )
+        assert !res.caught
+        assert res.verdict.is_proved()
+        assert res.render().contains("MISSED mutant 'NotActuallyABug'")
+    }
+}
+
+priv layer EveryMinute: marrow.ctrl.ReconcileHandler needs { marrow.ctrl.ReconcileHandler } {
+    fn finalizer_name() -> Option<str> { marrow.ctrl.ReconcileHandler.finalizer_name() }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        let res = marrow.ctrl.ReconcileHandler.apply_raw(obj_json, now_rfc3339)?
+        res.outcome = .RequeueAfter(std.time.seconds(60))
+        res
+    }
+
+    fn cleanup_raw(obj_json: str, now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        marrow.ctrl.ReconcileHandler.cleanup_raw(obj_json, now_rfc3339)?
+    }
+}
+
+test "Periodic horizon includes boundary ticks and preserves retry and finalizer checks" {
+    let spec = make_app_model_spec()
+    let actions: Vec<Action> = []
+    let config = Config.quick().with_max_quiesce_steps(3)
+    provide { Runtime, GoodReconciler, EveryMinute } {
+        // Three steps cover finalizer installation, initial apply and the first tick.
+        assert run_trace<TestApp>(spec, actions.view_of(), config).is_violated()
+        let one = config.clone().with_periodic_horizon(std.time.seconds(60))
+        run_trace<TestApp>(spec, actions.view_of(), one).assert_proved()
+        let two = config.clone().with_periodic_horizon(std.time.seconds(120))
+        assert run_trace<TestApp>(spec, actions.view_of(), two).is_violated()
+    }
+
+    let current = config.with_periodic_horizon(std.time.seconds(0))
+    provide { Runtime, LoopingReconciler } {
+        let verdict = run_trace<TestApp>(spec, actions.view_of(), current)
+        let .Some(ce) = verdict.counterexample() else { assert false; return }
+        assert ce.invariant == .Convergence
+    }
+    provide { Runtime, DeadlockFinalizerReconciler } {
+        let deleting: Vec<Action> = [.Reconcile, .UserDelete]
+        let verdict = run_trace<TestApp>(spec, deleting.view_of(), current)
+        let .Some(ce) = verdict.counterexample() else { assert false; return }
+        assert ce.invariant == .FinalizerTermination
+    }
+}

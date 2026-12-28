@@ -1,0 +1,601 @@
+namespace marrow.kube
+
+/// Compile-time metadata contract implemented by typed Kubernetes resources so monomorphized
+/// `marrow.kube` client functions require zero runtime `Scheme` registration.
+pub trait Resource {
+    /// Returns the Kubernetes Group, Version, and Kind for `Self`.
+    fn gvk() -> marrow.core.Gvk;
+    /// Returns the Kubernetes Group, Version, and plural Resource for `Self`.
+    fn gvr() -> marrow.core.Gvr;
+    /// Returns `true` if `Self` is namespace-scoped, or `false` if cluster-scoped.
+    fn is_namespaced() -> bool;
+    /// Borrows the object's `ObjectMeta` without cloning.
+    fn meta(obj: Self) -> view marrow.core.ObjectMeta from { obj };
+}
+
+/// Query options for `Api.list` requests.
+@derive(std.Eq, std.Show, std.Default)
+pub struct ListOptions {
+    /// Label selector expression (for example `"app=web,env!=dev"`).
+    pub label_selector: str = "",
+    /// Field selector expression (for example `"metadata.name=nightly"`).
+    pub field_selector: str = "",
+    /// Optional resource version constraint.
+    pub resource_version: str = "",
+    /// Maximum number of items to return per page.
+    pub limit: Option<u64> = .None,
+    /// Opaque pagination token returned by a previous list response.
+    pub continue_token: str = "",
+}
+
+/// Constructs default empty `ListOptions`.
+pub fn ListOptions.new() -> ListOptions {
+    ListOptions {}
+}
+
+/// Sets `label_selector` on `options`.
+pub fn ListOptions.with_label_selector(move options: ListOptions, selector: str) -> ListOptions {
+    options.label_selector = selector.clone()
+    options
+}
+
+/// Sets `field_selector` on `options`.
+pub fn ListOptions.with_field_selector(move options: ListOptions, selector: str) -> ListOptions {
+    options.field_selector = selector.clone()
+    options
+}
+
+/// Sets `resource_version` on `options`.
+pub fn ListOptions.with_resource_version(move options: ListOptions, rv: str) -> ListOptions {
+    options.resource_version = rv.clone()
+    options
+}
+
+/// Sets pagination page size `limit` on `options`.
+pub fn ListOptions.with_limit(move options: ListOptions, limit: u64) -> ListOptions {
+    options.limit = .Some(limit)
+    options
+}
+
+/// Sets `continue_token` on `options`.
+pub fn ListOptions.with_continue_token(move options: ListOptions, token: str) -> ListOptions {
+    options.continue_token = token.clone()
+    options
+}
+
+/// Query options for `Api.watch` requests.
+@derive(std.Eq, std.Show)
+pub struct WatchOptions {
+    /// Label selector expression filtering watched events.
+    pub label_selector: str = "",
+    /// Field selector expression filtering watched events.
+    pub field_selector: str = "",
+    /// Resource version to resume watching from (`""` starts from current cluster state).
+    pub resource_version: str = "",
+    /// Whether to request periodic `BOOKMARK` frames from the API server.
+    pub allow_watch_bookmarks: bool = true,
+    /// Optional server-side watch timeout in seconds.
+    pub timeout_seconds: Option<u64> = .None,
+}
+
+impl std.Default for WatchOptions {
+    fn default() -> WatchOptions {
+        WatchOptions {
+            label_selector: "",
+            field_selector: "",
+            resource_version: "",
+            allow_watch_bookmarks: true,
+            timeout_seconds: .None,
+        }
+    }
+}
+
+/// Constructs default `WatchOptions` with bookmarks enabled.
+pub fn WatchOptions.new() -> WatchOptions {
+    std.Default.default()
+}
+
+/// Constructs `WatchOptions` starting after `rv`.
+pub fn WatchOptions.from_resource_version(rv: str) -> WatchOptions {
+    WatchOptions {
+        label_selector: "",
+        field_selector: "",
+        resource_version: rv.clone(),
+        allow_watch_bookmarks: true,
+        timeout_seconds: .None,
+    }
+}
+
+/// Sets `label_selector` on `options`.
+pub fn WatchOptions.with_label_selector(move options: WatchOptions, selector: str) -> WatchOptions {
+    options.label_selector = selector.clone()
+    options
+}
+
+/// Sets `field_selector` on `options`.
+pub fn WatchOptions.with_field_selector(move options: WatchOptions, selector: str) -> WatchOptions {
+    options.field_selector = selector.clone()
+    options
+}
+
+/// Sets `resource_version` on `options`.
+pub fn WatchOptions.with_resource_version(move options: WatchOptions, rv: str) -> WatchOptions {
+    options.resource_version = rv.clone()
+    options
+}
+
+/// Enables or disables watch bookmarks on `options`.
+pub fn WatchOptions.with_bookmarks(move options: WatchOptions, allow: bool) -> WatchOptions {
+    options.allow_watch_bookmarks = allow
+    options
+}
+
+/// Sets `timeout_seconds` on `options`.
+pub fn WatchOptions.with_timeout_seconds(move options: WatchOptions, secs: u64) -> WatchOptions {
+    options.timeout_seconds = .Some(secs)
+    options
+}
+
+/// Kubernetes garbage-collection propagation policy for `Api.delete`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum PropagationPolicy {
+    /// Delete the owner immediately and garbage-collect dependents in the background.
+    Background,
+    /// Attach `"foregroundDeletion"` finalizer until blocking dependents are deleted.
+    Foreground,
+    /// Leave dependents intact and strip the owner reference.
+    Orphan,
+}
+
+/// Returns the Kubernetes wire string (`"Background"`, `"Foreground"`, or `"Orphan"`) for `p`.
+pub fn PropagationPolicy.as_str(p: PropagationPolicy) -> str {
+    match p {
+        .Background => "Background"
+        .Foreground => "Foreground"
+        .Orphan => "Orphan"
+    }
+}
+
+/// Options controlling `Api.delete` behavior and preconditions.
+@derive(std.Eq, std.Show)
+pub struct DeleteOptions {
+    /// Dependent garbage-collection propagation policy.
+    pub propagation_policy: PropagationPolicy = .Background,
+    /// Optional `resourceVersion` precondition that must match before deletion.
+    pub precondition_rv: Option<str> = .None,
+    /// Optional `uid` precondition that must match before deletion.
+    pub precondition_uid: Option<str> = .None,
+}
+
+impl std.Default for DeleteOptions {
+    fn default() -> DeleteOptions {
+        DeleteOptions {
+            propagation_policy: .Background,
+            precondition_rv: .None,
+            precondition_uid: .None,
+        }
+    }
+}
+
+/// Constructs default `DeleteOptions` (`PropagationPolicy.Background`, no preconditions).
+pub fn DeleteOptions.new() -> DeleteOptions {
+    std.Default.default()
+}
+
+/// Sets `propagation_policy` on `options`.
+pub fn DeleteOptions.with_propagation(move options: DeleteOptions, policy: PropagationPolicy) -> DeleteOptions {
+    options.propagation_policy = policy
+    options
+}
+
+/// Sets `precondition_rv` on `options`.
+pub fn DeleteOptions.with_precondition_rv(move options: DeleteOptions, rv: str) -> DeleteOptions {
+    options.precondition_rv = .Some(rv.clone())
+    options
+}
+
+/// Sets `precondition_uid` on `options`.
+pub fn DeleteOptions.with_precondition_uid(move options: DeleteOptions, uid: str) -> DeleteOptions {
+    options.precondition_uid = .Some(uid.clone())
+    options
+}
+
+/// Raw JSON list response returned by `Api.list` together with parsed `ListMeta`.
+@derive(std.Eq, std.Show)
+pub struct RawList {
+    /// Complete JSON text of the Kubernetes list response.
+    pub raw_json: str,
+    /// Parsed `ListMeta` (`resourceVersion`, `continue`, `remainingItemCount`).
+    pub metadata: marrow.core.ListMeta,
+}
+
+/// Parses `metadata` from a raw Kubernetes list JSON document into a `RawList`.
+pub fn RawList.from_json(raw_json: str) -> RawList fails { Error } {
+    let meta = extract_list_meta(raw_json)?
+    RawList { raw_json: raw_json.clone(), metadata: move meta }
+}
+
+/// Decodes `list.raw_json` into a typed `marrow.core.ObjectList<T>`.
+pub fn RawList.decode<T: std.Json>(list: RawList) -> marrow.core.ObjectList<T> fails { Error } {
+    std.json.decode<marrow.core.ObjectList<T>>(list.raw_json) catch {
+        err => fail Error.Decode {
+            context: "RawList.decode",
+            detail: err.format(),
+        }
+    }
+}
+
+priv fn extract_list_meta(raw_json: str) -> marrow.core.ListMeta fails { Error } {
+    let c = std.json.Cursor.new(raw_json)
+    let p = c.to_pull() catch { err => fail Error.Decode { context: "list response", detail: err.format() } }
+    p.enter_object() catch { err => fail Error.Decode { context: "list response", detail: err.format() } }
+    let meta = marrow.core.ListMeta {}
+    while true {
+        let key_opt = p.next_field_key() catch { err => fail Error.Decode { context: "list response", detail: err.format() } }
+        let .Some(key) = key_opt else { break }
+        if std.json.key_eq(key, "metadata") {
+            let k = p.peek_kind() catch { err => fail Error.Decode { context: "list.metadata", detail: err.format() } }
+            if k is .Null {
+                p.read_null() catch { err => fail Error.Decode { context: "list.metadata", detail: err.format() } }
+            } else if k is .Object {
+                let decoded = p.decode<marrow.core.ListMeta>() catch {
+                    err => fail Error.Decode { context: "list.metadata", detail: err.format() }
+                }
+                meta = move decoded
+            } else {
+                fail Error.Decode {
+                    context: "list.metadata",
+                    detail: "expected JSON object or null for list metadata",
+                }
+            }
+        } else {
+            p.skip_value() catch { err => fail Error.Decode { context: "list response", detail: err.format() } }
+        }
+    }
+    meta
+}
+
+/// Discriminant for Kubernetes watch stream event frames.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum WatchEventKind {
+    /// Resource was created or synthesized during initial watch replay (`"ADDED"`).
+    Added,
+    /// Resource was updated (`"MODIFIED"`).
+    Modified,
+    /// Resource was removed (`"DELETED"`).
+    Deleted,
+    /// Periodic resourceVersion checkpoint (`"BOOKMARK"`).
+    Bookmark,
+    /// Apiserver watch error frame carrying a `metav1.Status` payload (`"ERROR"`).
+    Error,
+}
+
+/// Parses a Kubernetes watch event `"type"` wire string into a `WatchEventKind`.
+pub fn WatchEventKind.parse(s: str) -> Option<WatchEventKind> {
+    if s == "ADDED" { return .Some(.Added) }
+    if s == "MODIFIED" { return .Some(.Modified) }
+    if s == "DELETED" { return .Some(.Deleted) }
+    if s == "BOOKMARK" { return .Some(.Bookmark) }
+    if s == "ERROR" { return .Some(.Error) }
+    .None
+}
+
+/// Returns the Kubernetes wire string (`"ADDED"`, `"MODIFIED"`, `"DELETED"`, `"BOOKMARK"`, or
+/// `"ERROR"`) for `k`.
+pub fn WatchEventKind.as_str(k: WatchEventKind) -> str {
+    match k {
+        .Added => "ADDED"
+        .Modified => "MODIFIED"
+        .Deleted => "DELETED"
+        .Bookmark => "BOOKMARK"
+        .Error => "ERROR"
+    }
+}
+
+/// Raw JSON watch event delivered by `Api.watch_next` / `WatchHandle.next`.
+@derive(std.Eq, std.Show)
+pub struct RawWatchEvent {
+    /// Watch event kind (`Added`, `Modified`, `Deleted`, `Bookmark`, or `Error`).
+    pub kind: WatchEventKind,
+    /// Raw JSON text of the frame's `"object"` field.
+    pub object_json: str,
+    /// Extracted `metadata.resourceVersion` (empty when absent).
+    pub resource_version: str = "",
+}
+
+/// Constructs an `.Added` `RawWatchEvent`.
+pub fn RawWatchEvent.added(object_json: str, resource_version: str) -> RawWatchEvent {
+    RawWatchEvent {
+        kind: .Added,
+        object_json: object_json.clone(),
+        resource_version: resource_version.clone(),
+    }
+}
+
+/// Constructs a `.Modified` `RawWatchEvent`.
+pub fn RawWatchEvent.modified(object_json: str, resource_version: str) -> RawWatchEvent {
+    RawWatchEvent {
+        kind: .Modified,
+        object_json: object_json.clone(),
+        resource_version: resource_version.clone(),
+    }
+}
+
+/// Constructs a `.Deleted` `RawWatchEvent`.
+pub fn RawWatchEvent.deleted(object_json: str, resource_version: str) -> RawWatchEvent {
+    RawWatchEvent {
+        kind: .Deleted,
+        object_json: object_json.clone(),
+        resource_version: resource_version.clone(),
+    }
+}
+
+/// Constructs a `.Bookmark` `RawWatchEvent` carrying `resource_version`.
+pub fn RawWatchEvent.bookmark(resource_version: str) -> RawWatchEvent {
+    RawWatchEvent {
+        kind: .Bookmark,
+        object_json: "{\"metadata\":{\"resourceVersion\":\"$resource_version\"}}",
+        resource_version: resource_version.clone(),
+    }
+}
+
+/// Constructs an `.Error` `RawWatchEvent` carrying a raw `metav1.Status` JSON payload.
+pub fn RawWatchEvent.error_event(status_json: str) -> RawWatchEvent {
+    RawWatchEvent {
+        kind: .Error,
+        object_json: status_json.clone(),
+        resource_version: "",
+    }
+}
+
+/// Typed watch event decoded from a `RawWatchEvent`.
+@derive(std.Eq, std.Show)
+pub enum WatchEvent<T> {
+    /// Resource was added.
+    Added(T),
+    /// Resource was modified.
+    Modified(T),
+    /// Resource was deleted.
+    Deleted(T),
+    /// Resource version bookmark checkpoint (no full `T` object decoded).
+    Bookmark { resource_version: str },
+}
+
+/// Decodes `raw` into a typed `WatchEvent<T>`.
+///
+/// `.Bookmark` events do not require a valid full `T` payload; `.Error` events parse `object_json`
+/// as a `marrow.core.StatusError` and fail with `Error.Status`.
+pub fn decode_watch_event<T: std.Json>(raw: RawWatchEvent) -> WatchEvent<T> fails { Error } {
+    match raw.kind {
+        .Added => {
+            let obj = std.json.decode<T>(raw.object_json) catch {
+                err => fail Error.Decode { context: "watch ADDED object", detail: err.format() }
+            }
+            WatchEvent.Added(move obj)
+        }
+        .Modified => {
+            let obj = std.json.decode<T>(raw.object_json) catch {
+                err => fail Error.Decode { context: "watch MODIFIED object", detail: err.format() }
+            }
+            WatchEvent.Modified(move obj)
+        }
+        .Deleted => {
+            let obj = std.json.decode<T>(raw.object_json) catch {
+                err => fail Error.Decode { context: "watch DELETED object", detail: err.format() }
+            }
+            WatchEvent.Deleted(move obj)
+        }
+        .Bookmark => {
+            let rv = if !raw.resource_version.is_empty() {
+                raw.resource_version.clone()
+            } else {
+                let summary = marrow.core.extract_meta_summary(raw.object_json) catch {
+                    err => fail Error.Decode { context: "watch BOOKMARK metadata", detail: std.text.show(err) }
+                }
+                summary.resource_version
+            }
+            WatchEvent.Bookmark { resource_version: move rv }
+        }
+        .Error => {
+            let st = marrow.core.StatusError.from_k8s_status_json(raw.object_json) catch {
+                err => fail Error.Decode { context: "watch ERROR status", detail: std.text.show(err) }
+            }
+            fail Error.Status(move st)
+        }
+    }
+}
+
+/// Zero-allocation header index scanned from a single NDJSON watch frame line.
+@derive(std.Eq, std.Show)
+pub struct WatchFrameHeader {
+    /// Parsed event kind from top-level `"type"`.
+    pub kind: WatchEventKind,
+    /// Byte span of the raw JSON value in top-level `"object"`.
+    pub object_span: marrow.core.ByteSpan = marrow.core.ByteSpan {},
+    /// Byte span of `object.metadata.resourceVersion` (contents without quotes).
+    pub resource_version: marrow.core.ByteSpan = marrow.core.ByteSpan {},
+    /// Byte span of `object.metadata.name` (contents without quotes).
+    pub name: marrow.core.ByteSpan = marrow.core.ByteSpan {},
+    /// Byte span of `object.metadata.namespace` (contents without quotes).
+    pub ns: marrow.core.ByteSpan = marrow.core.ByteSpan {},
+}
+
+/// Borrows the raw `"object"` JSON bytes from `line` without allocating.
+pub fn WatchFrameHeader.object_bytes(h: WatchFrameHeader, line: [u8]) -> [u8] from { line } {
+    h.object_span.as_bytes(line)
+}
+
+/// Borrows the raw `"object"` JSON slice from `line` without allocating.
+pub fn WatchFrameHeader.object_view(h: WatchFrameHeader, line: str) -> view str from { line } {
+    h.object_span.as_str(line)
+}
+
+/// Borrows `object.metadata.resourceVersion` from `line` without allocating.
+pub fn WatchFrameHeader.resource_version_view(h: WatchFrameHeader, line: str) -> view str from { line } {
+    h.resource_version.as_str(line)
+}
+
+/// Borrows `object.metadata.name` from `line` without allocating.
+pub fn WatchFrameHeader.name_view(h: WatchFrameHeader, line: str) -> view str from { line } {
+    h.name.as_str(line)
+}
+
+/// Borrows `object.metadata.namespace` from `line` without allocating.
+pub fn WatchFrameHeader.ns_view(h: WatchFrameHeader, line: str) -> view str from { line } {
+    h.ns.as_str(line)
+}
+
+priv fn bytes_eq_str(slice: [u8], want: str) -> bool {
+    if slice.len != want.len() {
+        return false
+    }
+    for i in 0..slice.len {
+        if slice[i] != want.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_watch_kind_bytes(slice: [u8]) -> Option<WatchEventKind> {
+    if bytes_eq_str(slice, "ADDED") { return .Some(.Added) }
+    if bytes_eq_str(slice, "MODIFIED") { return .Some(.Modified) }
+    if bytes_eq_str(slice, "DELETED") { return .Some(.Deleted) }
+    if bytes_eq_str(slice, "BOOKMARK") { return .Some(.Bookmark) }
+    if bytes_eq_str(slice, "ERROR") { return .Some(.Error) }
+    .None
+}
+
+priv fn trim_trailing_ws(raw: [u8], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start {
+        let b = raw[e - 1]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            e -= 1
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn read_str_content_span(mut p: std.json.Pull, raw: [u8]) -> marrow.core.ByteSpan fails { Error } {
+    let k = p.peek_kind() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
+    if k is .Null {
+        p.read_null() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
+        return marrow.core.ByteSpan.empty()
+    }
+    if !(k is .Str) {
+        fail Error.Decode { context: "watch frame", detail: "expected JSON string or null" }
+    }
+    let start = std.json.skip_ws(raw, p.offset())
+    let slice = p.read_str_raw() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
+    marrow.core.ByteSpan { start: start + 1, end: start + 1 + slice.len }
+}
+
+/// Scans a single NDJSON Kubernetes watch frame line (`{"type":"...","object":{...}}`) using
+/// `std.json.Cursor` and returns byte spans for `"type"`, `"object"`, and key `object.metadata`
+/// fields with zero heap allocations on valid input.
+pub fn peek_watch_frame(line: [u8]) -> WatchFrameHeader fails { Error } {
+    let c = std.json.Cursor.new(line)
+    let p = c.to_pull() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
+    p.enter_object() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
+
+    let kind_opt: Option<WatchEventKind> = .None
+    let obj_span = marrow.core.ByteSpan.empty()
+    let rv_span = marrow.core.ByteSpan.empty()
+    let name_span = marrow.core.ByteSpan.empty()
+    let ns_span = marrow.core.ByteSpan.empty()
+
+    while true {
+        let key_opt = p.next_field_key() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
+        let .Some(key) = key_opt else { break }
+
+        if std.json.key_eq(key, "type") {
+            let k = p.peek_kind() catch { err => fail Error.Decode { context: "watch frame type", detail: err.format() } }
+            if !(k is .Str) {
+                fail Error.Decode { context: "watch frame type", detail: "expected string for watch frame 'type'" }
+            }
+            let raw_type = p.read_str_raw() catch { err => fail Error.Decode { context: "watch frame type", detail: err.format() } }
+            let .Some(parsed_kind) = parse_watch_kind_bytes(raw_type) else {
+                fail Error.Decode {
+                    context: "watch frame type",
+                    detail: "unrecognized watch event type (expected ADDED, MODIFIED, DELETED, BOOKMARK, or ERROR)",
+                }
+            }
+            kind_opt = .Some(parsed_kind)
+        } else if std.json.key_eq(key, "object") {
+            let obj_start = std.json.skip_ws(line, p.offset())
+            let okind = p.peek_kind() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
+            if okind is .Object {
+                p.enter_object() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
+                while true {
+                    let ok_opt = p.next_field_key() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
+                    let .Some(ok) = ok_opt else { break }
+                    if std.json.key_eq(ok, "metadata") {
+                        let mk = p.peek_kind() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
+                        if mk is .Null {
+                            p.read_null() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
+                        } else if mk is .Object {
+                            p.enter_object() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
+                            while true {
+                                let fk_opt = p.next_field_key() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
+                                let .Some(fk) = fk_opt else { break }
+                                if std.json.key_eq(fk, "resourceVersion") {
+                                    rv_span = read_str_content_span(mut p, line)?
+                                } else if std.json.key_eq(fk, "name") {
+                                    name_span = read_str_content_span(mut p, line)?
+                                } else if std.json.key_eq(fk, "namespace") {
+                                    ns_span = read_str_content_span(mut p, line)?
+                                } else {
+                                    p.skip_value() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
+                                }
+                            }
+                        } else {
+                            p.skip_value() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
+                        }
+                    } else {
+                        p.skip_value() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
+                    }
+                }
+                let obj_end = trim_trailing_ws(line, obj_start, p.offset())
+                obj_span = marrow.core.ByteSpan { start: obj_start, end: obj_end }
+            } else {
+                p.skip_value() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
+                let obj_end = trim_trailing_ws(line, obj_start, p.offset())
+                obj_span = marrow.core.ByteSpan { start: obj_start, end: obj_end }
+            }
+        } else {
+            p.skip_value() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
+        }
+    }
+
+    if !p.at_end() {
+        fail Error.Decode {
+            context: "watch frame",
+            detail: "unexpected trailing data after watch frame JSON object",
+        }
+    }
+
+    let .Some(kind) = kind_opt else {
+        fail Error.Decode {
+            context: "watch frame",
+            detail: "watch frame is missing required 'type' field",
+        }
+    }
+
+    if obj_span.is_empty() {
+        fail Error.Decode {
+            context: "watch frame",
+            detail: "watch frame is missing required 'object' field",
+        }
+    }
+
+    WatchFrameHeader {
+        kind: kind,
+        object_span: obj_span,
+        resource_version: rv_span,
+        name: name_span,
+        ns: ns_span,
+    }
+}

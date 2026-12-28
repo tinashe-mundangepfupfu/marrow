@@ -1,0 +1,322 @@
+namespace marrow.kube
+
+/// Errors raised by a `Transport` layer during HTTP or streaming watch I/O.
+@derive(std.Eq)
+pub enum TransportError {
+    /// Failed to establish a TCP or socket connection to the API server.
+    ConnectionFailed { detail: str },
+    /// An idle watch yielded to allow cancellation. Resume reading the same stream.
+    ReadPending,
+    /// The HTTP request or stream operation timed out.
+    Timeout { detail: str },
+    /// Failed to resolve the API server hostname.
+    DnsFailed { host: str, detail: str },
+    /// TLS handshake, certificate validation, or configuration failure.
+    TlsError { detail: str },
+    /// The configured authentication or TLS mode is not supported by this transport.
+    UnsupportedAuth { detail: str, hint: str },
+    /// The streaming HTTP response closed unexpectedly before EOF.
+    StreamClosed { detail: str },
+    /// The request URL or server base URL is malformed.
+    InvalidUrl { url: str, detail: str },
+    /// The server returned a malformed HTTP or framing protocol response.
+    ProtocolError { detail: str },
+    /// Underlying socket or I/O read/write failure.
+    IoFailed { detail: str },
+}
+
+/// Returns `true` when `e` is a transient transport failure safe to retry with backoff.
+pub fn TransportError.is_retryable(e: TransportError) -> bool {
+    match e {
+        .ConnectionFailed { .. } => true
+        .ReadPending => true
+        .Timeout { .. } => true
+        .DnsFailed { .. } => true
+        .StreamClosed { .. } => true
+        .TlsError { .. } => false
+        .UnsupportedAuth { .. } => false
+        .InvalidUrl { .. } => false
+        .ProtocolError { .. } => false
+        .IoFailed { .. } => true
+    }
+}
+
+impl std.Show for TransportError {
+    fn show(x: TransportError, mut s: str) {
+        match x {
+            .ConnectionFailed { detail } => {
+                s.push("transport connection failed: ")
+                s.push(detail)
+            }
+            .ReadPending => s.push("watch read pending")
+            .Timeout { detail } => {
+                s.push("transport timeout: ")
+                s.push(detail)
+            }
+            .DnsFailed { host, detail } => {
+                s.push("DNS lookup failed for '")
+                s.push(host)
+                s.push("': ")
+                s.push(detail)
+            }
+            .TlsError { detail } => {
+                s.push("TLS error: ")
+                s.push(detail)
+            }
+            .UnsupportedAuth { detail, hint } => {
+                s.push("unsupported auth/TLS mode: ")
+                s.push(detail)
+                if !hint.is_empty() {
+                    s.push(" — ")
+                    s.push(hint)
+                }
+            }
+            .StreamClosed { detail } => {
+                s.push("watch stream closed: ")
+                s.push(detail)
+            }
+            .InvalidUrl { url, detail } => {
+                s.push("invalid URL '")
+                s.push(url)
+                s.push("': ")
+                s.push(detail)
+            }
+            .ProtocolError { detail } => {
+                s.push("HTTP protocol error: ")
+                s.push(detail)
+            }
+            .IoFailed { detail } => {
+                s.push("transport I/O error: ")
+                s.push(detail)
+            }
+        }
+    }
+}
+
+/// Errors raised when parsing or loading Kubernetes cluster configuration (`kubeconfig` or
+/// in-cluster service account credentials).
+@derive(std.Eq)
+pub enum ConfigError {
+    /// Kubeconfig YAML failed to parse.
+    InvalidYaml { detail: str },
+    /// A required kubeconfig field is absent or has the wrong type.
+    MissingField { field: str, hint: str },
+    /// The selected context does not exist in `contexts`.
+    ContextNotFound { name: str, available: Vec<str> },
+    /// The cluster referenced by the selected context does not exist in `clusters`.
+    ClusterNotFound { name: str },
+    /// The user referenced by the selected context does not exist in `users`.
+    UserNotFound { name: str },
+    /// A base64-encoded certificate or key field could not be decoded.
+    InvalidBase64 { field: str, detail: str },
+    /// The configured cluster server URL is empty or malformed.
+    InvalidUrl { url: str, detail: str },
+    /// A host filesystem or environment error encountered while loading config.
+    IoMessage { detail: str },
+}
+
+impl std.Show for ConfigError {
+    fn show(x: ConfigError, mut s: str) {
+        match x {
+            .InvalidYaml { detail } => {
+                s.push("kubeconfig: invalid YAML: ")
+                s.push(detail)
+            }
+            .MissingField { field, hint } => {
+                s.push("kubeconfig: missing required field '")
+                s.push(field)
+                s.push("'")
+                if !hint.is_empty() {
+                    s.push(" — ")
+                    s.push(hint)
+                }
+            }
+            .ContextNotFound { name, available } => {
+                s.push("kubeconfig: context '")
+                s.push(name)
+                s.push("' not found")
+                if !available.is_empty() {
+                    s.push(" (available: ")
+                    for i in 0..available.len() {
+                        if i > 0 {
+                            s.push(", ")
+                        }
+                        s.push(available[i])
+                    }
+                    s.push(")")
+                }
+                s.push(" — pass an explicit context override or check current-context")
+            }
+            .ClusterNotFound { name } => {
+                s.push("kubeconfig: cluster '")
+                s.push(name)
+                s.push("' referenced by context was not found in clusters")
+            }
+            .UserNotFound { name } => {
+                s.push("kubeconfig: user '")
+                s.push(name)
+                s.push("' referenced by context was not found in users")
+            }
+            .InvalidBase64 { field, detail } => {
+                s.push("kubeconfig: invalid base64 in '")
+                s.push(field)
+                s.push("': ")
+                s.push(detail)
+            }
+            .InvalidUrl { url, detail } => {
+                s.push("kubeconfig: invalid server URL '")
+                s.push(url)
+                s.push("': ")
+                s.push(detail)
+            }
+            .IoMessage { detail } => {
+                s.push("kubeconfig: I/O error: ")
+                s.push(detail)
+            }
+        }
+    }
+}
+
+/// Primary structured error returned by `marrow.kube` API operations.
+@derive(std.Eq)
+pub enum Error {
+    /// Structured Kubernetes API server status error (`404`, `409`, `410`, `422`, `429`, `5xx`).
+    Status(marrow.core.StatusError),
+    /// Network, TLS, timeout, or stream failure from the underlying `Transport`.
+    Transport(TransportError),
+    /// JSON or UTF-8 decoding failure while parsing a response or watch frame.
+    Decode { context: str, detail: str },
+    /// Client-side invalid request parameters (for example empty name or missing `field_manager`).
+    InvalidRequest { message: str, hint: str },
+}
+
+/// Wraps a `marrow.core.StatusError` as a `marrow.kube.Error`.
+pub fn Error.from_status(err: marrow.core.StatusError) -> Error {
+    Error.Status(err.clone())
+}
+
+/// Wraps a `TransportError` as a `marrow.kube.Error`.
+pub fn Error.from_transport(err: TransportError) -> Error {
+    Error.Transport(err.clone())
+}
+
+/// Constructs an `Error.Decode` with context and detail strings.
+pub fn Error.decode(context: str, detail: str) -> Error {
+    Error.Decode { context: context.clone(), detail: detail.clone() }
+}
+
+/// Constructs an `Error.InvalidRequest` with a message and remediation hint.
+pub fn Error.invalid_request(message: str, hint: str) -> Error {
+    Error.InvalidRequest { message: message.clone(), hint: hint.clone() }
+}
+
+/// Borrows the inner `marrow.core.StatusError` when `e` is `Error.Status`.
+pub fn Error.status_error(e: Error) -> Option<view marrow.core.StatusError> from { e } {
+    match e {
+        .Status(s) => .Some(s)
+        _ => .None
+    }
+}
+
+/// Returns `true` when `e` is a `404 NotFound` API status error.
+pub fn Error.is_not_found(e: Error) -> bool {
+    match e {
+        .Status(s) => s.is_not_found()
+        _ => false
+    }
+}
+
+/// Returns `true` when `e` is a `409 AlreadyExists` API status error.
+pub fn Error.is_already_exists(e: Error) -> bool {
+    match e {
+        .Status(s) => s.is_already_exists()
+        _ => false
+    }
+}
+
+/// Returns `true` when `e` is a `409 Conflict` optimistic-concurrency API status error.
+pub fn Error.is_conflict(e: Error) -> bool {
+    match e {
+        .Status(s) => s.is_conflict()
+        _ => false
+    }
+}
+
+/// Returns `true` when `e` is a `410 Gone` or `Expired` API status error.
+pub fn Error.is_gone(e: Error) -> bool {
+    match e {
+        .Status(s) => s.is_gone()
+        _ => false
+    }
+}
+
+/// Returns `true` when `e` is a `422 Invalid` API status error.
+pub fn Error.is_invalid(e: Error) -> bool {
+    match e {
+        .Status(s) => s.is_invalid()
+        _ => false
+    }
+}
+
+/// Returns `true` when `e` is a `429 TooManyRequests` rate-limit API status error.
+pub fn Error.is_rate_limited(e: Error) -> bool {
+    match e {
+        .Status(s) => s.is_rate_limited()
+        _ => false
+    }
+}
+
+/// Returns `true` when `e` is a transient status or transport error safe to retry with backoff.
+pub fn Error.is_retryable(e: Error) -> bool {
+    match e {
+        .Status(s) => s.is_retryable()
+        .Transport(t) => t.is_retryable()
+        _ => false
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .Status(st) => {
+                std.text.push_u64(mut s, st.code.to_u64())
+                s.push(" ")
+                s.push(st.reason.as_str())
+                if st.resource is .Some(res) {
+                    s.push(" on ")
+                    s.push(res)
+                }
+                if !st.message.is_empty() {
+                    s.push(": ")
+                    s.push(st.message)
+                }
+                if st.retry_after_seconds is .Some(secs) {
+                    s.push(" (retry after ")
+                    std.text.push_u64(mut s, secs)
+                    s.push("s)")
+                }
+            }
+            .Transport(t) => {
+                std.Show.show(t, mut s)
+            }
+            .Decode { context, detail } => {
+                s.push("decode error")
+                if !context.is_empty() {
+                    s.push(" (")
+                    s.push(context)
+                    s.push(")")
+                }
+                s.push(": ")
+                s.push(detail)
+            }
+            .InvalidRequest { message, hint } => {
+                s.push("invalid request: ")
+                s.push(message)
+                if !hint.is_empty() {
+                    s.push(" — ")
+                    s.push(hint)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+namespace marrow.kube
+
+/// Returns the Marrow kube package version.
+pub fn version() -> str {
+    marrow.core.version()
+}

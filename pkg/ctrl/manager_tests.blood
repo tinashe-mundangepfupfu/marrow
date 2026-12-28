@@ -1,0 +1,372 @@
+namespace marrow.ctrl
+
+priv fn make_lease_cluster() -> marrow.kube.MemoryCluster {
+    marrow.kube.MemoryCluster.new()
+        .with_resource(
+            marrow.kube.Resource.gvr<Lease>(),
+            marrow.kube.ResourceOptions.namespaced(),
+        )
+        .with_resource(
+            marrow.kube.Resource.gvr<TestWidget>(),
+            marrow.kube.ResourceOptions.namespaced_with_status(),
+        )
+}
+
+test "Lease JSON camelCase round-trip and LeaseConfig.validate" {
+    let lease = Lease.new("kube-system", "marrow-leader")
+    lease.spec.holder_identity = .Some("pod-a")
+    lease.spec.lease_duration_seconds = .Some(15u64)
+    lease.spec.acquire_time = .Some("2026-05-01T10:00:00Z")
+    lease.spec.renew_time = .Some("2026-05-01T10:00:02Z")
+    lease.spec.lease_transitions = .Some(2u64)
+
+    let encoded = std.json.encode(lease)
+    assert encoded.contains("\"apiVersion\":\"coordination.k8s.io/v1\"")
+    assert encoded.contains("\"kind\":\"Lease\"")
+    assert encoded.contains("\"holderIdentity\":\"pod-a\"")
+    assert encoded.contains("\"leaseDurationSeconds\":15")
+    assert encoded.contains("\"acquireTime\":\"2026-05-01T10:00:00Z\"")
+    assert encoded.contains("\"renewTime\":\"2026-05-01T10:00:02Z\"")
+    assert encoded.contains("\"leaseTransitions\":2")
+
+    let decoded = std.json.decode<Lease>(encoded)?
+    assert decoded == lease
+
+    // Valid config passes
+    let ok_cfg = LeaseConfig.new("default", "lock", "holder-1")
+    ok_cfg.validate()?
+
+    // Empty ns / name / holder rejected
+    assert (try LeaseConfig.new("", "lock", "h").validate()).is_err()
+    assert (try LeaseConfig.new("default", "", "h").validate()).is_err()
+    assert (try LeaseConfig.new("default", "lock", "").validate()).is_err()
+
+    // Invalid timing inequalities rejected (must satisfy duration > deadline > retry > 0)
+    assert (try LeaseConfig.new("default", "lock", "h").with_timings(15, 10, 0).validate()).is_err()
+    assert (try LeaseConfig.new("default", "lock", "h").with_timings(15, 5, 5).validate()).is_err()
+    assert (try LeaseConfig.new("default", "lock", "h").with_timings(10, 10, 2).validate()).is_err()
+}
+
+test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflict, and release" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let cfg_a = LeaseConfig.new("default", "ctrl-lock", "pod-a").with_timings(10, 6, 2)
+        let cfg_b = LeaseConfig.new("default", "ctrl-lock", "pod-b").with_timings(10, 6, 2)
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            // 1-7. Full acquire, contention, renew, expiry takeover, invalidation, and release
+            {
+                let opt_a = LeaseGuard.try_acquire(cfg_a, 100u64)?
+                let .Some(guard_a) = move opt_a else { assert false; return }
+
+                // 1. Pod A acquires on empty cluster at t = 100s
+                let rv1 = ""
+                let rv2 = ""
+                {
+                    defer LeaseGuard.release(move guard_a)
+                    assert guard_a.holder() == "pod-a"
+                    assert guard_a.transitions() == 0
+                    assert guard_a.is_valid()
+                    rv1 = "${guard_a.resource_version()}"
+                    assert !rv1.is_empty()
+
+                    // 2. Pod B is blocked while unexpired (t = 105s < 100 + 10)
+                    let opt_b_blocked = LeaseGuard.try_acquire(cfg_b, 105u64)?
+                    let b_blocked_none = opt_b_blocked is .None
+                    if move opt_b_blocked is .Some(gb) {
+                        LeaseGuard.release(move gb)
+                    }
+                    assert b_blocked_none
+
+                    // 3. Pod A renews at t = 104s -> RV advances
+                    assert guard_a.renew(104u64)?
+                    rv2 = "${guard_a.resource_version()}"
+                    assert rv2 != rv1
+                    assert guard_a.is_valid()
+
+                    // 4. Still blocked at t = 113s (< 104 + 10)
+                    let opt_b_still = LeaseGuard.try_acquire(cfg_b, 113u64)?
+                    let b_still_none = opt_b_still is .None
+                    if move opt_b_still is .Some(gb) {
+                        LeaseGuard.release(move gb)
+                    }
+                    assert b_still_none
+
+                    // 5. After expiry (t = 114s >= 104 + 10), Pod B takes over and transitions increments!
+                    let opt_b = LeaseGuard.try_acquire(cfg_b, 114u64)?
+                    let .Some(guard_b) = move opt_b else { assert false; return }
+                    defer LeaseGuard.release(move guard_b)
+                    assert guard_b.holder() == "pod-b"
+                    assert guard_b.transitions() == 1
+                    assert guard_b.is_valid()
+
+                    // 6. Pod A's next renew detects external takeover -> returns false & marks invalid!
+                    let a_renewed = guard_a.renew(115u64)?
+                    assert !a_renewed
+                    assert !guard_a.is_valid()
+                }
+                // Releasing invalid guard_a did NOT disturb Pod B's lease, and then releasing
+                // valid guard_b cleared holder_identity so Pod A can acquire immediately!
+                let stored_released = marrow.kube.get<Lease>("default", "ctrl-lock")?
+                assert stored_released.spec.holder_identity is .None
+            }
+
+            let opt_a2 = LeaseGuard.try_acquire(cfg_a, 116u64)?
+            let .Some(guard_a2) = move opt_a2 else { assert false; return }
+            defer LeaseGuard.release(move guard_a2)
+            assert guard_a2.holder() == "pod-a"
+        }
+
+        // 8. Injected 409 Conflict on update makes renew return false and invalidates guard
+        let conflict_on_update = marrow.kube.FaultPlan.new().on_op(.Update, 1, .Conflict409)
+        let cfg_c = LeaseConfig.new("default", "conflict-lock", "pod-c").with_timings(10, 6, 2)
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            marrow.kube.Api.Faults(conflict_on_update),
+        } {
+            let opt_c = LeaseGuard.try_acquire(cfg_c, 200u64)?
+            let .Some(guard_c) = move opt_c else { assert false; return }
+            defer LeaseGuard.release(move guard_c)
+            assert guard_c.is_valid()
+            let ok_renew = guard_c.renew(202u64)?
+            assert !ok_renew
+            assert !guard_c.is_valid()
+        }
+    }
+}
+
+test "AC-310 run_managed lease-loss fencing joins inner worker BEFORE returning LeaseLost" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+        if !vm_virtual_clock {
+            return
+        }
+
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let probes = ProbeRegistry.new()
+        defer ProbeRegistry.close(move probes)
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let cancel_tok = cancel_src.token()
+
+        let lease_cfg = LeaseConfig.new("default", "fenced-lock", "leader-1")
+            .with_timings(6, 4, 1)
+        let mgr_cfg = ManagerConfig.new("fenced-mgr").with_leader_election(lease_cfg)
+
+        // Inject 409 Conflict on the 1st lease renew (Update) so leader loses lease cleanly!
+        let faults = marrow.kube.FaultPlan.new().on_op(.Update, 1, .Conflict409)
+
+        let heartbeats = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move heartbeats)
+        let worker_joined = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move worker_joined)
+        let leader_ready_during_work = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move leader_ready_during_work)
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            marrow.kube.Api.Faults(faults),
+        } {
+            let outcome = run_managed(mgr_cfg, probes, cancel_tok) { w_cancel =>
+                leader_ready_during_work.with { a =>
+                    a.store(probes.check_ready().healthy, std.sync.Ordering.SeqCst)
+                }
+                scope {
+                    let worker = fork {
+                        let hb = heartbeats.share()
+                        defer std.sync.Shared.release_atomic(move hb)
+                        let joined = worker_joined.share()
+                        defer std.sync.Shared.release_atomic(move joined)
+                        while !w_cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+                            let _ = hb.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+                            if w_cancel.wait_timeout(200_000_000u64) {
+                                break
+                            }
+                        }
+                        joined.with { a => a.store(true, std.sync.Ordering.SeqCst) }
+                    }
+                    worker.join_ok()
+                }
+            }?
+
+            // CRITICAL FENCING ASSERTIONS:
+            assert outcome == ManagerOutcome.LeaseLost
+            assert leader_ready_during_work.with { a => a.load(std.sync.Ordering.SeqCst) }
+            assert heartbeats.with { a => a.load(std.sync.Ordering.SeqCst) } >= 1
+            assert worker_joined.with { a => a.load(std.sync.Ordering.SeqCst) }
+            // Leader readiness probe must be false once lease is lost
+            assert !probes.check_ready().healthy
+            assert probes.check_live().healthy
+        }
+    }
+}
+
+test "AC-311 run_managed graceful shutdown cancels workers, joins cleanly, and releases lease" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+        if !vm_virtual_clock {
+            return
+        }
+
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let probes = ProbeRegistry.new()
+        defer ProbeRegistry.close(move probes)
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let cancel_tok = cancel_src.token()
+
+        let lease_cfg = LeaseConfig.new("default", "shutdown-lock", "leader-a")
+            .with_timings(10, 6, 2)
+        let mgr_cfg = ManagerConfig.new("shutdown-mgr").with_leader_election(lease_cfg)
+
+        let worker_started = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move worker_started)
+        let worker_stopped = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move worker_stopped)
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            scope {
+                let stopper = fork {
+                    let cs = cancel_src.share()
+                    defer cs.close()
+                    let _ = try std.tasks.sleep(std.time.millis(500))
+                    cs.cancel()
+                }
+
+                let out_res = try run_managed(mgr_cfg, probes, cancel_tok) { w_cancel =>
+                    worker_started.with { a => a.store(true, std.sync.Ordering.SeqCst) }
+                    while !w_cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+                        if w_cancel.wait_timeout(50_000_000u64) {
+                            break
+                        }
+                    }
+                    worker_stopped.with { a => a.store(true, std.sync.Ordering.SeqCst) }
+                }
+
+                stopper.join_ok()
+                let outcome = out_res?
+
+                assert outcome == ManagerOutcome.Stopped
+                assert worker_started.with { a => a.load(std.sync.Ordering.SeqCst) }
+                assert worker_stopped.with { a => a.load(std.sync.Ordering.SeqCst) }
+                assert !probes.check_ready().healthy
+
+                // Lease holder_identity was cleared on release!
+                let lease = marrow.kube.get<Lease>("default", "shutdown-lock")?
+                assert lease.spec.holder_identity is .None
+            }
+        }
+    }
+}
+
+test "run_managed without leader election runs workload and returns Stopped" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let probes1 = ProbeRegistry.new()
+        defer ProbeRegistry.close(move probes1)
+        let c1 = std.tasks.CancelSource.new()
+        defer c1.close()
+        let ran = false
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let out = run_managed(ManagerConfig.new("no-le"), probes1, c1.token()) { _tok =>
+                ran = true
+            }?
+            assert out == ManagerOutcome.Stopped
+            assert ran
+            assert probes1.check_live().healthy
+        }
+    }
+}
+
+test "run_controller coordinates Informer, Controller workers, and LeaseGuard" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let probe0 = std.sys.Clock.now()
+        std.tasks.sleep(std.time.nanos(1))?
+        let vm_virtual_clock = std.sys.Clock.now() > probe0
+        if !vm_virtual_clock {
+            return
+        }
+
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        let w = make_widget("default", "managed-w", "nginx:1", 1)
+        w.spec.replicas = 2
+        let _ = cluster.seed<TestWidget>("default", w)?
+
+        let events = MemoryEvents.new()
+        defer MemoryEvents.close(move events)
+        let metrics = MetricsRegistry.new()
+        defer MetricsRegistry.close(move metrics)
+        let probes2 = ProbeRegistry.new()
+        defer ProbeRegistry.close(move probes2)
+
+        let hstate = widget_handler_state_new(.None, true, false)
+        defer widget_handler_state_close(move hstate)
+
+        let ctrl_cfg = ControllerConfig.new("managed-widget-ctrl")
+            .with_concurrency(1)
+            .with_queue_config(RateLimiterConfig.fast_for_tests())
+        let ctrl = Controller.new<TestWidget>(ctrl_cfg).with_metrics(metrics)
+        defer Controller.close(move ctrl)
+
+        let q_handle = ctrl.queue()
+        defer WorkQueue.close(move q_handle)
+
+        let store = Store.new<TestWidget>()
+        let inf = Informer.new<TestWidget>(
+            ReflectorConfig.new().with_ns("default"),
+            move store,
+        ).with_queue(q_handle, Predicate.always<TestWidget>())
+
+        let lease_cfg = LeaseConfig.new("default", "ctrl-e2e-lock", "ctrl-pod-1")
+            .with_timings(10, 6, 2)
+        let mgr_cfg = ManagerConfig.new("e2e-mgr").with_leader_election(lease_cfg)
+
+        let c2 = std.tasks.CancelSource.new()
+        defer c2.close()
+        let c2_tok = c2.token()
+
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            EventRecorder.Memory(events),
+            WidgetReconcileHandler(hstate),
+        } {
+            defer Informer.close(move inf)
+            scope {
+                let stopper = fork {
+                    let cs = c2.share()
+                    defer cs.close()
+                    let _ = try std.tasks.sleep(std.time.millis(150))
+                    cs.cancel()
+                }
+                let out_res = try run_controller<TestWidget>(mgr_cfg, probes2, c2_tok, inf, ctrl)
+                stopper.join_ok()
+                let outcome = out_res?
+                assert outcome == ManagerOutcome.Stopped
+            }
+
+            let updated = marrow.kube.get<TestWidget>("default", "managed-w")?
+            assert updated.status.ready_replicas == 2
+            assert updated.status.observed_generation == updated.metadata.generation
+            assert metrics.reconcile_count("managed-widget-ctrl", "ok") >= 1
+        }
+    }
+}

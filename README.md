@@ -1,0 +1,163 @@
+<div align="center">
+
+<img src="docs/assets/marrow.svg" alt="Marrow" width="100%">
+
+**Build Kubernetes operators in [Blood](https://github.com/anomalyco/blood). Test their behavior before they touch a cluster.**
+
+[Quickstart](#quickstart) · [Verification](#verify-a-reconciler) · [Live operator](#run-the-cronjob-manager) · [Benchmarks](#benchmarks) · [Packages](#packages) · [Docs](#documentation)
+
+</div>
+
+Marrow lets you run the same reconciler against an in-memory Kubernetes API and a live cluster. In a test, you can advance the clock, inject a write conflict, and check that a retry creates exactly one Job.
+
+> [!WARNING]
+> Marrow is pre-alpha and targets Blood `0.0.23`. Blood’s built-in TLS is unaudited. Keep `BloodHttp` for development. The optional libcurl driver supports outbound mTLS. It does not handle inbound webhook TLS. [Read the transport limitations](docs/REQUIREMENTS.md#63-blood-pre-10-debt-register).
+
+## Quickstart
+
+### Prerequisites
+- [Blood `0.0.23`](https://github.com/anomalyco/blood/releases) (`blood --version`)
+- Clang 16+ and libcurl development headers (on Ubuntu, install `clang libcurl4-openssl-dev`)
+- Python 3 and the OpenSSL command-line tools for the loopback mTLS tests (on Ubuntu, install `python3 openssl`)
+
+### Build the CLI
+
+```sh
+# Restore locked dependencies on a fresh checkout
+blood pkg fetch
+
+blood build marrow.cli.main -o ./marrow
+./marrow doctor
+
+# Run the CronJob example with a simulated clock
+./marrow verify --target examples/cronjob
+```
+
+<details>
+<summary>Run the full workspace checks and all eight deterministic VM suites</summary>
+
+```sh
+# Type-check, lint, and run tests across all 14 workspace packages
+blood check
+blood lint
+blood test
+
+# Run deterministic virtual-time fiber tests (zero real sleeps)
+blood test --engine vm pkg/core
+blood test --engine vm pkg/schema
+blood test --engine vm pkg/kube
+blood test --engine vm pkg/cron
+blood test --engine vm pkg/ctrl
+blood test --engine vm pkg/verify
+blood test --engine vm pkg/webhook
+blood test --engine vm examples/cronjob
+```
+
+</details>
+
+### Scaffold an operator
+
+Run these commands from the repository root in Bash or Zsh. The generated workspace uses local copies of six Marrow packages.
+
+```sh
+./marrow init --domain example.io --name my-operator --dir ./my-operator
+./marrow create api --group batch --version v1 --kind CronJob --dir ./my-operator
+./marrow create webhook --group batch --version v1 --kind CronJob --defaulting --validating --dir ./my-operator
+./marrow gen manifests --dir ./my-operator
+./marrow gen manifests --dir ./my-operator --check
+
+# Add the framework packages and resolve their Blood dependencies
+mkdir -p my-operator/vendor
+cp -R pkg/{core,schema,kube,ctrl,verify,webhook} my-operator/vendor/
+cp LICENSE my-operator/vendor/
+(cd my-operator && blood pkg lock)
+./marrow doctor --dir ./my-operator
+```
+
+The generated manager prints a startup message and exits. Its README covers building and packaging. For a working controller, see the [CronJob manager](examples/cronjob_manager/main.blood).
+
+## Verify a reconciler
+
+The [CronJob test](examples/cronjob/cronjob_tests.blood) runs the controller through five minutes of virtual time after injected faults stop. Here is a shorter version with a single schedule.
+
+```blood
+test "CronJobReconciler checks all five invariants" {
+    let initial = std.json.encode(CronJob.new("default", "demo", "*/5 * * * *"))
+    let spec = marrow.verify.ModelSpec.new(
+        "cronjob-controller",
+        marrow.kube.Resource.gvr<CronJob>(),
+        marrow.core.NamespacedName.new("default", "demo"),
+        initial,
+    ).with_child_gvr(marrow.kube.Resource.gvr<Job>())
+
+    let cfg = marrow.verify.Config.quick()
+        .with_trials(10u64)
+        .with_max_steps(8u64)
+        .with_periodic_horizon(std.time.seconds(300))
+        .with_invariants(marrow.verify.InvariantSuite.all())
+
+    provide { marrow.verify.Runtime, CronJobReconciler } {
+        marrow.verify.verify_model<CronJob>(spec, cfg).assert_proved()
+    }
+}
+```
+
+The [verification harness](pkg/verify) checks idempotency, convergence, finalizer termination, orphaned children and conflict safety within the configured bounds. When a check fails, it shrinks the sequence of events and returns a replay token (`mv1_…`).
+
+## Run the CronJob manager
+
+Build the manager and use a kubeconfig whose current context targets the intended cluster. The operator requires its CRD and RBAC permissions and can create Jobs.
+
+```sh
+blood build examples.cronjob.manager.main -o /tmp/marrow-cronjob-manager
+/tmp/marrow-cronjob-manager --ffi-tls --ns default
+```
+
+The manager defaults to `BloodHttp`. The `--ffi-tls` flag selects libcurl and requires HTTPS. Omit `--server` to retain kubeconfig credentials and CA settings. The manager requests 60-second watches. Idle reads yield every second so the informer can check cancellation without reopening a watch. The native driver times out after 90 seconds without data.
+
+Active CronJobs requeue at their next scheduled UTC tick. Suspended CronJobs wait for changes. Periodic resync is off by default. Use `--resync-secs 2` to opt into the previous two-second resync. The metrics endpoint exposes reconcile and API duration histograms, memory, threads, open descriptors and cumulative process CPU seconds.
+
+## Benchmarks
+
+The [v0.2 benchmark](docs/benchmark-report-v0.2.html) ran 50 CronJobs on a local `kind` cluster. Marrow and Go passed all nine functional checks over direct mTLS. Marrow used less memory in steady state, while Go brought the 50 CronJobs to Ready sooner.
+
+| Measurement | Marrow v0.2 | Go | Marrow v0.1 |
+|:--|--:|--:|--:|
+| Steady memory | **14.95 MiB** | 48.58 MiB | 8.25 MiB |
+| Time to 50 ready | **512.90 ms** | 307.90 ms | 2,738.60 ms |
+| Mean reconcile time | **5.07 ms** | 1.11 ms | 12.30 ms |
+
+The v0.1 column is a historical baseline. The v0.2 run recorded **202 API requests** across the workload, including two initial lists and four watch opens. Neither Marrow v0.2 nor Go wrote to the API during the 20-second quiet window.
+
+[Raw measurements](docs/benchmark-v0.2.json) · [Test conditions and limitations](docs/REQUIREMENTS.md#64-v02-implementation-and-acceptance) · [Original v0.1 report](docs/benchmark-report.html)
+
+## Packages
+
+Eight packages declare `caps: []`. They isolate the domain logic from the six host adapters and binaries that provide network, filesystem and process access.
+
+| Capability-free packages | What they do |
+|---|---|
+| [Core](pkg/core) · [Schema](pkg/schema) | Define Kubernetes metadata, conditions, OpenAPI schemas, CRDs and RBAC. |
+| [Kubernetes API](pkg/kube) | Supply typed resources, in-memory and live APIs, scripted transport and fault injection. |
+| [Controller](pkg/ctrl) | Manage queues, informer caches, rate limits, retries, status patches, finalizers and leader election. |
+| [Verification](pkg/verify) · [Webhooks](pkg/webhook) | Check reconciler invariants and validate admission requests against the same schema used for the CRD. |
+| [Cron](pkg/cron) · [CronJob example](examples/cronjob) | Parse schedules without heap allocations and implement concurrency policies and job history limits. |
+
+| Host adapters and binaries | What they do |
+|---|---|
+| [HTTP](pkg/kube_http) · [Native TLS](pkg/kube_ffitls) | Discover cluster settings and stream watches over Blood HTTP or libcurl. |
+| [Operator runtime](pkg/ctrl_http) · [Webhook server](pkg/webhook_http) | Serve health probes, Prometheus metrics and webhook routes. |
+| [Marrow CLI](cmd/marrow) · [CronJob manager](examples/cronjob_manager) | Scaffold projects, check manifest drift, run verification and start the reference operator. |
+
+## Documentation
+
+- [`PLAN.md`](PLAN.md) — Architecture vision and 6-phase roadmap
+- [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) — Product Requirements, DX Charter, Toolchain Evolution Policy, and Blood Pre-1.0 Debt Register
+- [`docs/PHASE2_REQUIREMENTS.md`](docs/PHASE2_REQUIREMENTS.md) · [`docs/PHASE3_REQUIREMENTS.md`](docs/PHASE3_REQUIREMENTS.md) · [`docs/PHASE4_6_REQUIREMENTS.md`](docs/PHASE4_6_REQUIREMENTS.md) — Detailed phase specs and acceptance criteria
+- [`docs/UPGRADING_BLOOD.md`](docs/UPGRADING_BLOOD.md) — Repeatable Blood toolchain upgrade playbook
+- [Blood upstream feedback](docs/BLOOD_UPSTREAM_FEEDBACK.md) — Reproductions, submitted issues and version checks
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Development workflow, invariants, and PR checklist
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

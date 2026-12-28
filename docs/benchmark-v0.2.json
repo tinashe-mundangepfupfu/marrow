@@ -1,0 +1,1607 @@
+{
+  "commit": "444ada1",
+  "date": "2026-12-28",
+  "v02": {
+    "cluster": "kind-marrow-bench",
+    "transport": "direct kind mTLS for both",
+    "binary_bytes": {
+      "marrow": 4086563,
+      "go": 46108146
+    },
+    "functional": {
+      "BM-FUNC-01": {
+        "pass": true,
+        "details": {
+          "invalid_enum": {
+            "rejected": true,
+            "error_excerpt": [
+              "The CronJob \"bad-enum\" is invalid: spec.concurrencyPolicy: Unsupported value: \"Bogus\": supported values: \"Allow\", \"Forbid\", \"Replace\""
+            ]
+          },
+          "negative_history": {
+            "rejected": true,
+            "error_excerpt": [
+              "The CronJob \"bad-hist\" is invalid: spec.successfulJobsHistoryLimit: Invalid value: -1: spec.successfulJobsHistoryLimit in body should be greater than or equal to 0"
+            ]
+          },
+          "missing_schedule": {
+            "rejected": true,
+            "error_excerpt": [
+              "The CronJob \"bad-sched\" is invalid: spec.schedule: Required value"
+            ]
+          },
+          "valid_accepted": true
+        }
+      },
+      "BM-FUNC-02": {
+        "pass": true,
+        "marrow_probes": {
+          "healthz": 200,
+          "readyz": 200,
+          "metrics": 200
+        },
+        "go_probes": {
+          "healthz": 200,
+          "readyz": 200,
+          "metrics": 200
+        },
+        "prometheus_targets": {
+          "go-cronjob": "up",
+          "marrow-cronjob": "up",
+          "process-rss": "up"
+        }
+      },
+      "BM-FUNC-06": {
+        "pass": true,
+        "marrow_retained": [
+          "cj-hist-done-2",
+          "cj-hist-done-3"
+        ],
+        "go_retained": [
+          "cj-hist-done-2",
+          "cj-hist-done-3"
+        ]
+      },
+      "BM-FUNC-07": {
+        "pass": true,
+        "marrow_suspended_reason": "Suspended",
+        "go_suspended_reason": "Suspended",
+        "marrow_initial_gen_after_finalizer": 1,
+        "go_initial_gen_after_finalizer": 2
+      },
+      "BM-FUNC-03": {
+        "pass": true,
+        "details": {
+          "marrow": {
+            "allow_jobs": [
+              "cj-allow-1798448760"
+            ],
+            "allow_finalizer": true,
+            "allow_owner_ref": true,
+            "allow_scheduled_annotation": true,
+            "allow_last_schedule": "2026-12-28T09:06:00Z",
+            "forbid_jobs": [
+              "cj-forbid-seed-active"
+            ],
+            "replace_jobs": [
+              "cj-replace-1798448760"
+            ]
+          },
+          "go": {
+            "allow_jobs": [
+              "cj-allow-1798448760"
+            ],
+            "allow_finalizer": true,
+            "allow_owner_ref": true,
+            "allow_scheduled_annotation": true,
+            "allow_last_schedule": "2026-12-28T09:06:00Z",
+            "forbid_jobs": [
+              "cj-forbid-seed-active"
+            ],
+            "replace_jobs": [
+              "cj-replace-1798448760"
+            ]
+          }
+        }
+      },
+      "BM-FUNC-05": {
+        "pass": true,
+        "details": {
+          "marrow": {
+            "allow_jobs": [
+              "cj-allow-1798448760"
+            ],
+            "allow_finalizer": true,
+            "allow_owner_ref": true,
+            "allow_scheduled_annotation": true,
+            "allow_last_schedule": "2026-12-28T09:06:00Z",
+            "forbid_jobs": [
+              "cj-forbid-seed-active"
+            ],
+            "replace_jobs": [
+              "cj-replace-1798448760"
+            ]
+          },
+          "go": {
+            "allow_jobs": [
+              "cj-allow-1798448760"
+            ],
+            "allow_finalizer": true,
+            "allow_owner_ref": true,
+            "allow_scheduled_annotation": true,
+            "allow_last_schedule": "2026-12-28T09:06:00Z",
+            "forbid_jobs": [
+              "cj-forbid-seed-active"
+            ],
+            "replace_jobs": [
+              "cj-replace-1798448760"
+            ]
+          }
+        }
+      },
+      "BM-FUNC-08": {
+        "pass": true,
+        "marrow_drain_ms": 93.4,
+        "go_drain_ms": 100.3,
+        "marrow_orphaned_jobs": 0,
+        "go_orphaned_jobs": 0
+      },
+      "BM-FUNC-04": {
+        "pass": true,
+        "window_secs": 20,
+        "marrow_mutating_writes_delta": 0,
+        "marrow_reconciles_in_window": 0,
+        "go_mutating_writes_delta": 0,
+        "go_reconciles_in_window": 50
+      },
+      "BM-FUNC-09": {
+        "pass": true,
+        "n_crs": 50,
+        "marrow_burst_converge_ms": 512.9,
+        "go_burst_converge_ms": 307.9,
+        "marrow_bulk_delete_ms": 258.9,
+        "go_bulk_delete_ms": 228.5
+      }
+    },
+    "runtime_kpis": {
+      "startup_ms": {
+        "marrow_runs": [
+          54.97,
+          50.36,
+          45.63
+        ],
+        "marrow_median_ms": 50.36,
+        "go_runs": [
+          1019.97,
+          27.19,
+          24.49
+        ],
+        "go_median_ms": 27.19
+      },
+      "idle": {
+        "marrow": {
+          "rss_mib": 12.61,
+          "rss_bytes": 13221888,
+          "vsz_mib": 425330.06,
+          "cpu_pct": 0.0,
+          "threads": 13,
+          "open_fds": 17
+        },
+        "go": {
+          "rss_mib": 36.48,
+          "rss_bytes": 38256640,
+          "vsz_mib": 426475.03,
+          "cpu_pct": 0.3,
+          "threads": 15,
+          "open_fds": 13
+        }
+      },
+      "burst": {
+        "marrow": {
+          "rss_mib": 14.92,
+          "rss_bytes": 15646720,
+          "vsz_mib": 425372.0,
+          "cpu_pct": 51.5,
+          "threads": 17,
+          "open_fds": 17
+        },
+        "go": {
+          "rss_mib": 46.33,
+          "rss_bytes": 48578560,
+          "vsz_mib": 426500.06,
+          "cpu_pct": 12.6,
+          "threads": 18,
+          "open_fds": 13
+        },
+        "marrow_metrics": {
+          "reconcile_total": 151,
+          "reconcile_errors": 0,
+          "avg_reconcile_ms": 6.298,
+          "workqueue_depth": 5,
+          "api_mutating_total": 146,
+          "api_requests_total": 150
+        },
+        "go_metrics": {
+          "reconcile_total": 306,
+          "reconcile_errors": 3,
+          "avg_reconcile_ms": 1.228,
+          "workqueue_depth": 0,
+          "api_mutating_total": 150,
+          "api_requests_total": 155,
+          "go_goroutines": 63,
+          "go_heap_alloc_mib": 6.31
+        }
+      },
+      "steady_state": {
+        "marrow": {
+          "rss_mib": 14.95,
+          "rss_bytes": 15679488,
+          "vsz_mib": 425372.0,
+          "cpu_pct": 0.0,
+          "threads": 17,
+          "open_fds": 17
+        },
+        "go": {
+          "rss_mib": 48.58,
+          "rss_bytes": 50937856,
+          "vsz_mib": 426500.08,
+          "cpu_pct": 0.3,
+          "threads": 18,
+          "open_fds": 13
+        }
+      },
+      "post_delete_cooldown": {
+        "marrow": {
+          "rss_mib": 15.05,
+          "rss_bytes": 15777792,
+          "vsz_mib": 425372.0,
+          "cpu_pct": 0.1,
+          "threads": 17,
+          "open_fds": 17
+        },
+        "go": {
+          "rss_mib": 49.36,
+          "rss_bytes": 51757056,
+          "vsz_mib": 426500.09,
+          "cpu_pct": 0.0,
+          "threads": 18,
+          "open_fds": 13
+        },
+        "marrow_metrics": {
+          "reconcile_total": 251,
+          "reconcile_errors": 0,
+          "avg_reconcile_ms": 5.068,
+          "workqueue_depth": 0,
+          "api_mutating_total": 196,
+          "api_requests_total": 202
+        },
+        "go_metrics": {
+          "reconcile_total": 461,
+          "reconcile_errors": 3,
+          "avg_reconcile_ms": 1.107,
+          "workqueue_depth": 0,
+          "api_mutating_total": 200,
+          "api_requests_total": 205,
+          "go_goroutines": 63,
+          "go_heap_alloc_mib": 9.29
+        }
+      },
+      "peak_rss_mib": {
+        "marrow": 15.05,
+        "go": 49.38
+      }
+    },
+    "steady_cpu_samples_pct": [
+      0.0,
+      1.2,
+      0.0,
+      0.8,
+      0.0,
+      0.7,
+      0.0,
+      0.3,
+      0.0,
+      0.1,
+      0.0,
+      0.1,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.1,
+      0.0,
+      0.7
+    ],
+    "window": [
+      {
+        "reconcile_total": 151,
+        "reconcile_errors": 0,
+        "avg_reconcile_ms": 6.298,
+        "workqueue_depth": 5,
+        "api_mutating_total": 146,
+        "api_requests_total": 150
+      },
+      {
+        "reconcile_total": 151,
+        "reconcile_errors": 0,
+        "avg_reconcile_ms": 6.298,
+        "workqueue_depth": 5,
+        "api_mutating_total": 146,
+        "api_requests_total": 152
+      },
+      {
+        "reconcile_total": 311,
+        "reconcile_errors": 3,
+        "avg_reconcile_ms": 1.21,
+        "workqueue_depth": 0,
+        "api_mutating_total": 150,
+        "api_requests_total": 155,
+        "go_goroutines": 63,
+        "go_heap_alloc_mib": 6.26
+      },
+      {
+        "reconcile_total": 361,
+        "reconcile_errors": 3,
+        "avg_reconcile_ms": 1.057,
+        "workqueue_depth": 0,
+        "api_mutating_total": 150,
+        "api_requests_total": 155,
+        "go_goroutines": 64,
+        "go_heap_alloc_mib": 11.07
+      }
+    ]
+  },
+  "cache_control": {
+    "cached": {
+      "get": 0,
+      "list": 0.0,
+      "watch": 0.0,
+      "reconciles": 50.0
+    },
+    "uncached": {
+      "get": 50.0,
+      "list": 50.0,
+      "watch": 0.0,
+      "reconciles": 50.0
+    }
+  },
+  "v01": {
+    "cluster": "kind-marrow-bench",
+    "transport": "kubectl proxy (http://127.0.0.1:8001) \u2014 identical for both operators (BM-FAIR-01)",
+    "phase_a_static": {
+      "marrow_binary_bytes_unstripped": 3668387,
+      "marrow_binary_bytes_stripped": 3668403,
+      "go_binary_bytes_unstripped": 46108146,
+      "go_binary_bytes_stripped": 31194642,
+      "marrow_warm_build_ms": 599.1,
+      "go_warm_build_ms": 4484.1,
+      "marrow_native_test_ms": 2799.4,
+      "marrow_vm_test_ms": 2104.4,
+      "go_test_ms": 2875.7,
+      "marrow_external_deps": 8,
+      "go_external_deps": 156,
+      "marrow_loc_prod": 1868,
+      "marrow_loc_prod_cron_parser": 449,
+      "marrow_loc_generated": 0,
+      "marrow_loc_markers": 0,
+      "marrow_loc_tests": 594,
+      "go_loc_prod": 970,
+      "go_loc_generated": 139,
+      "go_loc_markers": 30,
+      "go_loc_tests": 561,
+      "marrow_doctor_pass": true
+    },
+    "functional": {
+      "BM-FUNC-01": {
+        "pass": true,
+        "details": {
+          "invalid_enum": {
+            "rejected": true,
+            "error_excerpt": [
+              "The CronJob \"bad-enum\" is invalid: spec.concurrencyPolicy: Unsupported value: \"Bogus\": supported values: \"Allow\", \"Forbid\", \"Replace\""
+            ]
+          },
+          "negative_history": {
+            "rejected": true,
+            "error_excerpt": [
+              "The CronJob \"bad-hist\" is invalid: spec.successfulJobsHistoryLimit: Invalid value: -1: spec.successfulJobsHistoryLimit in body should be greater than or equal to 0"
+            ]
+          },
+          "missing_schedule": {
+            "rejected": true,
+            "error_excerpt": [
+              "The CronJob \"bad-sched\" is invalid: spec.schedule: Required value"
+            ]
+          },
+          "valid_accepted": true
+        }
+      },
+      "BM-FUNC-02": {
+        "pass": true,
+        "marrow_probes": {
+          "healthz": 200,
+          "readyz": 200,
+          "metrics": 200
+        },
+        "go_probes": {
+          "healthz": 200,
+          "readyz": 200,
+          "metrics": 200
+        },
+        "prometheus_targets": {
+          "go-cronjob": "up",
+          "marrow-cronjob": "up",
+          "process-rss": "up"
+        }
+      },
+      "BM-FUNC-06": {
+        "pass": true,
+        "marrow_retained": [
+          "cj-hist-done-2",
+          "cj-hist-done-3"
+        ],
+        "go_retained": [
+          "cj-hist-done-2",
+          "cj-hist-done-3"
+        ]
+      },
+      "BM-FUNC-07": {
+        "pass": true,
+        "marrow_suspended_reason": "Suspended",
+        "go_suspended_reason": "Suspended",
+        "marrow_initial_gen_after_finalizer": 1,
+        "go_initial_gen_after_finalizer": 2
+      },
+      "BM-FUNC-03": {
+        "pass": true,
+        "details": {
+          "marrow": {
+            "allow_jobs": [
+              "cj-allow-1798419660"
+            ],
+            "allow_finalizer": true,
+            "allow_owner_ref": true,
+            "allow_scheduled_annotation": true,
+            "allow_last_schedule": "2026-12-28T01:01:00Z",
+            "forbid_jobs": [
+              "cj-forbid-seed-active"
+            ],
+            "replace_jobs": [
+              "cj-replace-1798419660"
+            ]
+          },
+          "go": {
+            "allow_jobs": [
+              "cj-allow-1798419660"
+            ],
+            "allow_finalizer": true,
+            "allow_owner_ref": true,
+            "allow_scheduled_annotation": true,
+            "allow_last_schedule": "2026-12-28T01:01:00Z",
+            "forbid_jobs": [
+              "cj-forbid-seed-active"
+            ],
+            "replace_jobs": [
+              "cj-replace-1798419660"
+            ]
+          }
+        }
+      },
+      "BM-FUNC-05": {
+        "pass": true,
+        "details": {
+          "marrow": {
+            "allow_jobs": [
+              "cj-allow-1798419660"
+            ],
+            "allow_finalizer": true,
+            "allow_owner_ref": true,
+            "allow_scheduled_annotation": true,
+            "allow_last_schedule": "2026-12-28T01:01:00Z",
+            "forbid_jobs": [
+              "cj-forbid-seed-active"
+            ],
+            "replace_jobs": [
+              "cj-replace-1798419660"
+            ]
+          },
+          "go": {
+            "allow_jobs": [
+              "cj-allow-1798419660"
+            ],
+            "allow_finalizer": true,
+            "allow_owner_ref": true,
+            "allow_scheduled_annotation": true,
+            "allow_last_schedule": "2026-12-28T01:01:00Z",
+            "forbid_jobs": [
+              "cj-forbid-seed-active"
+            ],
+            "replace_jobs": [
+              "cj-replace-1798419660"
+            ]
+          }
+        }
+      },
+      "BM-FUNC-08": {
+        "pass": true,
+        "marrow_drain_ms": 107.7,
+        "go_drain_ms": 103.5,
+        "marrow_orphaned_jobs": 0,
+        "go_orphaned_jobs": 0
+      },
+      "BM-FUNC-04": {
+        "pass": true,
+        "window_secs": 20,
+        "marrow_mutating_writes_delta": 0,
+        "marrow_reconciles_in_window": 500,
+        "go_mutating_writes_delta": 0,
+        "go_reconciles_in_window": 50
+      },
+      "BM-FUNC-09": {
+        "pass": true,
+        "n_crs": 50,
+        "marrow_burst_converge_ms": 2738.6,
+        "go_burst_converge_ms": 18231.8,
+        "marrow_bulk_delete_ms": 2617.6,
+        "go_bulk_delete_ms": 8123.8
+      }
+    },
+    "runtime_kpis": {
+      "startup_ms": {
+        "marrow_runs": [
+          26.28,
+          24.76,
+          27.08
+        ],
+        "marrow_median_ms": 26.28,
+        "go_runs": [
+          781.29,
+          22.71,
+          23.17
+        ],
+        "go_median_ms": 23.17
+      },
+      "idle": {
+        "marrow": {
+          "rss_mib": 5.3,
+          "rss_bytes": 5554176,
+          "vsz_mib": 425195.27,
+          "cpu_pct": 0.0,
+          "threads": 12,
+          "open_fds": 14
+        },
+        "go": {
+          "rss_mib": 34.08,
+          "rss_bytes": 35733504,
+          "vsz_mib": 426474.08,
+          "cpu_pct": 0.6,
+          "threads": 15,
+          "open_fds": 14
+        }
+      },
+      "burst": {
+        "marrow": {
+          "rss_mib": 8.12,
+          "rss_bytes": 8519680,
+          "vsz_mib": 425234.2,
+          "cpu_pct": 1.2,
+          "threads": 16,
+          "open_fds": 14
+        },
+        "go": {
+          "rss_mib": 46.73,
+          "rss_bytes": 49004544,
+          "vsz_mib": 426547.05,
+          "cpu_pct": 0.0,
+          "threads": 16,
+          "open_fds": 16
+        },
+        "marrow_metrics": {
+          "reconcile_total": 243,
+          "reconcile_errors": 0,
+          "avg_reconcile_ms": 33.638,
+          "workqueue_depth": 0,
+          "api_mutating_total": 147,
+          "api_requests_total": 593
+        },
+        "go_metrics": {
+          "reconcile_total": 269,
+          "reconcile_errors": 2,
+          "avg_reconcile_ms": 133.965,
+          "workqueue_depth": 0,
+          "api_mutating_total": 148,
+          "api_requests_total": 153,
+          "go_goroutines": 70,
+          "go_heap_alloc_mib": 8.16
+        }
+      },
+      "steady_state": {
+        "marrow": {
+          "rss_mib": 8.25,
+          "rss_bytes": 8650752,
+          "vsz_mib": 425234.2,
+          "cpu_pct": 0.5,
+          "threads": 16,
+          "open_fds": 14
+        },
+        "go": {
+          "rss_mib": 48.52,
+          "rss_bytes": 50872320,
+          "vsz_mib": 426547.05,
+          "cpu_pct": 0.0,
+          "threads": 16,
+          "open_fds": 16
+        }
+      },
+      "post_delete_cooldown": {
+        "marrow": {
+          "rss_mib": 8.27,
+          "rss_bytes": 8667136,
+          "vsz_mib": 425234.2,
+          "cpu_pct": 0.0,
+          "threads": 16,
+          "open_fds": 14
+        },
+        "go": {
+          "rss_mib": 49.69,
+          "rss_bytes": 52101120,
+          "vsz_mib": 426555.12,
+          "cpu_pct": 0.0,
+          "threads": 17,
+          "open_fds": 16
+        },
+        "marrow_metrics": {
+          "reconcile_total": 1393,
+          "reconcile_errors": 0,
+          "avg_reconcile_ms": 12.297,
+          "workqueue_depth": 0,
+          "api_mutating_total": 197,
+          "api_requests_total": 2927
+        },
+        "go_metrics": {
+          "reconcile_total": 434,
+          "reconcile_errors": 2,
+          "avg_reconcile_ms": 119.457,
+          "workqueue_depth": 0,
+          "api_mutating_total": 198,
+          "api_requests_total": 203,
+          "go_goroutines": 70,
+          "go_heap_alloc_mib": 11.66
+        }
+      },
+      "peak_rss_mib": {
+        "marrow": 8.27,
+        "go": 49.69
+      }
+    }
+  },
+  "previous_v02": {
+    "commit": "03f0e99",
+    "results": {
+      "cluster": "kind-marrow-bench",
+      "transport": "direct kind mTLS for both",
+      "binary_bytes": {
+        "marrow": 3953907,
+        "go": 46108146
+      },
+      "functional": {
+        "BM-FUNC-01": {
+          "pass": true,
+          "details": {
+            "invalid_enum": {
+              "rejected": true,
+              "error_excerpt": [
+                "The CronJob \"bad-enum\" is invalid: spec.concurrencyPolicy: Unsupported value: \"Bogus\": supported values: \"Allow\", \"Forbid\", \"Replace\""
+              ]
+            },
+            "negative_history": {
+              "rejected": true,
+              "error_excerpt": [
+                "The CronJob \"bad-hist\" is invalid: spec.successfulJobsHistoryLimit: Invalid value: -1: spec.successfulJobsHistoryLimit in body should be greater than or equal to 0"
+              ]
+            },
+            "missing_schedule": {
+              "rejected": true,
+              "error_excerpt": [
+                "The CronJob \"bad-sched\" is invalid: spec.schedule: Required value"
+              ]
+            },
+            "valid_accepted": true
+          }
+        },
+        "BM-FUNC-02": {
+          "pass": true,
+          "marrow_probes": {
+            "healthz": 200,
+            "readyz": 200,
+            "metrics": 200
+          },
+          "go_probes": {
+            "healthz": 200,
+            "readyz": 200,
+            "metrics": 200
+          },
+          "prometheus_targets": {
+            "go-cronjob": "up",
+            "marrow-cronjob": "up",
+            "process-rss": "up"
+          }
+        },
+        "BM-FUNC-06": {
+          "pass": true,
+          "marrow_retained": [
+            "cj-hist-done-2",
+            "cj-hist-done-3"
+          ],
+          "go_retained": [
+            "cj-hist-done-2",
+            "cj-hist-done-3"
+          ]
+        },
+        "BM-FUNC-07": {
+          "pass": true,
+          "marrow_suspended_reason": "Suspended",
+          "go_suspended_reason": "Suspended",
+          "marrow_initial_gen_after_finalizer": 1,
+          "go_initial_gen_after_finalizer": 2
+        },
+        "BM-FUNC-03": {
+          "pass": true,
+          "details": {
+            "marrow": {
+              "allow_jobs": [
+                "cj-allow-1798447920"
+              ],
+              "allow_finalizer": true,
+              "allow_owner_ref": true,
+              "allow_scheduled_annotation": true,
+              "allow_last_schedule": "2026-12-28T08:52:00Z",
+              "forbid_jobs": [
+                "cj-forbid-seed-active"
+              ],
+              "replace_jobs": [
+                "cj-replace-1798447920"
+              ]
+            },
+            "go": {
+              "allow_jobs": [
+                "cj-allow-1798447920"
+              ],
+              "allow_finalizer": true,
+              "allow_owner_ref": true,
+              "allow_scheduled_annotation": true,
+              "allow_last_schedule": "2026-12-28T08:52:00Z",
+              "forbid_jobs": [
+                "cj-forbid-seed-active"
+              ],
+              "replace_jobs": [
+                "cj-replace-1798447920"
+              ]
+            }
+          }
+        },
+        "BM-FUNC-05": {
+          "pass": true,
+          "details": {
+            "marrow": {
+              "allow_jobs": [
+                "cj-allow-1798447920"
+              ],
+              "allow_finalizer": true,
+              "allow_owner_ref": true,
+              "allow_scheduled_annotation": true,
+              "allow_last_schedule": "2026-12-28T08:52:00Z",
+              "forbid_jobs": [
+                "cj-forbid-seed-active"
+              ],
+              "replace_jobs": [
+                "cj-replace-1798447920"
+              ]
+            },
+            "go": {
+              "allow_jobs": [
+                "cj-allow-1798447920"
+              ],
+              "allow_finalizer": true,
+              "allow_owner_ref": true,
+              "allow_scheduled_annotation": true,
+              "allow_last_schedule": "2026-12-28T08:52:00Z",
+              "forbid_jobs": [
+                "cj-forbid-seed-active"
+              ],
+              "replace_jobs": [
+                "cj-replace-1798447920"
+              ]
+            }
+          }
+        },
+        "BM-FUNC-08": {
+          "pass": true,
+          "marrow_drain_ms": 84.7,
+          "go_drain_ms": 98.8,
+          "marrow_orphaned_jobs": 0,
+          "go_orphaned_jobs": 0
+        },
+        "BM-FUNC-04": {
+          "pass": true,
+          "window_secs": 20,
+          "marrow_mutating_writes_delta": 0,
+          "marrow_reconciles_in_window": 50,
+          "go_mutating_writes_delta": 0,
+          "go_reconciles_in_window": 50
+        },
+        "BM-FUNC-09": {
+          "pass": true,
+          "n_crs": 50,
+          "marrow_burst_converge_ms": 446.8,
+          "go_burst_converge_ms": 301.0,
+          "marrow_bulk_delete_ms": 405.0,
+          "go_bulk_delete_ms": 223.1
+        }
+      },
+      "runtime_kpis": {
+        "startup_ms": {
+          "marrow_runs": [
+            49.84,
+            46.27,
+            50.55
+          ],
+          "marrow_median_ms": 49.84,
+          "go_runs": [
+            780.78,
+            21.44,
+            24.11
+          ],
+          "go_median_ms": 24.11
+        },
+        "idle": {
+          "marrow": {
+            "rss_mib": 12.78,
+            "rss_bytes": 13402112,
+            "vsz_mib": 425329.52,
+            "cpu_pct": 0.0,
+            "threads": 13,
+            "open_fds": 17
+          },
+          "go": {
+            "rss_mib": 36.59,
+            "rss_bytes": 38371328,
+            "vsz_mib": 426466.11,
+            "cpu_pct": 0.5,
+            "threads": 14,
+            "open_fds": 13
+          }
+        },
+        "burst": {
+          "marrow": {
+            "rss_mib": 14.62,
+            "rss_bytes": 15335424,
+            "vsz_mib": 425359.22,
+            "cpu_pct": 46.5,
+            "threads": 16,
+            "open_fds": 17
+          },
+          "go": {
+            "rss_mib": 45.59,
+            "rss_bytes": 47808512,
+            "vsz_mib": 426491.12,
+            "cpu_pct": 15.3,
+            "threads": 17,
+            "open_fds": 13
+          },
+          "marrow_metrics": {
+            "reconcile_total": 216,
+            "reconcile_errors": 0,
+            "avg_reconcile_ms": 3.87,
+            "workqueue_depth": 0,
+            "api_mutating_total": 146,
+            "api_requests_total": 166
+          },
+          "go_metrics": {
+            "reconcile_total": 290,
+            "reconcile_errors": 5,
+            "avg_reconcile_ms": 1.259,
+            "workqueue_depth": 0,
+            "api_mutating_total": 152,
+            "api_requests_total": 156,
+            "go_goroutines": 63,
+            "go_heap_alloc_mib": 4.24
+          }
+        },
+        "steady_state": {
+          "marrow": {
+            "rss_mib": 14.78,
+            "rss_bytes": 15499264,
+            "vsz_mib": 425359.22,
+            "cpu_pct": 1.3,
+            "threads": 16,
+            "open_fds": 17
+          },
+          "go": {
+            "rss_mib": 46.53,
+            "rss_bytes": 48791552,
+            "vsz_mib": 426491.12,
+            "cpu_pct": 0.2,
+            "threads": 17,
+            "open_fds": 13
+          }
+        },
+        "post_delete_cooldown": {
+          "marrow": {
+            "rss_mib": 14.92,
+            "rss_bytes": 15646720,
+            "vsz_mib": 425359.22,
+            "cpu_pct": 2.1,
+            "threads": 16,
+            "open_fds": 17
+          },
+          "go": {
+            "rss_mib": 49.7,
+            "rss_bytes": 52117504,
+            "vsz_mib": 426491.14,
+            "cpu_pct": 0.0,
+            "threads": 17,
+            "open_fds": 13
+          },
+          "marrow_metrics": {
+            "reconcile_total": 376,
+            "reconcile_errors": 0,
+            "avg_reconcile_ms": 3.029,
+            "workqueue_depth": 0,
+            "api_mutating_total": 196,
+            "api_requests_total": 240
+          },
+          "go_metrics": {
+            "reconcile_total": 445,
+            "reconcile_errors": 5,
+            "avg_reconcile_ms": 1.115,
+            "workqueue_depth": 0,
+            "api_mutating_total": 202,
+            "api_requests_total": 206,
+            "go_goroutines": 63,
+            "go_heap_alloc_mib": 10.21
+          }
+        },
+        "peak_rss_mib": {
+          "marrow": 14.92,
+          "go": 49.7
+        }
+      },
+      "window": [
+        {
+          "reconcile_total": 226,
+          "reconcile_errors": 0,
+          "avg_reconcile_ms": 3.699,
+          "workqueue_depth": 0,
+          "api_mutating_total": 146,
+          "api_requests_total": 166
+        },
+        {
+          "reconcile_total": 276,
+          "reconcile_errors": 0,
+          "avg_reconcile_ms": 3.029,
+          "workqueue_depth": 0,
+          "api_mutating_total": 146,
+          "api_requests_total": 174
+        },
+        {
+          "reconcile_total": 295,
+          "reconcile_errors": 5,
+          "avg_reconcile_ms": 1.24,
+          "workqueue_depth": 0,
+          "api_mutating_total": 152,
+          "api_requests_total": 156,
+          "go_goroutines": 63,
+          "go_heap_alloc_mib": 5.59
+        },
+        {
+          "reconcile_total": 345,
+          "reconcile_errors": 5,
+          "avg_reconcile_ms": 1.08,
+          "workqueue_depth": 0,
+          "api_mutating_total": 152,
+          "api_requests_total": 156,
+          "go_goroutines": 63,
+          "go_heap_alloc_mib": 10.03
+        }
+      ]
+    },
+    "cache_control": {
+      "cached": {
+        "get": 0,
+        "list": 0.0,
+        "watch": 8.0,
+        "reconciles": 50.0
+      },
+      "uncached": {
+        "get": 50.0,
+        "list": 50.0,
+        "watch": 8.0,
+        "reconciles": 50.0
+      }
+    }
+  },
+  "configuration": {
+    "marrow_resync_seconds": 0,
+    "go_resync_seconds": 2,
+    "cache_control_resync_seconds": 2,
+    "watch_timeout_seconds": 60,
+    "steady_seconds": 20,
+    "resources": 50,
+    "suspended": 45,
+    "marrow_sha256": "7db604426a3ff1cbc920daa266d36e75bc9358a64332b937e4a30d31a595e462",
+    "go_sha256": "690713d07ad4b0fded2a91c671acbf29ffe7d5c0abb6b4e934dcaa86e514027d"
+  },
+  "steady_scrapes": {
+    "pre": [
+      "# HELP marrow_reconcile_total Total number of controller reconciliations.",
+      "# TYPE marrow_reconcile_total counter",
+      "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"ok\"} 57",
+      "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"requeue\"} 55",
+      "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"requeue_after\"} 39",
+      "# HELP marrow_reconcile_duration_seconds Reconcile duration in seconds.",
+      "# TYPE marrow_reconcile_duration_seconds histogram",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.001\"} 22",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.005\"} 63",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.01\"} 141",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.025\"} 149",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.05\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.1\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.25\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.5\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"1\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"2.5\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"5\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"10\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"+Inf\"} 151",
+      "marrow_reconcile_duration_seconds_sum{controller=\"marrow-cronjob\"} 0.951",
+      "marrow_reconcile_duration_seconds_count{controller=\"marrow-cronjob\"} 151",
+      "# HELP marrow_workqueue_depth Current depth of controller workqueues.",
+      "# TYPE marrow_workqueue_depth gauge",
+      "marrow_workqueue_depth{controller=\"marrow-cronjob\"} 5",
+      "# HELP marrow_api_requests_total Total Kubernetes API requests.",
+      "# TYPE marrow_api_requests_total counter",
+      "marrow_api_requests_total{verb=\"create\",resource=\"events\",code=\"201\"} 7",
+      "marrow_api_requests_total{verb=\"create\",resource=\"jobs\",code=\"201\"} 2",
+      "marrow_api_requests_total{verb=\"delete\",resource=\"jobs\",code=\"200\"} 8",
+      "marrow_api_requests_total{verb=\"list\",resource=\"cronjobs\",code=\"200\"} 1",
+      "marrow_api_requests_total{verb=\"list\",resource=\"jobs\",code=\"200\"} 1",
+      "marrow_api_requests_total{verb=\"patch\",resource=\"cronjobs\",code=\"200\"} 60",
+      "marrow_api_requests_total{verb=\"update_status\",resource=\"cronjobs\",code=\"200\"} 69",
+      "marrow_api_requests_total{verb=\"watch\",resource=\"cronjobs\",code=\"200\"} 1",
+      "marrow_api_requests_total{verb=\"watch\",resource=\"jobs\",code=\"200\"} 1",
+      "# HELP marrow_api_request_duration_seconds Kubernetes API request latency in seconds.",
+      "# TYPE marrow_api_request_duration_seconds histogram",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.01\"} 6",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.025\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.05\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.1\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.25\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.5\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"1\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"2.5\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"5\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"10\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"+Inf\"} 7",
+      "marrow_api_request_duration_seconds_sum{verb=\"create\",resource=\"events\"} 0.060",
+      "marrow_api_request_duration_seconds_count{verb=\"create\",resource=\"events\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.01\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.025\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.05\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.1\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.25\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"1\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"2.5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"10\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"+Inf\"} 2",
+      "marrow_api_request_duration_seconds_sum{verb=\"create\",resource=\"jobs\"} 0.017",
+      "marrow_api_request_duration_seconds_count{verb=\"create\",resource=\"jobs\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.005\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.01\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.025\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.05\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.1\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.25\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.5\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"1\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"2.5\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"5\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"10\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"+Inf\"} 8",
+      "marrow_api_request_duration_seconds_sum{verb=\"delete\",resource=\"jobs\"} 0.064",
+      "marrow_api_request_duration_seconds_count{verb=\"delete\",resource=\"jobs\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.01\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.025\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.05\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.25\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"2.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"10\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"+Inf\"} 1",
+      "marrow_api_request_duration_seconds_sum{verb=\"list\",resource=\"cronjobs\"} 0.012",
+      "marrow_api_request_duration_seconds_count{verb=\"list\",resource=\"cronjobs\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.01\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.025\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.05\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.25\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"2.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"10\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"+Inf\"} 1",
+      "marrow_api_request_duration_seconds_sum{verb=\"list\",resource=\"jobs\"} 0.012",
+      "marrow_api_request_duration_seconds_count{verb=\"list\",resource=\"jobs\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.005\"} 23",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.01\"} 59",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.025\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.05\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.1\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.25\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.5\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"1\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"2.5\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"5\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"10\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"+Inf\"} 60",
+      "marrow_api_request_duration_seconds_sum{verb=\"patch\",resource=\"cronjobs\"} 0.368",
+      "marrow_api_request_duration_seconds_count{verb=\"patch\",resource=\"cronjobs\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.005\"} 20",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.01\"} 68",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.025\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.05\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.1\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.25\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.5\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"1\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"2.5\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"5\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"10\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"+Inf\"} 69",
+      "marrow_api_request_duration_seconds_sum{verb=\"update_status\",resource=\"cronjobs\"} 0.433",
+      "marrow_api_request_duration_seconds_count{verb=\"update_status\",resource=\"cronjobs\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.01\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.025\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.05\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.25\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"2.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"10\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"+Inf\"} 1",
+      "marrow_api_request_duration_seconds_sum{verb=\"watch\",resource=\"cronjobs\"} 0.007",
+      "marrow_api_request_duration_seconds_count{verb=\"watch\",resource=\"cronjobs\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.01\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.025\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.05\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.25\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"2.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"10\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"+Inf\"} 1",
+      "marrow_api_request_duration_seconds_sum{verb=\"watch\",resource=\"jobs\"} 0.007",
+      "marrow_api_request_duration_seconds_count{verb=\"watch\",resource=\"jobs\"} 1",
+      "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.",
+      "# TYPE process_cpu_seconds_total counter",
+      "process_cpu_seconds_total 0.660000000",
+      "# HELP process_resident_memory_bytes Resident memory size in bytes.",
+      "# TYPE process_resident_memory_bytes gauge",
+      "process_resident_memory_bytes 15679488",
+      "# HELP process_virtual_memory_bytes Virtual memory size in bytes.",
+      "# TYPE process_virtual_memory_bytes gauge",
+      "process_virtual_memory_bytes 446034870272",
+      "# HELP process_open_fds Number of open file descriptors.",
+      "# TYPE process_open_fds gauge",
+      "process_open_fds 15",
+      "# HELP process_threads Number of OS threads created.",
+      "# TYPE process_threads gauge",
+      "process_threads 17"
+    ],
+    "post": [
+      "# HELP marrow_reconcile_total Total number of controller reconciliations.",
+      "# TYPE marrow_reconcile_total counter",
+      "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"ok\"} 57",
+      "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"requeue\"} 55",
+      "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"requeue_after\"} 39",
+      "# HELP marrow_reconcile_duration_seconds Reconcile duration in seconds.",
+      "# TYPE marrow_reconcile_duration_seconds histogram",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.001\"} 22",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.005\"} 63",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.01\"} 141",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.025\"} 149",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.05\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.1\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.25\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.5\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"1\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"2.5\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"5\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"10\"} 151",
+      "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"+Inf\"} 151",
+      "marrow_reconcile_duration_seconds_sum{controller=\"marrow-cronjob\"} 0.951",
+      "marrow_reconcile_duration_seconds_count{controller=\"marrow-cronjob\"} 151",
+      "# HELP marrow_workqueue_depth Current depth of controller workqueues.",
+      "# TYPE marrow_workqueue_depth gauge",
+      "marrow_workqueue_depth{controller=\"marrow-cronjob\"} 5",
+      "# HELP marrow_api_requests_total Total Kubernetes API requests.",
+      "# TYPE marrow_api_requests_total counter",
+      "marrow_api_requests_total{verb=\"create\",resource=\"events\",code=\"201\"} 7",
+      "marrow_api_requests_total{verb=\"create\",resource=\"jobs\",code=\"201\"} 2",
+      "marrow_api_requests_total{verb=\"delete\",resource=\"jobs\",code=\"200\"} 8",
+      "marrow_api_requests_total{verb=\"list\",resource=\"cronjobs\",code=\"200\"} 1",
+      "marrow_api_requests_total{verb=\"list\",resource=\"jobs\",code=\"200\"} 1",
+      "marrow_api_requests_total{verb=\"patch\",resource=\"cronjobs\",code=\"200\"} 60",
+      "marrow_api_requests_total{verb=\"update_status\",resource=\"cronjobs\",code=\"200\"} 69",
+      "marrow_api_requests_total{verb=\"watch\",resource=\"cronjobs\",code=\"200\"} 2",
+      "marrow_api_requests_total{verb=\"watch\",resource=\"jobs\",code=\"200\"} 2",
+      "# HELP marrow_api_request_duration_seconds Kubernetes API request latency in seconds.",
+      "# TYPE marrow_api_request_duration_seconds histogram",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.01\"} 6",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.025\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.05\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.1\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.25\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.5\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"1\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"2.5\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"5\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"10\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"+Inf\"} 7",
+      "marrow_api_request_duration_seconds_sum{verb=\"create\",resource=\"events\"} 0.060",
+      "marrow_api_request_duration_seconds_count{verb=\"create\",resource=\"events\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.01\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.025\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.05\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.1\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.25\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"1\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"2.5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"10\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"+Inf\"} 2",
+      "marrow_api_request_duration_seconds_sum{verb=\"create\",resource=\"jobs\"} 0.017",
+      "marrow_api_request_duration_seconds_count{verb=\"create\",resource=\"jobs\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.005\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.01\"} 7",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.025\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.05\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.1\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.25\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.5\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"1\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"2.5\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"5\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"10\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"+Inf\"} 8",
+      "marrow_api_request_duration_seconds_sum{verb=\"delete\",resource=\"jobs\"} 0.064",
+      "marrow_api_request_duration_seconds_count{verb=\"delete\",resource=\"jobs\"} 8",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.01\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.025\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.05\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.25\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"2.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"10\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"+Inf\"} 1",
+      "marrow_api_request_duration_seconds_sum{verb=\"list\",resource=\"cronjobs\"} 0.012",
+      "marrow_api_request_duration_seconds_count{verb=\"list\",resource=\"cronjobs\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.01\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.025\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.05\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.25\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"1\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"2.5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"5\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"10\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"+Inf\"} 1",
+      "marrow_api_request_duration_seconds_sum{verb=\"list\",resource=\"jobs\"} 0.012",
+      "marrow_api_request_duration_seconds_count{verb=\"list\",resource=\"jobs\"} 1",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.005\"} 23",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.01\"} 59",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.025\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.05\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.1\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.25\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.5\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"1\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"2.5\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"5\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"10\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"+Inf\"} 60",
+      "marrow_api_request_duration_seconds_sum{verb=\"patch\",resource=\"cronjobs\"} 0.368",
+      "marrow_api_request_duration_seconds_count{verb=\"patch\",resource=\"cronjobs\"} 60",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.005\"} 20",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.01\"} 68",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.025\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.05\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.1\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.25\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.5\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"1\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"2.5\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"5\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"10\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"+Inf\"} 69",
+      "marrow_api_request_duration_seconds_sum{verb=\"update_status\",resource=\"cronjobs\"} 0.433",
+      "marrow_api_request_duration_seconds_count{verb=\"update_status\",resource=\"cronjobs\"} 69",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.01\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.025\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.05\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.1\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.25\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"1\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"2.5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"10\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"+Inf\"} 2",
+      "marrow_api_request_duration_seconds_sum{verb=\"watch\",resource=\"cronjobs\"} 0.014",
+      "marrow_api_request_duration_seconds_count{verb=\"watch\",resource=\"cronjobs\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.001\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.005\"} 0",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.01\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.025\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.05\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.1\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.25\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"1\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"2.5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"5\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"10\"} 2",
+      "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"+Inf\"} 2",
+      "marrow_api_request_duration_seconds_sum{verb=\"watch\",resource=\"jobs\"} 0.013",
+      "marrow_api_request_duration_seconds_count{verb=\"watch\",resource=\"jobs\"} 2",
+      "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.",
+      "# TYPE process_cpu_seconds_total counter",
+      "process_cpu_seconds_total 0.760000000",
+      "# HELP process_resident_memory_bytes Resident memory size in bytes.",
+      "# TYPE process_resident_memory_bytes gauge",
+      "process_resident_memory_bytes 15679488",
+      "# HELP process_virtual_memory_bytes Virtual memory size in bytes.",
+      "# TYPE process_virtual_memory_bytes gauge",
+      "process_virtual_memory_bytes 446034870272",
+      "# HELP process_open_fds Number of open file descriptors.",
+      "# TYPE process_open_fds gauge",
+      "process_open_fds 15",
+      "# HELP process_threads Number of OS threads created.",
+      "# TYPE process_threads gauge",
+      "process_threads 17"
+    ]
+  },
+  "final_scrape": [
+    "# HELP marrow_reconcile_total Total number of controller reconciliations.",
+    "# TYPE marrow_reconcile_total counter",
+    "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"ok\"} 157",
+    "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"requeue\"} 55",
+    "marrow_reconcile_total{controller=\"marrow-cronjob\",result=\"requeue_after\"} 39",
+    "# HELP marrow_reconcile_duration_seconds Reconcile duration in seconds.",
+    "# TYPE marrow_reconcile_duration_seconds histogram",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.001\"} 72",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.005\"} 118",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.01\"} 239",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.025\"} 249",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.05\"} 251",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.1\"} 251",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.25\"} 251",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"0.5\"} 251",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"1\"} 251",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"2.5\"} 251",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"5\"} 251",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"10\"} 251",
+    "marrow_reconcile_duration_seconds_bucket{controller=\"marrow-cronjob\",le=\"+Inf\"} 251",
+    "marrow_reconcile_duration_seconds_sum{controller=\"marrow-cronjob\"} 1.272",
+    "marrow_reconcile_duration_seconds_count{controller=\"marrow-cronjob\"} 251",
+    "# HELP marrow_workqueue_depth Current depth of controller workqueues.",
+    "# TYPE marrow_workqueue_depth gauge",
+    "marrow_workqueue_depth{controller=\"marrow-cronjob\"} 0",
+    "# HELP marrow_api_requests_total Total Kubernetes API requests.",
+    "# TYPE marrow_api_requests_total counter",
+    "marrow_api_requests_total{verb=\"create\",resource=\"events\",code=\"201\"} 7",
+    "marrow_api_requests_total{verb=\"create\",resource=\"jobs\",code=\"201\"} 2",
+    "marrow_api_requests_total{verb=\"delete\",resource=\"jobs\",code=\"200\"} 8",
+    "marrow_api_requests_total{verb=\"list\",resource=\"cronjobs\",code=\"200\"} 1",
+    "marrow_api_requests_total{verb=\"list\",resource=\"jobs\",code=\"200\"} 1",
+    "marrow_api_requests_total{verb=\"patch\",resource=\"cronjobs\",code=\"200\"} 110",
+    "marrow_api_requests_total{verb=\"update_status\",resource=\"cronjobs\",code=\"200\"} 69",
+    "marrow_api_requests_total{verb=\"watch\",resource=\"cronjobs\",code=\"200\"} 2",
+    "marrow_api_requests_total{verb=\"watch\",resource=\"jobs\",code=\"200\"} 2",
+    "# HELP marrow_api_request_duration_seconds Kubernetes API request latency in seconds.",
+    "# TYPE marrow_api_request_duration_seconds histogram",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.005\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.01\"} 6",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.025\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.05\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.1\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.25\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"0.5\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"1\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"2.5\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"5\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"10\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"events\",le=\"+Inf\"} 7",
+    "marrow_api_request_duration_seconds_sum{verb=\"create\",resource=\"events\"} 0.060",
+    "marrow_api_request_duration_seconds_count{verb=\"create\",resource=\"events\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.005\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.01\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.025\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.05\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.1\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.25\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"0.5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"1\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"2.5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"10\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"create\",resource=\"jobs\",le=\"+Inf\"} 2",
+    "marrow_api_request_duration_seconds_sum{verb=\"create\",resource=\"jobs\"} 0.017",
+    "marrow_api_request_duration_seconds_count{verb=\"create\",resource=\"jobs\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.005\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.01\"} 7",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.025\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.05\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.1\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.25\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"0.5\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"1\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"2.5\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"5\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"10\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"delete\",resource=\"jobs\",le=\"+Inf\"} 8",
+    "marrow_api_request_duration_seconds_sum{verb=\"delete\",resource=\"jobs\"} 0.064",
+    "marrow_api_request_duration_seconds_count{verb=\"delete\",resource=\"jobs\"} 8",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.005\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.01\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.025\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.05\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.1\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.25\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"0.5\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"1\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"2.5\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"5\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"10\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"cronjobs\",le=\"+Inf\"} 1",
+    "marrow_api_request_duration_seconds_sum{verb=\"list\",resource=\"cronjobs\"} 0.012",
+    "marrow_api_request_duration_seconds_count{verb=\"list\",resource=\"cronjobs\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.005\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.01\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.025\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.05\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.1\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.25\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"0.5\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"1\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"2.5\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"5\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"10\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"jobs\",le=\"+Inf\"} 1",
+    "marrow_api_request_duration_seconds_sum{verb=\"list\",resource=\"jobs\"} 0.012",
+    "marrow_api_request_duration_seconds_count{verb=\"list\",resource=\"jobs\"} 1",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.005\"} 28",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.01\"} 107",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.025\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.05\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.1\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.25\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"0.5\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"1\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"2.5\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"5\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"10\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"patch\",resource=\"cronjobs\",le=\"+Inf\"} 110",
+    "marrow_api_request_duration_seconds_sum{verb=\"patch\",resource=\"cronjobs\"} 0.688",
+    "marrow_api_request_duration_seconds_count{verb=\"patch\",resource=\"cronjobs\"} 110",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.005\"} 20",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.01\"} 68",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.025\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.05\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.1\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.25\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"0.5\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"1\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"2.5\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"5\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"10\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"update_status\",resource=\"cronjobs\",le=\"+Inf\"} 69",
+    "marrow_api_request_duration_seconds_sum{verb=\"update_status\",resource=\"cronjobs\"} 0.433",
+    "marrow_api_request_duration_seconds_count{verb=\"update_status\",resource=\"cronjobs\"} 69",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.005\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.01\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.025\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.05\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.1\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.25\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"0.5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"1\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"2.5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"10\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"cronjobs\",le=\"+Inf\"} 2",
+    "marrow_api_request_duration_seconds_sum{verb=\"watch\",resource=\"cronjobs\"} 0.014",
+    "marrow_api_request_duration_seconds_count{verb=\"watch\",resource=\"cronjobs\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.001\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.005\"} 0",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.01\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.025\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.05\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.1\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.25\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"0.5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"1\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"2.5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"5\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"10\"} 2",
+    "marrow_api_request_duration_seconds_bucket{verb=\"watch\",resource=\"jobs\",le=\"+Inf\"} 2",
+    "marrow_api_request_duration_seconds_sum{verb=\"watch\",resource=\"jobs\"} 0.013",
+    "marrow_api_request_duration_seconds_count{verb=\"watch\",resource=\"jobs\"} 2",
+    "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.",
+    "# TYPE process_cpu_seconds_total counter",
+    "process_cpu_seconds_total 1.060000000",
+    "# HELP process_resident_memory_bytes Resident memory size in bytes.",
+    "# TYPE process_resident_memory_bytes gauge",
+    "process_resident_memory_bytes 15777792",
+    "# HELP process_virtual_memory_bytes Virtual memory size in bytes.",
+    "# TYPE process_virtual_memory_bytes gauge",
+    "process_virtual_memory_bytes 446034870272",
+    "# HELP process_open_fds Number of open file descriptors.",
+    "# TYPE process_open_fds gauge",
+    "process_open_fds 15",
+    "# HELP process_threads Number of OS threads created.",
+    "# TYPE process_threads gauge",
+    "process_threads 17"
+  ]
+}

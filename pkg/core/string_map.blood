@@ -1,0 +1,202 @@
+namespace marrow.core
+
+priv const DEFAULT_SIP_SEED: [u8; 16] = [
+    0x6d, 0x61, 0x72, 0x72, 0x6f, 0x77, 0x2d, 0x63,
+    0x6f, 0x72, 0x65, 0x2d, 0x73, 0x65, 0x65, 0x64,
+]
+
+/// HashDoS-resistant string map backed by `std.SecureMap<str, str>` with deterministic sorted
+/// JSON and `Show` output.
+///
+/// Pure `caps: []` code constructs maps via `StringMap.new()`, which uses a deterministic seed.
+/// Network ingress layers construct maps via `StringMap.with_seed_bytes` with a randomized
+/// 16-byte seed.
+pub struct StringMap {
+    priv inner: std.SecureMap<str, str>,
+}
+
+/// Creates an empty `StringMap` with the deterministic default seed (zero capabilities required).
+pub fn StringMap.new() -> StringMap {
+    StringMap.with_seed_bytes(DEFAULT_SIP_SEED)
+}
+
+/// Creates an empty `StringMap` keyed with the 16-byte SipHash seed `key`.
+pub fn StringMap.with_seed_bytes(key: [u8; 16]) -> StringMap {
+    StringMap { inner: std.SecureMap.with_key<str, str>(std.crypto.SipKey.from_bytes(key)) }
+}
+
+/// Returns the number of entries in `m`.
+pub fn StringMap.len(m: StringMap) -> u64 {
+    m.inner.len()
+}
+
+/// Returns `true` when `m` has no entries.
+pub fn StringMap.is_empty(m: StringMap) -> bool {
+    m.inner.is_empty()
+}
+
+/// Returns `true` when `key` is present in `m`.
+pub fn StringMap.contains(m: StringMap, key: str) -> bool {
+    m.inner.contains_str(key)
+}
+
+/// Borrows the value associated with `key` without cloning.
+pub fn StringMap.get_view(m: StringMap, key: str) -> Option<view str> from { m } {
+    m.inner.get_view_str(key)
+}
+
+/// Inserts or replaces `key` with `val`.
+pub fn StringMap.set(mut m: StringMap, key: str, val: str) {
+    let k: str = key.clone()
+    let v: str = val.clone()
+    m.inner.insert(move k, move v)
+}
+
+/// Removes `key` from `m`, returning its previous value if present.
+pub fn StringMap.remove(mut m: StringMap, key: str) -> Option<str> {
+    m.inner.remove(key)
+}
+
+/// Returns `true` iff every `(k, v)` pair in `selector` exists in `m` with the same value.
+pub fn StringMap.matches_selector(m: StringMap, selector: StringMap) -> bool {
+    let keys = selector.inner.keys_view()
+    let vals = selector.inner.values_view()
+    for i in 0..keys.len {
+        let .Some(actual) = m.inner.get_view_str(keys[i]) else { return false }
+        if actual != vals[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Calls `f(key, val)` for each entry in `m`.
+pub fn StringMap.for_each(m: StringMap, f: (str, str) -> () fails E) fails E {
+    m.inner.for_each(f)?
+}
+
+/// Returns all keys of `m` sorted in ascending lexicographic order.
+pub fn StringMap.sorted_keys(m: StringMap) -> Vec<str> {
+    let ks = m.inner.keys_view()
+    let out: Vec<str> = Vec.with_capacity<str>(ks.len)
+    for i in 0..ks.len {
+        let k: str = ks[i].clone()
+        out.push(move k)
+    }
+    out.sort()
+    out
+}
+
+impl std.Default for StringMap {
+    fn default() -> StringMap {
+        StringMap.new()
+    }
+}
+
+impl std.Eq for StringMap {
+    fn eq(a: StringMap, b: StringMap) -> bool {
+        if a.inner.len() != b.inner.len() {
+            return false
+        }
+        let keys = a.inner.keys_view()
+        let vals = a.inner.values_view()
+        for i in 0..keys.len {
+            let .Some(bv) = b.inner.get_view_str(keys[i]) else { return false }
+            if bv != vals[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Show for StringMap {
+    fn show(x: StringMap, mut s: str) {
+        s.push("{")
+        let keys = x.sorted_keys()
+        for i in 0..keys.len() {
+            if i > 0 {
+                s.push(", ")
+            }
+            s.push(keys[i])
+            s.push(": ")
+            if x.get_view(keys[i]) is .Some(v) {
+                s.push(v)
+            }
+        }
+        s.push("}")
+    }
+}
+
+impl std.Json for StringMap {
+    fn to_json(x: StringMap, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let keys = x.sorted_keys()
+        for i in 0..keys.len() {
+            if i > 0 {
+                std.json.put(mut out, mut at, ",")
+            }
+            std.json.put_str(mut out, mut at, keys[i])
+            std.json.put(mut out, mut at, ":")
+            if x.get_view(keys[i]) is .Some(v) {
+                std.json.put_str(mut out, mut at, v)
+            } else {
+                std.json.put_str(mut out, mut at, "")
+            }
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> StringMap fails { std.json.Bad } {
+        StringMap.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> StringMap fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at: start, field: .None, expected: "nesting within MAX_DEPTH", found: .Other }
+        }
+        let tok = std.json.lex(bytes, mut at)
+        if !(tok is .Open) {
+            fail std.json.Bad { at: start, field: .None, expected: "{", found: tok }
+        }
+        let m = StringMap.new()
+        let next_pos = std.json.skip_ws(bytes, at)
+        if next_pos < bytes.len && bytes[next_pos] == '}' {
+            at = next_pos + 1
+            return m
+        }
+        while true {
+            let k_pos = std.json.skip_ws(bytes, at)
+            if k_pos >= bytes.len || bytes[k_pos] != '"' {
+                let bad_tok = std.json.lex(bytes, mut at)
+                fail std.json.Bad { at: k_pos, field: .None, expected: "str", found: bad_tok }
+            }
+            let key = std.json.get_str(bytes, mut at)?
+            let c_pos = std.json.skip_ws(bytes, at)
+            let c_tok = std.json.lex(bytes, mut at)
+            if !(c_tok is .Colon) {
+                fail std.json.Bad { at: c_pos, field: .Some(key), expected: ":", found: c_tok }
+            }
+            let v_pos = std.json.skip_ws(bytes, at)
+            if v_pos >= bytes.len || bytes[v_pos] != '"' {
+                let bad_tok = std.json.lex(bytes, mut at)
+                fail std.json.Bad { at: v_pos, field: .Some(key), expected: "str", found: bad_tok }
+            }
+            let val = std.json.get_str(bytes, mut at)?
+            m.inner.insert(move key, move val)
+            let sep_pos = std.json.skip_ws(bytes, at)
+            let sep_tok = std.json.lex(bytes, mut at)
+            match sep_tok {
+                .Comma => {}
+                .Close => return m
+                _ => fail std.json.Bad { at: sep_pos, field: .None, expected: ", or }", found: sep_tok }
+            }
+        }
+        m
+    }
+
+    fn absent() -> StringMap fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "object", found: .Missing }
+    }
+}

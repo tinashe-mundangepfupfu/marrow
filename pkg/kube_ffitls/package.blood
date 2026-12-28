@@ -1,0 +1,16 @@
+Package {
+    name: "marrow_kube_ffitls"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_kube", caps: [] }
+        Dep { name: "marrow_kube_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["marrow_tls_*"]
+        common: Link {
+            c_sources: ["c/marrow_tls.c"]
+            libs: ["curl"]
+        }
+    }
+}

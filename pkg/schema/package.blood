@@ -1,0 +1,8 @@
+Package {
+    name: "marrow_schema"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

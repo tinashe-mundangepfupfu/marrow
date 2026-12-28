@@ -1,0 +1,209 @@
+namespace marrow.kube.http
+
+priv fn sample_kubeconfig_relative() -> str {
+    """
+apiVersion: v1
+kind: Config
+current-context: dev
+clusters:
+  - name: dev-cluster
+    cluster:
+      server: https://10.0.0.10:6443
+      certificate-authority: certs/ca.crt
+contexts:
+  - name: dev
+    context:
+      cluster: dev-cluster
+      user: dev-user
+      namespace: apps
+users:
+  - name: dev-user
+    user:
+      tokenFile: secrets/token.txt
+"""
+}
+
+priv fn sample_kubeconfig_mtls_files() -> str {
+    """
+apiVersion: v1
+kind: Config
+current-context: mtls
+clusters:
+  - name: c1
+    cluster:
+      server: https://127.0.0.1:6443
+contexts:
+  - name: mtls
+    context:
+      cluster: c1
+      user: u1
+users:
+  - name: u1
+    user:
+      client-certificate: client.crt
+      client-key: client.key
+"""
+}
+
+priv fn sample_kubeconfig_half_mtls() -> str {
+    """
+apiVersion: v1
+kind: Config
+current-context: half
+clusters:
+  - name: c1
+    cluster:
+      server: https://127.0.0.1:6443
+contexts:
+  - name: half
+    context:
+      cluster: c1
+      user: u1
+users:
+  - name: u1
+    user:
+      client-certificate: only-cert.crt
+"""
+}
+
+priv fn sample_kubeconfig_simple(server: str, ns: str) -> str {
+    "apiVersion: v1\nkind: Config\ncurrent-context: ctx\nclusters:\n  - name: c\n    cluster:\n      server: $server\ncontexts:\n  - name: ctx\n    context:\n      cluster: c\n      namespace: $ns\nusers: []\n"
+}
+
+test "AC-211 load_kubeconfig resolves relative ca_file and token_file via MemFs" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/etc/kube/certs")?
+        std.sys.Fs.make_dir_all("/etc/kube/secrets")?
+        std.sys.write_text("/etc/kube/certs/ca.crt", "-----BEGIN CERTIFICATE-----\nDEVCA\n-----END CERTIFICATE-----\n")?
+        std.sys.write_text("/etc/kube/secrets/token.txt", "  dev-bearer-token\n")?
+        std.sys.write_text("/etc/kube/config", sample_kubeconfig_relative())?
+
+        let cfg = load_kubeconfig(.Some("/etc/kube/config"), .None)?
+        assert cfg.server_url == "https://10.0.0.10:6443"
+        assert cfg.default_ns == "apps"
+        assert cfg.ca_pem == .Some("-----BEGIN CERTIFICATE-----\nDEVCA\n-----END CERTIFICATE-----\n")
+        assert cfg.auth == marrow.kube.AuthConfig.BearerToken("dev-bearer-token")
+    }
+}
+
+test "AC-211 load_kubeconfig resolves relative client_cert_file and client_key_file and rejects half-pair" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/etc/mtls")?
+        std.sys.write_text("/etc/mtls/client.crt", "CERT-PEM")?
+        std.sys.write_text("/etc/mtls/client.key", "KEY-PEM")?
+        std.sys.write_text("/etc/mtls/config", sample_kubeconfig_mtls_files())?
+
+        let cfg = load_kubeconfig(.Some("/etc/mtls/config"), .None)?
+        assert cfg.auth == marrow.kube.AuthConfig.ClientCert {
+            cert_pem: "CERT-PEM",
+            key_pem: "KEY-PEM",
+        }
+
+        std.sys.write_text("/etc/mtls/half", sample_kubeconfig_half_mtls())?
+        let res = try load_kubeconfig(.Some("/etc/mtls/half"), .None)
+        let .Err(err) = res else { assert false }
+        assert err is .MissingField { .. }
+    }
+}
+
+test "AC-211 load_kubeconfig honors KUBECONFIG precedence, HOME fallback, and missing file error" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.make_dir_all("/home/alice/.kube")?
+        std.sys.write_text("/cfg/first.yaml", sample_kubeconfig_simple("https://first.local:6443", "first-ns"))?
+        std.sys.write_text("/cfg/second.yaml", sample_kubeconfig_simple("https://second.local:6443", "second-ns"))?
+        std.sys.write_text("/home/alice/.kube/config", sample_kubeconfig_simple("https://home.local:6443", "home-ns"))?
+
+        // KUBECONFIG with leading empty segment picks first non-empty path.
+        std.sys.Env.Test.set("KUBECONFIG", ":/cfg/first.yaml:/cfg/second.yaml")
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        let from_env = load_kubeconfig(.None, .None)?
+        assert from_env.server_url == "https://first.local:6443"
+        assert from_env.default_ns == "first-ns"
+
+        // Explicit path overrides KUBECONFIG.
+        let from_explicit = load_kubeconfig(.Some("/cfg/second.yaml"), .None)?
+        assert from_explicit.server_url == "https://second.local:6443"
+
+        // Unsetting KUBECONFIG falls back to $HOME/.kube/config.
+        std.sys.Env.Test.unset("KUBECONFIG")
+        let from_home = load_kubeconfig(.None, .None)?
+        assert from_home.server_url == "https://home.local:6443"
+        assert from_home.default_ns == "home-ns"
+
+        // Missing file produces ConfigError.IoMessage.
+        let missing = try load_kubeconfig(.Some("/does/not/exist"), .None)
+        let .Err(err) = missing else { assert false }
+        assert err is .IoMessage { .. }
+    }
+}
+
+test "AC-211 load_in_cluster_from loads IPv4, IPv6 bracketed, optional namespace, and missing env" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/sa")?
+        std.sys.write_text("/sa/token", "sa-jwt-token\n")?
+        std.sys.write_text("/sa/ca.crt", "-----BEGIN CERTIFICATE-----\nSA-CA\n-----END CERTIFICATE-----\n")?
+        std.sys.write_text("/sa/namespace", "kube-system\n")?
+
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_PORT", "443")
+
+        let cfg = load_in_cluster_from("/sa")?
+        assert cfg.server_url == "https://10.96.0.1:443"
+        assert cfg.default_ns == "kube-system"
+        assert cfg.auth == marrow.kube.AuthConfig.BearerToken("sa-jwt-token")
+        assert cfg.ca_pem == .Some("-----BEGIN CERTIFICATE-----\nSA-CA\n-----END CERTIFICATE-----\n")
+        assert !cfg.insecure_skip_tls_verify
+
+        // IPv6 host is bracketed automatically.
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_HOST", "fd00::1")
+        std.sys.Fs.remove("/sa/namespace")?
+        let ipv6_cfg = load_in_cluster_from("/sa")?
+        assert ipv6_cfg.server_url == "https://[fd00::1]:443"
+        assert ipv6_cfg.default_ns == "default"
+
+        // Missing KUBERNETES_SERVICE_HOST fails cleanly.
+        std.sys.Env.Test.unset("KUBERNETES_SERVICE_HOST")
+        let not_in_cluster = try load_in_cluster_from("/sa")
+        let .Err(err) = not_in_cluster else { assert false }
+        assert err is .MissingField { .. }
+    }
+}
+
+test "AC-211 load_auto uses existing kubeconfig and falls back to in-cluster" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/var/run/secrets/kubernetes.io/serviceaccount")?
+        std.sys.write_text("/var/run/secrets/kubernetes.io/serviceaccount/token", "pod-tok")?
+        std.sys.write_text("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt", "POD-CA")?
+        std.sys.write_text("/var/run/secrets/kubernetes.io/serviceaccount/namespace", "prod")?
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_PORT", "443")
+
+        // No kubeconfig present -> falls back to in-cluster.
+        let in_cfg = load_auto(.None)?
+        assert in_cfg.server_url == "https://10.96.0.1:443"
+        assert in_cfg.default_ns == "prod"
+
+        // Once KUBECONFIG exists on disk, load_auto prefers kubeconfig.
+        std.sys.Fs.make_dir_all("/local")?
+        std.sys.write_text("/local/kube.yaml", sample_kubeconfig_simple("http://127.0.0.1:8001", "dev"))?
+        std.sys.Env.Test.set("KUBECONFIG", "/local/kube.yaml")
+        let kc_cfg = load_auto(.None)?
+        assert kc_cfg.server_url == "http://127.0.0.1:8001"
+        assert kc_cfg.default_ns == "dev"
+    }
+}
+
+test "NFR-203 random_sip_seed and new_random_string_map seed StringMap from std.sys.Random" {
+    provide { std.sys.Random.Fixed } {
+        let seed = random_sip_seed()?
+        assert seed.len == 16
+
+        let labels = new_random_string_map()?
+        labels.set("app", "marrow")
+        labels.set("tier", "operator")
+        assert labels.len() == 2
+        assert labels.get_view("app") == .Some("marrow")
+        assert labels.get_view("tier") == .Some("operator")
+    }
+}

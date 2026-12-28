@@ -1,0 +1,499 @@
+namespace marrow.schema
+
+/// Kubernetes RBAC API verb permitted by a `PolicyRule`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum Verb {
+    /// Read a single resource (`get`).
+    Get,
+    /// List a collection of resources (`list`).
+    List,
+    /// Open a watch stream (`watch`).
+    Watch,
+    /// Create new resources (`create`).
+    Create,
+    /// Full replacement updates (`update`).
+    Update,
+    /// Partial patch updates and Server-Side Apply (`patch`).
+    Patch,
+    /// Delete a single resource (`delete`).
+    Delete,
+    /// Bulk delete a collection (`deletecollection`).
+    DeleteCollection,
+    /// Wildcard granting all verbs (`*`).
+    All,
+}
+
+/// Returns the Kubernetes RBAC wire string for `v`.
+pub fn Verb.as_str(v: Verb) -> str {
+    match v {
+        .Get => "get"
+        .List => "list"
+        .Watch => "watch"
+        .Create => "create"
+        .Update => "update"
+        .Patch => "patch"
+        .Delete => "delete"
+        .DeleteCollection => "deletecollection"
+        .All => "*"
+    }
+}
+
+/// Returns standard read-only RBAC verbs (`get`, `list`, `watch`).
+pub fn Verb.read_only() -> Vec<Verb> {
+    [.Get, .List, .Watch]
+}
+
+/// Returns standard full CRUD + watch RBAC verbs (`get`, `list`, `watch`, `create`, `update`,
+/// `patch`, `delete`).
+pub fn Verb.read_write() -> Vec<Verb> {
+    [.Get, .List, .Watch, .Create, .Update, .Patch, .Delete]
+}
+
+/// Returns RBAC verbs needed for `/status` subresource updates (`get`, `patch`, `update`).
+pub fn Verb.status_write() -> Vec<Verb> {
+    [.Get, .Patch, .Update]
+}
+
+/// Returns RBAC verbs needed for `/finalizers` subresource updates (`update`).
+pub fn Verb.finalizers_write() -> Vec<Verb> {
+    [.Update]
+}
+
+/// Single Kubernetes `rbac.authorization.k8s.io/v1` `PolicyRule`.
+@derive(std.Eq, std.Show)
+pub struct PolicyRule {
+    /// API group names (`""` represents the core `v1` group).
+    pub api_groups: Vec<str>,
+    /// Plural resource names (including subresources such as `"cronjobs/status"`).
+    pub resources: Vec<str>,
+    /// Optional list of specific resource names this rule applies to.
+    pub resource_names: Vec<str> = [],
+    /// Permitted RBAC verbs.
+    pub verbs: Vec<Verb>,
+}
+
+/// Constructs a `PolicyRule` with `api_groups`, `resources`, and `verbs`.
+pub fn PolicyRule.new(move api_groups: Vec<str>, move resources: Vec<str>, move verbs: Vec<Verb>) -> PolicyRule {
+    PolicyRule {
+        api_groups: move api_groups,
+        resources: move resources,
+        verbs: move verbs,
+    }
+}
+
+/// Constructs a `PolicyRule` targeting `gvr` with `verbs`.
+pub fn PolicyRule.for_gvr(gvr: marrow.core.Gvr, move verbs: Vec<Verb>) -> PolicyRule {
+    PolicyRule {
+        api_groups: [gvr.group.clone()],
+        resources: [gvr.resource.clone()],
+        verbs: move verbs,
+    }
+}
+
+/// Constructs a read-only (`get`, `list`, `watch`) `PolicyRule` targeting `gvr`.
+pub fn PolicyRule.read_only(gvr: marrow.core.Gvr) -> PolicyRule {
+    PolicyRule.for_gvr(gvr, Verb.read_only())
+}
+
+/// Constructs a `/status` subresource `PolicyRule` (`get`, `patch`, `update`) for `gvr`.
+pub fn PolicyRule.for_status(gvr: marrow.core.Gvr) -> PolicyRule {
+    PolicyRule {
+        api_groups: [gvr.group.clone()],
+        resources: ["${gvr.resource}/status"],
+        verbs: Verb.status_write(),
+    }
+}
+
+/// Constructs a `/finalizers` subresource `PolicyRule` (`update`) for `gvr`.
+pub fn PolicyRule.for_finalizers(gvr: marrow.core.Gvr) -> PolicyRule {
+    PolicyRule {
+        api_groups: [gvr.group.clone()],
+        resources: ["${gvr.resource}/finalizers"],
+        verbs: Verb.finalizers_write(),
+    }
+}
+
+/// Constructs a `PolicyRule` targeting `crd`'s group and plural resource with `verbs`.
+pub fn PolicyRule.for_crd(crd: CrdSpec, move verbs: Vec<Verb>) -> PolicyRule {
+    PolicyRule {
+        api_groups: [crd.group.clone()],
+        resources: [crd.plural.clone()],
+        verbs: move verbs,
+    }
+}
+
+/// Restricts `r` to specific `resourceNames`.
+pub fn PolicyRule.resource_names(move r: PolicyRule, move names: Vec<str>) -> PolicyRule {
+    r.resource_names = move names
+    r
+}
+
+priv fn dedup_sort_strs(move xs: Vec<str>) -> Vec<str> {
+    xs.sort()
+    let out: Vec<str> = Vec.with_capacity<str>(xs.len())
+    for i in 0..xs.len() {
+        if out.is_empty() || out[out.len() - 1] != xs[i] {
+            out.push(xs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn dedup_sort_verbs(move vs: Vec<Verb>) -> Vec<Verb> {
+    vs.sort_by { a, b =>
+        let sa = a.as_str()
+        let sb = b.as_str()
+        if sa < sb {
+            .Less
+        } else if sa > sb {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<Verb> = Vec.with_capacity<Verb>(vs.len())
+    for i in 0..vs.len() {
+        if out.is_empty() || out[out.len() - 1] != vs[i] {
+            out.push(vs[i])
+        }
+    }
+    out
+}
+
+priv fn compare_str_slices(a: [str], b: [str]) -> Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+    }
+    if a.len < b.len {
+        .Less
+    } else if a.len > b.len {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_verb_slices(a: [Verb], b: [Verb]) -> Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let sa = a[i].as_str()
+        let sb = b[i].as_str()
+        if sa < sb {
+            return .Less
+        }
+        if sa > sb {
+            return .Greater
+        }
+    }
+    if a.len < b.len {
+        .Less
+    } else if a.len > b.len {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_rules(a: PolicyRule, b: PolicyRule) -> Ordering {
+    let g = compare_str_slices(a.api_groups, b.api_groups)
+    if g != .Equal {
+        return g
+    }
+    let r = compare_str_slices(a.resources, b.resources)
+    if r != .Equal {
+        return r
+    }
+    let rn = compare_str_slices(a.resource_names, b.resource_names)
+    if rn != .Equal {
+        return rn
+    }
+    compare_verb_slices(a.verbs, b.verbs)
+}
+
+/// Canonicalizes `rules` for minimal, diff-stable RBAC output:
+/// 1. Deduplicates and sorts `api_groups`, `resources`, `resource_names`, and `verbs` within each rule.
+/// 2. Merges rules sharing identical `(api_groups, resources, resource_names)` by unioning their verbs.
+/// 3. Sorts the resulting rules deterministically.
+pub fn canonicalize_rules(move rules: Vec<PolicyRule>) -> Vec<PolicyRule> {
+    let norm: Vec<PolicyRule> = Vec.with_capacity<PolicyRule>(rules.len())
+    for i in 0..rules.len() {
+        let r = rules[i]
+        norm.push(PolicyRule {
+            api_groups: dedup_sort_strs(r.api_groups.clone()),
+            resources: dedup_sort_strs(r.resources.clone()),
+            resource_names: dedup_sort_strs(r.resource_names.clone()),
+            verbs: dedup_sort_verbs(r.verbs.clone()),
+        })
+    }
+
+    norm.sort_by { a, b => compare_rules(a, b) }
+
+    let merged: Vec<PolicyRule> = Vec.with_capacity<PolicyRule>(norm.len())
+    for i in 0..norm.len() {
+        let cur = norm[i]
+        if !merged.is_empty() {
+            let last_idx = merged.len() - 1
+            let same_target = merged[last_idx].api_groups == cur.api_groups
+                && merged[last_idx].resources == cur.resources
+                && merged[last_idx].resource_names == cur.resource_names
+            if same_target {
+                let combined: Vec<Verb> = Vec.with_capacity<Verb>(merged[last_idx].verbs.len() + cur.verbs.len())
+                for j in 0..merged[last_idx].verbs.len() {
+                    combined.push(merged[last_idx].verbs[j])
+                }
+                for j in 0..cur.verbs.len() {
+                    combined.push(cur.verbs[j])
+                }
+                let next_rule = PolicyRule {
+                    api_groups: merged[last_idx].api_groups.clone(),
+                    resources: merged[last_idx].resources.clone(),
+                    resource_names: merged[last_idx].resource_names.clone(),
+                    verbs: dedup_sort_verbs(move combined),
+                }
+                let _ = merged.pop() catch { NotFound {} => continue }
+                merged.push(move next_rule)
+                continue
+            }
+        }
+        merged.push(cur.clone())
+    }
+    merged
+}
+
+/// Declarative model of a Kubernetes `rbac.authorization.k8s.io/v1` `ClusterRole`.
+@derive(std.Eq)
+pub struct ClusterRoleSpec {
+    /// ClusterRole name (`metadata.name`).
+    pub name: str,
+    /// Labels attached to `metadata.labels`.
+    pub labels: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Annotations attached to `metadata.annotations`.
+    pub annotations: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Policy rules granted by this ClusterRole.
+    pub rules: Vec<PolicyRule> = [],
+}
+
+/// Constructs an empty `ClusterRoleSpec` named `name`.
+pub fn ClusterRoleSpec.new(name: str) -> ClusterRoleSpec {
+    ClusterRoleSpec { name: name.clone() }
+}
+
+/// Adds or replaces label `(k, v)` on `r.labels`.
+pub fn ClusterRoleSpec.label(move r: ClusterRoleSpec, k: str, v: str) -> ClusterRoleSpec {
+    r.labels.set(k, v)
+    r
+}
+
+/// Adds or replaces annotation `(k, v)` on `r.annotations`.
+pub fn ClusterRoleSpec.annotation(move r: ClusterRoleSpec, k: str, v: str) -> ClusterRoleSpec {
+    r.annotations.set(k, v)
+    r
+}
+
+/// Appends a single `PolicyRule` to `r.rules`.
+pub fn ClusterRoleSpec.rule(move r: ClusterRoleSpec, move rule: PolicyRule) -> ClusterRoleSpec {
+    r.rules.push(move rule)
+    r
+}
+
+/// Appends multiple `PolicyRule` entries to `r.rules`.
+pub fn ClusterRoleSpec.rules(move r: ClusterRoleSpec, move rules: Vec<PolicyRule>) -> ClusterRoleSpec {
+    for i in 0..rules.len() {
+        r.rules.push(rules[i].clone())
+    }
+    r
+}
+
+/// Declarative model of a Kubernetes `rbac.authorization.k8s.io/v1` namespaced `Role`.
+@derive(std.Eq)
+pub struct RoleSpec {
+    /// Namespace containing this Role (emitted as `metadata.namespace` in YAML).
+    pub ns: str,
+    /// Role name (`metadata.name`).
+    pub name: str,
+    /// Labels attached to `metadata.labels`.
+    pub labels: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Annotations attached to `metadata.annotations`.
+    pub annotations: marrow.core.StringMap = marrow.core.StringMap.new(),
+    /// Policy rules granted by this Role.
+    pub rules: Vec<PolicyRule> = [],
+}
+
+/// Constructs an empty `RoleSpec` in namespace `ns` named `name`.
+pub fn RoleSpec.new(ns: str, name: str) -> RoleSpec {
+    RoleSpec { ns: ns.clone(), name: name.clone() }
+}
+
+/// Adds or replaces label `(k, v)` on `r.labels`.
+pub fn RoleSpec.label(move r: RoleSpec, k: str, v: str) -> RoleSpec {
+    r.labels.set(k, v)
+    r
+}
+
+/// Adds or replaces annotation `(k, v)` on `r.annotations`.
+pub fn RoleSpec.annotation(move r: RoleSpec, k: str, v: str) -> RoleSpec {
+    r.annotations.set(k, v)
+    r
+}
+
+/// Appends a single `PolicyRule` to `r.rules`.
+pub fn RoleSpec.rule(move r: RoleSpec, move rule: PolicyRule) -> RoleSpec {
+    r.rules.push(move rule)
+    r
+}
+
+/// Appends multiple `PolicyRule` entries to `r.rules`.
+pub fn RoleSpec.rules(move r: RoleSpec, move rules: Vec<PolicyRule>) -> RoleSpec {
+    for i in 0..rules.len() {
+        r.rules.push(rules[i].clone())
+    }
+    r
+}
+
+priv fn validate_rbac_name(name: str, path: str) fails { Error } {
+    let hint = "provide a non-empty Kubernetes RBAC name without whitespace, '/', or '%' (for example 'cronjob-manager-role')"
+    if name.is_empty() || name == "." || name == ".." {
+        fail Error.new(path, "RBAC name '${name}' must be non-empty and not '.' or '..'", hint)
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= ' ' || b == '/' || b == '%' || b == 0x7f {
+            fail Error.new(path, "RBAC name '${name}' contains an invalid character", hint)
+        }
+    }
+}
+
+priv fn validate_policy_rules(rules: [PolicyRule], root: str) fails { Error } {
+    if rules.len == 0 {
+        fail Error.new(
+            "${root}.rules",
+            "RBAC manifest must define at least one PolicyRule",
+            "add a rule with .rule(PolicyRule.for_gvr(...))",
+        )
+    }
+    for i in 0..rules.len {
+        let rule = rules[i]
+        if rule.api_groups.is_empty() {
+            fail Error.new(
+                "${root}.rules[${i}].apiGroups",
+                "PolicyRule must specify at least one API group (use \"\" for core v1)",
+                "pass [\"\"] for core resources or [\"apps\"] for grouped resources",
+            )
+        }
+        if rule.resources.is_empty() {
+            fail Error.new(
+                "${root}.rules[${i}].resources",
+                "PolicyRule must specify at least one resource",
+                "pass plural resource names such as [\"pods\"] or [\"cronjobs/status\"]",
+            )
+        }
+        for j in 0..rule.resources.len() {
+            if rule.resources[j].trim().is_empty() {
+                fail Error.new(
+                    "${root}.rules[${i}].resources[${j}]",
+                    "PolicyRule resource name must not be empty",
+                    "specify a plural Kubernetes resource name",
+                )
+            }
+        }
+        for j in 0..rule.resource_names.len() {
+            if rule.resource_names[j].trim().is_empty() {
+                fail Error.new(
+                    "${root}.rules[${i}].resourceNames[${j}]",
+                    "PolicyRule resourceName must not be empty",
+                    "remove empty entries from .resource_names(...)",
+                )
+            }
+        }
+        if rule.verbs.is_empty() {
+            fail Error.new(
+                "${root}.rules[${i}].verbs",
+                "PolicyRule must specify at least one verb",
+                "pass verbs such as Verb.read_only() or [.Get, .List]",
+            )
+        }
+    }
+}
+
+priv fn write_policy_rules_yaml(mut out: std.bytes.Bytes, rules: [PolicyRule]) {
+    write_yaml_key_header(mut out, 0, "rules")
+    for i in 0..rules.len {
+        let rule = rules[i]
+        out.push_str("  - apiGroups:\n")
+        for j in 0..rule.api_groups.len() {
+            out.push_str("      - ")
+            write_yaml_str(mut out, rule.api_groups[j])
+            out.push_byte('\n')
+        }
+        write_yaml_str_list(mut out, 4, "resources", rule.resources)
+        write_yaml_str_list(mut out, 4, "resourceNames", rule.resource_names)
+        write_yaml_key_header(mut out, 4, "verbs")
+        for j in 0..rule.verbs.len() {
+            out.push_str("      - ")
+            write_yaml_str(mut out, rule.verbs[j].as_str())
+            out.push_byte('\n')
+        }
+    }
+}
+
+/// Validates `r` (name, metadata keys, and policy rules).
+pub fn ClusterRoleSpec.validate(r: ClusterRoleSpec) fails { Error } {
+    validate_rbac_name(r.name, "clusterRole.name")?
+    validate_string_map_keys(r.labels, "clusterRole.metadata.labels")?
+    validate_string_map_keys(r.annotations, "clusterRole.metadata.annotations")?
+    validate_policy_rules(r.rules, "clusterRole")?
+}
+
+/// Validates `r`, canonicalizes its rules, and emits deterministic `rbac.authorization.k8s.io/v1`
+/// `ClusterRole` YAML.
+pub fn ClusterRoleSpec.to_yaml(r: ClusterRoleSpec) -> str fails { Error } {
+    r.validate()?
+    let canonical = canonicalize_rules(r.rules.clone())
+    let out = std.bytes.Bytes.with_capacity(256)
+    write_yaml_kv_str(mut out, 0, "apiVersion", "rbac.authorization.k8s.io/v1")
+    write_yaml_kv_str(mut out, 0, "kind", "ClusterRole")
+    write_yaml_key_header(mut out, 0, "metadata")
+    write_yaml_kv_str(mut out, 2, "name", r.name)
+    write_yaml_string_map(mut out, 2, "labels", r.labels)
+    write_yaml_string_map(mut out, 2, "annotations", r.annotations)
+    write_policy_rules_yaml(mut out, canonical)
+    out.to_str() catch {
+        std.Malformed { .. } => fail Error.new("clusterRole", "emitted YAML is not valid UTF-8", "check string fields for valid UTF-8")
+    }
+}
+
+/// Validates `r` (namespace, name, metadata keys, and policy rules).
+pub fn RoleSpec.validate(r: RoleSpec) fails { Error } {
+    marrow.core.validate_dns1123_label(r.ns) catch {
+        err => fail Error.new("role.namespace", err.reason, err.hint)
+    }
+    validate_rbac_name(r.name, "role.name")?
+    validate_string_map_keys(r.labels, "role.metadata.labels")?
+    validate_string_map_keys(r.annotations, "role.metadata.annotations")?
+    validate_policy_rules(r.rules, "role")?
+}
+
+/// Validates `r`, canonicalizes its rules, and emits deterministic `rbac.authorization.k8s.io/v1`
+/// `Role` YAML (with `metadata.namespace`).
+pub fn RoleSpec.to_yaml(r: RoleSpec) -> str fails { Error } {
+    r.validate()?
+    let canonical = canonicalize_rules(r.rules.clone())
+    let out = std.bytes.Bytes.with_capacity(256)
+    write_yaml_kv_str(mut out, 0, "apiVersion", "rbac.authorization.k8s.io/v1")
+    write_yaml_kv_str(mut out, 0, "kind", "Role")
+    write_yaml_key_header(mut out, 0, "metadata")
+    write_yaml_kv_str(mut out, 2, "name", r.name)
+    write_yaml_kv_str(mut out, 2, "namespace", r.ns)
+    write_yaml_string_map(mut out, 2, "labels", r.labels)
+    write_yaml_string_map(mut out, 2, "annotations", r.annotations)
+    write_policy_rules_yaml(mut out, canonical)
+    out.to_str() catch {
+        std.Malformed { .. } => fail Error.new("role", "emitted YAML is not valid UTF-8", "check string fields for valid UTF-8")
+    }
+}

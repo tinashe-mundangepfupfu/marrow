@@ -1,0 +1,591 @@
+namespace marrow.ctrl
+
+/// Change produced when applying a write or relist to a `Store<T>`.
+@derive(std.Eq, std.Show, Copy)
+pub enum StoreDiff<T> {
+    /// Object did not previously exist in the store.
+    Added(T),
+    /// Existing object was replaced with a newer version.
+    Updated {
+        /// Previous cached snapshot before the update.
+        old_obj: T,
+        /// New cached snapshot after the update.
+        new_obj: T,
+    },
+    /// Object was removed from the store (via watch `DELETED` or `410 Gone` relist pruning).
+    Deleted(T),
+}
+
+priv struct IndexExtractor<T> {
+    name: str,
+    key_fn: fn(T) -> Vec<str>,
+}
+
+priv struct StoreState<T> {
+    items: Map<marrow.core.NamespacedName, T>,
+    buckets: Map<str, Map<str, Vec<marrow.core.NamespacedName>>>,
+    synced: bool,
+    last_rv: str,
+}
+
+priv fn insert_sorted_unique_key(
+    mut list: Vec<marrow.core.NamespacedName>,
+    key: marrow.core.NamespacedName,
+) {
+    for i in 0..list.len() {
+        if list[i] == key {
+            return
+        }
+    }
+    list.push(key.clone())
+    list.sort()
+}
+
+priv fn remove_key_from_list(
+    mut list: Vec<marrow.core.NamespacedName>,
+    key: marrow.core.NamespacedName,
+) {
+    let idx: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i] == key {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(remove_at) = idx else { return }
+    let next: Vec<marrow.core.NamespacedName> = []
+    for i in 0..list.len() {
+        if i != remove_at {
+            next.push(list[i].clone())
+        }
+    }
+    list = move next
+}
+
+priv fn bucket_add_values(
+    mut buckets: Map<str, Map<str, Vec<marrow.core.NamespacedName>>>,
+    index_name: str,
+    key: marrow.core.NamespacedName,
+    vals: Vec<str>,
+) {
+    let idx_map = buckets.remove(index_name) ?? Map.new<str, Vec<marrow.core.NamespacedName>>()
+    for i in 0..vals.len() {
+        let v = vals[i].clone()
+        let list = idx_map.remove(v) ?? []
+        insert_sorted_unique_key(mut list, key)
+        idx_map.insert(move v, move list)
+    }
+    buckets.insert(index_name.clone(), move idx_map)
+}
+
+priv fn bucket_remove_values(
+    mut buckets: Map<str, Map<str, Vec<marrow.core.NamespacedName>>>,
+    index_name: str,
+    key: marrow.core.NamespacedName,
+    vals: Vec<str>,
+) {
+    let .Some(idx_map) = buckets.remove(index_name) else { return }
+    for i in 0..vals.len() {
+        let v = vals[i].clone()
+        if idx_map.remove(v) is .Some(list) {
+            remove_key_from_list(mut list, key)
+            if !list.is_empty() {
+                idx_map.insert(move v, move list)
+            }
+        }
+    }
+    buckets.insert(index_name.clone(), move idx_map)
+}
+
+priv fn rebuild_all_buckets<T: std.Clone>(
+    mut st: StoreState<T>,
+    indexers: Vec<IndexExtractor<T>>,
+) {
+    let next_buckets = Map.new<str, Map<str, Vec<marrow.core.NamespacedName>>>()
+    let keys = sorted_keys_of(st.items)
+    for idx_i in 0..indexers.len() {
+        let ext = indexers[idx_i]
+        let idx_map = Map.new<str, Vec<marrow.core.NamespacedName>>()
+        for ki in 0..keys.len() {
+            let k = keys[ki].clone()
+            if st.items.lookup(k) is .Some(obj) {
+                let f = ext.key_fn
+                let vals = f(obj)
+                for vi in 0..vals.len() {
+                    let v = vals[vi].clone()
+                    let list = idx_map.remove(v) ?? []
+                    insert_sorted_unique_key(mut list, k)
+                    idx_map.insert(move v, move list)
+                }
+            }
+        }
+        next_buckets.insert(ext.name.clone(), move idx_map)
+    }
+    st.buckets = move next_buckets
+}
+
+priv fn sorted_keys_of<T>(
+    items: Map<marrow.core.NamespacedName, T>,
+) -> Vec<marrow.core.NamespacedName> {
+    let out: Vec<marrow.core.NamespacedName> = []
+    let ks = items.keys_view()
+    for i in 0..ks.len {
+        out.push(ks[i].clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn clone_indexers<T>(indexers: Vec<IndexExtractor<T>>) -> Vec<IndexExtractor<T>> {
+    let out: Vec<IndexExtractor<T>> = []
+    for i in 0..indexers.len() {
+        out.push(IndexExtractor {
+            name: indexers[i].name.clone(),
+            key_fn: indexers[i].key_fn,
+        })
+    }
+    out
+}
+
+/// Thread-safe, `Shareable` read handle to a `Store<T>` cache (including secondary index
+/// queries) that can be freely borrowed across `fork` tasks.
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `StoreReader.close(move r)`.
+pub struct StoreReader<T> {
+    priv state: std.sync.Shared<std.sync.Mutex<StoreState<T>>>,
+}
+
+/// Constructs a new empty `StoreReader<T>` that can be shared across tasks and attached to one
+/// or more `Store<T>` writers via `Store.from_reader`.
+pub fn StoreReader.new<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>() -> StoreReader<T> {
+    let st = StoreState<T> {
+        items: Map.new<marrow.core.NamespacedName, T>(),
+        buckets: Map.new<str, Map<str, Vec<marrow.core.NamespacedName>>>(),
+        synced: false,
+        last_rv: "",
+    }
+    StoreReader { state: std.sync.Shared.new_mutex<StoreState<T>>(move st) }
+}
+
+/// Clones a shared `StoreReader<T>` referencing the same underlying cache.
+pub fn StoreReader.share<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+) -> StoreReader<T> {
+    StoreReader { state: r.state.share() }
+}
+
+/// Returns a cloned snapshot of the object with `key`, or `.None` if absent.
+pub fn StoreReader.get<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+    key: marrow.core.NamespacedName,
+) -> Option<T> {
+    let out: Option<T> = .None
+    r.state.with_mutex { mut st =>
+        out = st.items.lookup(key)
+    }
+    out
+}
+
+/// Returns `true` when `key` is currently present in `r`.
+pub fn StoreReader.contains<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+    key: marrow.core.NamespacedName,
+) -> bool {
+    r.state.with_mutex { mut st =>
+        st.items.contains(key)
+    }
+}
+
+/// Returns all cached objects sorted deterministically by `NamespacedName`.
+pub fn StoreReader.list<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+) -> Vec<T> {
+    let out: Vec<T> = []
+    r.state.with_mutex { mut st =>
+        let keys = sorted_keys_of(st.items)
+        for i in 0..keys.len() {
+            if st.items.lookup(keys[i]) is .Some(obj) {
+                out.push(move obj)
+            }
+        }
+    }
+    out
+}
+
+/// Returns all cached objects in namespace `ns` sorted deterministically by `NamespacedName`.
+pub fn StoreReader.list_ns<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+    ns: str,
+) -> Vec<T> {
+    let out: Vec<T> = []
+    r.state.with_mutex { mut st =>
+        let keys = sorted_keys_of(st.items)
+        for i in 0..keys.len() {
+            if keys[i].ns == ns {
+                if st.items.lookup(keys[i]) is .Some(obj) {
+                    out.push(move obj)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns all cached objects indexed under `(index_name, index_value)` sorted deterministically
+/// by `NamespacedName`.
+pub fn StoreReader.by_index<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+    index_name: str,
+    index_value: str,
+) -> Vec<T> {
+    let out: Vec<T> = []
+    r.state.with_mutex { mut st =>
+        if st.buckets.get_view(index_name) is .Some(idx_map) {
+            if idx_map.get_view(index_value) is .Some(keys) {
+                for j in 0..keys.len() {
+                    if st.items.lookup(keys[j]) is .Some(obj) {
+                        out.push(move obj)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the number of cached objects in `r`.
+pub fn StoreReader.len<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+) -> u64 {
+    r.state.with_mutex { mut st =>
+        st.items.len()
+    }
+}
+
+/// Returns `true` once `replace_all` has completed at least once.
+pub fn StoreReader.has_synced<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+) -> bool {
+    r.state.with_mutex { mut st =>
+        st.synced
+    }
+}
+
+/// Returns the most recent `resourceVersion` observed by `r`.
+pub fn StoreReader.last_rv<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    r: StoreReader<T>,
+) -> str {
+    r.state.with_mutex { mut st =>
+        st.last_rv.clone()
+    }
+}
+
+/// Releases this `StoreReader<T>` handle.
+pub fn StoreReader.close<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    move r: StoreReader<T>,
+) {
+    let StoreReader { state } = move r
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Thread-safe local Kubernetes resource cache with secondary field indexes and deterministic
+/// key-sorted snapshots.
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `Store.close(move s)`. Use `Store.reader(s)` to obtain a `Shareable` read handle for `fork`
+/// tasks.
+pub struct Store<T> {
+    priv state: std.sync.Shared<std.sync.Mutex<StoreState<T>>>,
+    priv indexers: Vec<IndexExtractor<T>>,
+}
+
+/// Constructs a new empty `Store<T>`.
+pub fn Store.new<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>() -> Store<T> {
+    let st = StoreState<T> {
+        items: Map.new<marrow.core.NamespacedName, T>(),
+        buckets: Map.new<str, Map<str, Vec<marrow.core.NamespacedName>>>(),
+        synced: false,
+        last_rv: "",
+    }
+    Store {
+        state: std.sync.Shared.new_mutex<StoreState<T>>(move st),
+        indexers: [],
+    }
+}
+
+/// Attaches a `Store<T>` handle to the same underlying cache as `reader`.
+pub fn Store.from_reader<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    reader: StoreReader<T>,
+) -> Store<T> {
+    Store {
+        state: reader.state.share(),
+        indexers: [],
+    }
+}
+
+/// Extracts a `Shareable` `StoreReader<T>` handle referencing the same underlying cache.
+pub fn Store.reader<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+) -> StoreReader<T> {
+    StoreReader { state: s.state.share() }
+}
+
+/// Fluent builder registering a secondary field index named `name` extracted by non-capturing
+/// `key_fn` and backfilling any already-cached objects.
+pub fn Store.with_index<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    move s: Store<T>,
+    name: str,
+    key_fn: fn(T) -> Vec<str>,
+) -> Store<T> {
+    let replaced = for i in 0..s.indexers.len() {
+        if s.indexers[i].name == name {
+            s.indexers[i] = IndexExtractor { name: name.clone(), key_fn: key_fn }
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        s.indexers.push(IndexExtractor { name: name.clone(), key_fn: key_fn })
+    }
+    s.state.with_mutex { mut st =>
+        rebuild_all_buckets(mut st, s.indexers)
+    }
+    move s
+}
+
+/// Clones a shared handle referencing the same underlying `Store<T>` and index extractors.
+pub fn Store.share<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+) -> Store<T> {
+    Store {
+        state: s.state.share(),
+        indexers: clone_indexers(s.indexers),
+    }
+}
+
+/// Returns a cloned snapshot of the object with `key`, or `.None` if absent.
+pub fn Store.get<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+    key: marrow.core.NamespacedName,
+) -> Option<T> {
+    let out: Option<T> = .None
+    s.state.with_mutex { mut st =>
+        out = st.items.lookup(key)
+    }
+    out
+}
+
+/// Returns `true` when `key` is currently present in `s`.
+pub fn Store.contains<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+    key: marrow.core.NamespacedName,
+) -> bool {
+    s.state.with_mutex { mut st =>
+        st.items.contains(key)
+    }
+}
+
+/// Returns all cached objects sorted deterministically by `NamespacedName`.
+pub fn Store.list<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+) -> Vec<T> {
+    let out: Vec<T> = []
+    s.state.with_mutex { mut st =>
+        let keys = sorted_keys_of(st.items)
+        for i in 0..keys.len() {
+            if st.items.lookup(keys[i]) is .Some(obj) {
+                out.push(move obj)
+            }
+        }
+    }
+    out
+}
+
+/// Returns all cached objects in namespace `ns` sorted deterministically by `NamespacedName`.
+pub fn Store.list_ns<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+    ns: str,
+) -> Vec<T> {
+    let out: Vec<T> = []
+    s.state.with_mutex { mut st =>
+        let keys = sorted_keys_of(st.items)
+        for i in 0..keys.len() {
+            if keys[i].ns == ns {
+                if st.items.lookup(keys[i]) is .Some(obj) {
+                    out.push(move obj)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns all cached objects indexed under `(index_name, index_value)` sorted deterministically
+/// by `NamespacedName`.
+pub fn Store.by_index<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+    index_name: str,
+    index_value: str,
+) -> Vec<T> {
+    let out: Vec<T> = []
+    s.state.with_mutex { mut st =>
+        if st.buckets.get_view(index_name) is .Some(idx_map) {
+            if idx_map.get_view(index_value) is .Some(keys) {
+                for j in 0..keys.len() {
+                    if st.items.lookup(keys[j]) is .Some(obj) {
+                        out.push(move obj)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the number of cached objects in `s`.
+pub fn Store.len<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+) -> u64 {
+    s.state.with_mutex { mut st =>
+        st.items.len()
+    }
+}
+
+/// Returns `true` once `replace_all` has completed at least once.
+pub fn Store.has_synced<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+) -> bool {
+    s.state.with_mutex { mut st =>
+        st.synced
+    }
+}
+
+/// Returns the most recent `resourceVersion` observed by `s`.
+pub fn Store.last_rv<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+) -> str {
+    s.state.with_mutex { mut st =>
+        st.last_rv.clone()
+    }
+}
+
+/// Updates the recorded `resourceVersion` (for example on a `BOOKMARK` watch event).
+pub fn Store.set_rv<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+    rv: str,
+) {
+    s.state.with_mutex { mut st =>
+        st.last_rv = rv.clone()
+    }
+}
+
+/// Inserts or updates `obj` in `s`, maintaining all secondary indexes and returning the
+/// resulting `StoreDiff<T>`.
+pub fn Store.upsert<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+    obj: T,
+) -> StoreDiff<T> {
+    let meta = marrow.kube.Resource.meta(obj)
+    let key = meta.key()
+    let rv = meta.resource_version.clone()
+    let prev_opt: Option<T> = .None
+    s.state.with_mutex { mut st =>
+        if !rv.is_empty() {
+            st.last_rv = rv.clone()
+        }
+        let removed = st.items.remove(key)
+        if removed is .Some(old_obj) {
+            for i in 0..s.indexers.len() {
+                let f = s.indexers[i].key_fn
+                let old_vals = f(old_obj)
+                bucket_remove_values(mut st.buckets, s.indexers[i].name, key, old_vals)
+            }
+            prev_opt = .Some(move old_obj)
+        }
+        for i in 0..s.indexers.len() {
+            let f = s.indexers[i].key_fn
+            let new_vals = f(obj)
+            bucket_add_values(mut st.buckets, s.indexers[i].name, key, new_vals)
+        }
+        st.items.insert(key.clone(), obj.clone())
+    }
+    match move prev_opt {
+        .Some(old_obj) => StoreDiff.Updated { old_obj: move old_obj, new_obj: obj.clone() }
+        .None => StoreDiff.Added(obj.clone())
+    }
+}
+
+/// Removes `key` from `s` and all secondary indexes, returning the removed object if present.
+pub fn Store.delete<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+    key: marrow.core.NamespacedName,
+) -> Option<T> {
+    let out: Option<T> = .None
+    s.state.with_mutex { mut st =>
+        if st.items.remove(key) is .Some(old_obj) {
+            for i in 0..s.indexers.len() {
+                let f = s.indexers[i].key_fn
+                let old_vals = f(old_obj)
+                bucket_remove_values(mut st.buckets, s.indexers[i].name, key, old_vals)
+            }
+            out = .Some(move old_obj)
+        }
+    }
+    out
+}
+
+/// Atomically replaces the entire store contents with `items` at resource version `rv`, marks
+/// `has_synced() == true`, rebuilds all secondary indexes, and returns deterministic sorted
+/// `StoreDiff<T>` entries (including `.Deleted` for pruned stale objects).
+pub fn Store.replace_all<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    s: Store<T>,
+    items: Vec<T>,
+    rv: str,
+) -> Vec<StoreDiff<T>> {
+    let diffs: Vec<StoreDiff<T>> = []
+    s.state.with_mutex { mut st =>
+        let next_map = Map.new<marrow.core.NamespacedName, T>()
+        for i in 0..items.len() {
+            let k = marrow.kube.Resource.meta(items[i]).key()
+            next_map.insert(move k, items[i].clone())
+        }
+
+        let next_keys = sorted_keys_of(next_map)
+        for i in 0..next_keys.len() {
+            let k = next_keys[i].clone()
+            if next_map.lookup(k) is .Some(new_obj) {
+                if st.items.lookup(k) is .Some(old_obj) {
+                    diffs.push(StoreDiff.Updated { old_obj: move old_obj, new_obj: move new_obj })
+                } else {
+                    diffs.push(StoreDiff.Added(move new_obj))
+                }
+            }
+        }
+
+        let old_keys = sorted_keys_of(st.items)
+        for i in 0..old_keys.len() {
+            let k = old_keys[i].clone()
+            if !next_map.contains(k) {
+                if st.items.lookup(k) is .Some(old_obj) {
+                    diffs.push(StoreDiff.Deleted(move old_obj))
+                }
+            }
+        }
+
+        st.items = move next_map
+        rebuild_all_buckets(mut st, s.indexers)
+        st.last_rv = rv.clone()
+        st.synced = true
+    }
+    diffs
+}
+
+/// Releases this `Store<T>` handle, freeing the cache once the final handle is closed.
+pub fn Store.close<T: marrow.kube.Resource + std.Clone + std.Storable + std.Portable>(
+    move s: Store<T>,
+) {
+    let Store { state, indexers: _ } = move s
+    std.sync.Shared.release_mutex(move state)
+}

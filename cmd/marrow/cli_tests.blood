@@ -1,0 +1,639 @@
+namespace marrow.cli
+
+priv layer FakeProcessOk: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "blood" && cmd.args.len() > 0 && cmd.args[0] == "--version" {
+            return std.sys.Output {
+                status: .Code { code: 0 },
+                stdout: "blood 0.0.23 (#test)\n",
+                stderr: "",
+                timed_out: false,
+                elapsed_ms: 1,
+            }
+        }
+        if cmd.program == "blood" && cmd.args.len() > 0 && cmd.args[0] == "test" {
+            return std.sys.Output {
+                status: .Code { code: 0 },
+                stdout: "passed: 5 (${std.text.join(cmd.args, " ")})\n",
+                stderr: "",
+                timed_out: false,
+                elapsed_ms: 2,
+            }
+        }
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        "/usr/local/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+
+    fn ignore_sigpipe() {}
+
+    fn exit(_code: u8) {}
+}
+
+priv layer FakeProcessVerifyFail: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "blood" {
+            return std.sys.Output {
+                status: .Code { code: 1 },
+                stdout: "",
+                stderr: "FAILED: Idempotency invariant violated\n",
+                timed_out: false,
+                elapsed_ms: 3,
+            }
+        }
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        "/usr/local/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+
+    fn ignore_sigpipe() {}
+
+    fn exit(_code: u8) {}
+}
+
+priv fn run_with_args(
+    args: [str],
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.clear_args()
+        for i in 0..args.len {
+            std.sys.Env.Test.push_arg(args[i])
+        }
+        let code = run_cli()
+        let out = std.sys.Stdio.Capture.stdout_text() catch {
+            std.Malformed { .. } => {
+                std.test.fail_msg("captured stdout was not valid UTF-8")
+                ""
+            }
+        }
+        let err = std.sys.Stdio.Capture.stderr_text() catch {
+            std.Malformed { .. } => {
+                std.test.fail_msg("captured stderr was not valid UTF-8")
+                ""
+            }
+        }
+        (code, out, err)
+    }
+}
+
+priv fn assert_true(ok: bool) needs { std.test.Asserts } {
+    std.test.assert_msg(ok, "assertion failed")
+}
+
+priv fn must_read_text(path: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.test.fail_msg("expected file '${path}': ${kind.message()}")
+            ""
+        }
+        std.Malformed { .. } => {
+            std.test.fail_msg("file '${path}' was not valid UTF-8")
+            ""
+        }
+    }
+}
+
+priv fn must_write_text(path: str, content: str) needs { std.sys.Fs, std.test.Asserts } {
+    std.sys.write_text(path, content) catch {
+        err => std.test.fail_msg("failed to write '${path}': ${err.kind.message()}")
+    }
+}
+
+test "cli_parses_all_subcommands_and_flags" {
+    let c_init = cli.parse_versioned<Command>(
+        "marrow",
+        marrow.core.version(),
+        ["init", "--domain", "example.io", "--name", "demo-op", "--dir", "/ws", "--toolchain", "0.0.23"],
+    ) catch {
+        u => {
+            std.test.fail_msg("init parse failed: ${cli.show(move u)}")
+            return
+        }
+    }
+    assert_true(c_init == .Init {
+        domain: "example.io",
+        name: "demo-op",
+        dir: "/ws",
+        toolchain: "0.0.23",
+    })
+
+    let c_api = cli.parse_versioned<Command>(
+        "marrow",
+        marrow.core.version(),
+        ["create", "api", "--group", "batch", "--version", "v1", "--kind", "CronJob"],
+    ) catch {
+        u => {
+            std.test.fail_msg("create api parse failed: ${cli.show(move u)}")
+            return
+        }
+    }
+    assert_true(c_api == .Create(.Api {
+        group: "batch",
+        version: "v1",
+        kind: "CronJob",
+        plural: .None,
+        scope: "namespaced",
+        dir: ".",
+    }))
+
+    let c_wh = cli.parse_versioned<Command>(
+        "marrow",
+        marrow.core.version(),
+        ["create", "webhook", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--defaulting", "--validating"],
+    ) catch {
+        u => {
+            std.test.fail_msg("create webhook parse failed: ${cli.show(move u)}")
+            return
+        }
+    }
+    assert_true(c_wh == .Create(.Webhook {
+        group: "batch",
+        version: "v1",
+        kind: "CronJob",
+        defaulting: true,
+        validating: true,
+        dir: ".",
+    }))
+
+    let c_gen_pos = cli.parse_versioned<Command>(
+        "marrow",
+        marrow.core.version(),
+        ["gen", "manifests", "--out", "config", "--check"],
+    ) catch {
+        u => {
+            std.test.fail_msg("gen positional parse failed: ${cli.show(move u)}")
+            return
+        }
+    }
+    assert_true(c_gen_pos == .Gen {
+        target: .Some("manifests"),
+        kind: .None,
+        dir: ".",
+        out: "config",
+        check: true,
+    })
+
+    let c_gen_flag = cli.parse_versioned<Command>(
+        "marrow",
+        marrow.core.version(),
+        ["gen", "--kind", "rbac", "--dir", "/ws", "--out", "out-rbac"],
+    ) catch {
+        u => {
+            std.test.fail_msg("gen --kind parse failed: ${cli.show(move u)}")
+            return
+        }
+    }
+    assert_true(c_gen_flag == .Gen {
+        target: .None,
+        kind: .Some("rbac"),
+        dir: "/ws",
+        out: "out-rbac",
+        check: false,
+    })
+
+    let c_verify = cli.parse_versioned<Command>(
+        "marrow",
+        marrow.core.version(),
+        ["verify", "--dir", "/ws", "--seed", "99", "--dry-run"],
+    ) catch {
+        u => {
+            std.test.fail_msg("verify parse failed: ${cli.show(move u)}")
+            return
+        }
+    }
+    assert_true(c_verify == .Verify {
+        dir: "/ws",
+        engine: "vm",
+        release: false,
+        target: .None,
+        seed: .Some(99),
+        dry_run: true,
+    })
+
+    let c_verify_native = cli.parse_versioned<Command>(
+        "marrow",
+        marrow.core.version(),
+        ["verify", "--dir", "/ws", "--engine", "native", "--release", "--target", "examples/cronjob", "--dry-run"],
+    ) catch {
+        u => {
+            std.test.fail_msg("verify native parse failed: ${cli.show(move u)}")
+            return
+        }
+    }
+    assert_true(c_verify_native == .Verify {
+        dir: "/ws",
+        engine: "native",
+        release: true,
+        target: .Some("examples/cronjob"),
+        seed: .None,
+        dry_run: true,
+    })
+
+    let c_doc = cli.parse_versioned<Command>(
+        "marrow",
+        marrow.core.version(),
+        ["doctor", "--dir", "/ws"],
+    ) catch {
+        u => {
+            std.test.fail_msg("doctor parse failed: ${cli.show(move u)}")
+            return
+        }
+    }
+    assert_true(c_doc == .Doctor { dir: "/ws" })
+}
+
+test "cli_help_and_version_output" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (code_h, out_h, _) = run_with_args(["--help"])
+        assert_true(code_h == 0)
+        assert_true(out_h.contains("marrow"))
+        assert_true(out_h.contains("init"))
+        assert_true(out_h.contains("create"))
+        assert_true(out_h.contains("gen"))
+        assert_true(out_h.contains("verify"))
+        assert_true(out_h.contains("doctor"))
+
+        let (code_v, out_v, _) = run_with_args(["--version"])
+        assert_true(code_v == 0)
+        assert_true(out_v.contains(marrow.core.version()))
+    }
+}
+
+test "naming_helpers_camel_snake_and_plural" {
+    assert_true(camel_to_snake("CronJob") == "cron_job")
+    assert_true(camel_to_snake("HTTPProxy") == "http_proxy")
+    assert_true(camel_to_snake("Widget") == "widget")
+    assert_true(default_plural("CronJob") == "cronjobs")
+    assert_true(ident_slug("my-operator") == "my_operator")
+    assert_true(dots_to_dashes("batch.example.io") == "batch-example-io")
+}
+
+test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (c1, out1, err1) = run_with_args([
+            "init", "--domain", "example.io", "--name", "demo-op", "--dir", "/ws",
+        ])
+        assert_true(c1 == 0)
+        assert_true(err1.is_empty())
+        assert_true(out1.contains("Initialized Marrow operator 'demo-op'"))
+
+        let ws_blood = must_read_text("/ws/workspace.blood")
+        assert_true(ws_blood.contains("toolchain: \"0.0.23\""))
+        assert_true(ws_blood.contains("\"pkg/reconciler\""))
+        assert_true(ws_blood.contains("\"cmd/manager\""))
+
+        let rec_pkg = must_read_text("/ws/pkg/reconciler/package.blood")
+        assert_true(rec_pkg.contains("caps: []"))
+        assert_true(!rec_pkg.contains("toolchain:"))
+
+        let dockerfile = must_read_text("/ws/Dockerfile")
+        assert_true(dockerfile.contains("distroless"))
+        assert_true(dockerfile.contains("COPY --chmod=0555 manager /manager"))
+        assert_true(!dockerfile.contains("RUN "))
+        let readme = must_read_text("/ws/README.md")
+        assert_true(readme.contains("blood pkg lock"))
+        assert_true(readme.contains("blood build demo_op.manager.main -o manager"))
+        assert_true(must_read_text("/ws/cmd/manager/package.blood").contains("caps: [.Stdio]"))
+        let vendor = ["core", "schema", "kube", "ctrl", "verify", "webhook"]
+        for i in 0..vendor.len() {
+            let member = "vendor/${vendor[i]}"
+            assert_true(ws_blood.contains(member))
+            std.sys.Fs.make_dir_all("/ws/${member}")?
+            must_write_text("/ws/${member}/package.blood", "Package { name: \"marrow_${vendor[i]}\" caps: [] }")
+        }
+        let gitignore = must_read_text("/ws/.gitignore")
+        assert_true(gitignore.contains(".blood/"))
+
+        let (c2, out2, err2) = run_with_args([
+            "create", "api", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--dir", "/ws",
+        ])
+        assert_true(c2 == 0)
+        assert_true(err2.is_empty())
+        assert_true(out2.contains("batch.example.io/v1 CronJob"))
+
+        let types_src = must_read_text("/ws/pkg/reconciler/cron_job_types.blood")
+        assert_true(types_src.contains("pub struct CronJobSpec"))
+        assert_true(types_src.contains("impl marrow.kube.Resource for CronJob"))
+        assert_true(types_src.contains("impl marrow.ctrl.StatusResource for CronJob"))
+        assert_true(types_src.contains("pub fn cron_job_crd()"))
+        assert_true(types_src.contains("pub fn cron_job_rbac("))
+
+        let rec_src = must_read_text("/ws/pkg/reconciler/cron_job_reconciler.blood")
+        assert_true(rec_src.contains("pub layer CronJobReconciler"))
+        assert_true(rec_src.contains("cronjobs.batch.example.io/finalizer"))
+
+        let verify_src = must_read_text("/ws/pkg/reconciler/cron_job_verify_tests.blood")
+        assert_true(verify_src.contains("marrow.verify.InvariantSuite.all()"))
+
+        let (c3, out3, err3) = run_with_args([
+            "create", "webhook", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--defaulting", "--validating", "--dir", "/ws",
+        ])
+        assert_true(c3 == 0)
+        assert_true(err3.is_empty())
+        assert_true(out3.contains("defaulting+validating"))
+
+        let wh_src = must_read_text("/ws/pkg/reconciler/cron_job_webhook.blood")
+        assert_true(wh_src.contains("handle_validate_cron_job"))
+        assert_true(wh_src.contains("handle_mutate_cron_job"))
+
+        let (c4, out4, err4) = run_with_args(["gen", "manifests", "--dir", "/ws"])
+        assert_true(c4 == 0)
+        assert_true(err4.is_empty())
+        assert_true(out4.contains("4 updated"))
+
+        let crd_yaml = must_read_text("/ws/config/crd/cronjobs.batch.example.io.yaml")
+        assert_true(crd_yaml.contains("apiVersion: apiextensions.k8s.io/v1"))
+        assert_true(crd_yaml.contains("kind: CustomResourceDefinition"))
+        assert_true(crd_yaml.contains("name: cronjobs.batch.example.io"))
+        assert_true(crd_yaml.contains("scope: Namespaced"))
+
+        let rbac_yaml = must_read_text("/ws/config/rbac/role.yaml")
+        assert_true(rbac_yaml.contains("apiVersion: rbac.authorization.k8s.io/v1"))
+        assert_true(rbac_yaml.contains("kind: ClusterRole"))
+        assert_true(rbac_yaml.contains("name: demo-op-manager-role"))
+        assert_true(rbac_yaml.contains("cronjobs/status"))
+        assert_true(rbac_yaml.contains("cronjobs/finalizers"))
+
+        let val_yaml = must_read_text("/ws/config/webhook/validating.yaml")
+        assert_true(val_yaml.contains("kind: ValidatingWebhookConfiguration"))
+        assert_true(val_yaml.contains("vcronjob.batch.example.io"))
+
+        let mut_yaml = must_read_text("/ws/config/webhook/mutating.yaml")
+        assert_true(mut_yaml.contains("kind: MutatingWebhookConfiguration"))
+        assert_true(mut_yaml.contains("mcronjob.batch.example.io"))
+
+        let (c5, out5, err5) = run_with_args(["gen", "manifests", "--dir", "/ws", "--check"])
+        assert_true(c5 == 0)
+        assert_true(err5.is_empty())
+        assert_true(out5.contains("Manifests up to date (4 files checked)"))
+
+        must_write_text("/ws/config/rbac/role.yaml", "# drifted manually\n")
+        let (c6, _, err6) = run_with_args(["gen", "manifests", "--dir", "/ws", "--check"])
+        assert_true(c6 == 1)
+        assert_true(err6.contains("manifest drift detected"))
+        assert_true(err6.contains("drifted: /ws/config/rbac/role.yaml"))
+        assert_true(must_read_text("/ws/config/rbac/role.yaml") == "# drifted manually\n")
+
+        let (c7, out7, err7) = run_with_args(["doctor", "--dir", "/ws"])
+        assert_true(c7 == 0)
+        assert_true(err7.is_empty())
+        assert_true(out7.contains("[PASS] toolchain:"))
+        assert_true(out7.contains("[PASS] toolchain-pin:"))
+        assert_true(out7.contains("[PASS] caps:"))
+        assert_true(out7.contains("Summary: OK"))
+    }
+}
+
+test "doctor_catches_non_empty_caps_and_duplicate_toolchain_pin" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (c1, _, _) = run_with_args(["init", "--domain", "example.io", "--name", "audit-op", "--dir", "/ws"])
+        assert_true(c1 == 0)
+
+        must_write_text(
+            "/ws/pkg/reconciler/package.blood",
+            "Package {\n    name: \"audit_op_reconciler\"\n    caps: [.Net]\n}\n",
+        )
+        let (c_caps, out_caps, _) = run_with_args(["doctor", "--dir", "/ws"])
+        assert_true(c_caps == 1)
+        assert_true(out_caps.contains("[FAIL] caps:"))
+        assert_true(out_caps.contains(".Net"))
+
+        must_write_text(
+            "/ws/pkg/reconciler/package.blood",
+            "Package {\n    name: \"audit_op_reconciler\"\n}\n",
+        )
+        let (c_omit, out_omit, _) = run_with_args(["doctor", "--dir", "/ws"])
+        assert_true(c_omit == 1)
+        assert_true(out_omit.contains("omits explicit 'caps: []'"))
+
+        must_write_text(
+            "/ws/pkg/reconciler/package.blood",
+            "Package {\n    name: \"audit_op_reconciler\"\n    toolchain: \"0.0.23\"\n    caps: []\n}\n",
+        )
+        let (c_dup, out_dup, _) = run_with_args(["doctor", "--dir", "/ws"])
+        assert_true(c_dup == 1)
+        assert_true(out_dup.contains("[FAIL] toolchain-pin:"))
+        assert_true(out_dup.contains("duplicate toolchain pin"))
+    }
+}
+
+test "doctor_allows_http_host_adapter_packages_while_checking_pure_packages" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        std.sys.Fs.make_dir_all("/repo/pkg/core") catch { err => std.test.fail_msg("mkdir core: ${err.kind.message()}") }
+        std.sys.Fs.make_dir_all("/repo/pkg/kube_http") catch { err => std.test.fail_msg("mkdir kube_http: ${err.kind.message()}") }
+        std.sys.Fs.make_dir_all("/repo/cmd/marrow") catch { err => std.test.fail_msg("mkdir marrow: ${err.kind.message()}") }
+        must_write_text(
+            "/repo/workspace.blood",
+            "Workspace {\n    members: [\"pkg/core\", \"pkg/kube_http\", \"cmd/marrow\"]\n    toolchain: \"0.0.23\"\n}\n",
+        )
+        must_write_text("/repo/pkg/core/package.blood", "Package {\n    name: \"marrow_core\"\n    caps: []\n}\n")
+        must_write_text(
+            "/repo/pkg/kube_http/package.blood",
+            "Package {\n    name: \"marrow_kube_http\"\n    caps: [.Net, .Fs]\n}\n",
+        )
+        must_write_text(
+            "/repo/cmd/marrow/package.blood",
+            "Package {\n    name: \"marrow_cli\"\n    entry: \"marrow.cli.main\"\n    caps: [.Env, .Fs, .Process, .Stdio]\n}\n",
+        )
+
+        let (code, out, _) = run_with_args(["doctor", "--dir", "/repo"])
+        assert_true(code == 0)
+        assert_true(out.contains("1 pure/reconciler packages with caps: [], 2 host/binary packages"))
+    }
+}
+
+test "verify_dry_run_and_process_execution" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (c_dry, out_dry, err_dry) = run_with_args(["verify", "--dir", "/ws", "--seed", "12345", "--dry-run"])
+        assert_true(c_dry == 0)
+        assert_true(err_dry.is_empty())
+        assert_true(out_dry.contains("dry-run (cwd: /ws): blood test --engine vm --seed 12345"))
+
+        let (c_ok, out_ok, err_ok) = run_with_args(["verify", "--dir", "/ws", "--seed", "7"])
+        assert_true(c_ok == 0)
+        assert_true(err_ok.is_empty())
+        assert_true(out_ok.contains("verify: PASS"))
+        assert_true(out_ok.contains("seed 7"))
+    }
+
+    provide { std.sys.MemFs, FakeProcessVerifyFail } {
+        let (c_fail, _, err_fail) = run_with_args(["verify", "--dir", "/ws"])
+        assert_true(c_fail == 1)
+        assert_true(err_fail.contains("Idempotency invariant violated"))
+        assert_true(err_fail.contains("verify: FAIL (exit 1)"))
+    }
+}
+
+test "verify_engine_native_release_and_target_forwarding" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (c_dry, out_dry, err_dry) = run_with_args([
+            "verify", "--dir", "/ws", "--engine", "native", "--release", "--target", "examples/cronjob", "--dry-run",
+        ])
+        assert_true(c_dry == 0)
+        assert_true(err_dry.is_empty())
+        assert_true(out_dry.contains("dry-run (cwd: /ws): blood test --engine native --release examples/cronjob"))
+
+        let (c_run, out_run, err_run) = run_with_args([
+            "verify", "--dir", "/ws", "--engine", "native", "--release", "--target", "pkg/core", "--seed", "42",
+        ])
+        assert_true(c_run == 0)
+        assert_true(err_run.is_empty())
+        assert_true(out_run.contains("test --engine native --release --seed 42 pkg/core"))
+        assert_true(out_run.contains("verify: PASS"))
+        assert_true(out_run.contains("--engine native --release (seed 42)"))
+
+        let (c_vm_t, out_vm_t, err_vm_t) = run_with_args([
+            "verify", "--dir", "/ws", "--engine", "vm", "--target", "pkg/cron", "--dry-run",
+        ])
+        assert_true(c_vm_t == 0)
+        assert_true(err_vm_t.is_empty())
+        assert_true(out_vm_t.contains("dry-run (cwd: /ws): blood test --engine vm pkg/cron"))
+    }
+}
+
+test "verify_refuses_vm_release_and_invalid_engine_with_actionable_hints" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (c1, _, err1) = run_with_args(["verify", "--engine", "vm", "--release", "--dry-run"])
+        assert_true(c1 == 1)
+        assert_true(err1.contains("--release"))
+        assert_true(err1.contains("--engine vm"))
+        assert_true(err1.contains("--engine native --release"))
+
+        let (c2, _, err2) = run_with_args(["verify", "--release"])
+        assert_true(c2 == 1)
+        assert_true(err2.contains("--engine native --release"))
+
+        let (c3, _, err3) = run_with_args(["verify", "--engine", "bogus"])
+        assert_true(c3 == 1)
+        assert_true(err3.contains("invalid --engine 'bogus'"))
+        assert_true(err3.contains("'--engine vm'"))
+        assert_true(err3.contains("'--engine native'"))
+
+        let (c4, _, err4) = run_with_args(["verify", "--target", "   ", "--dry-run"])
+        assert_true(c4 == 1)
+        assert_true(err4.contains("--target cannot be empty"))
+
+        let (c5, _, err5) = run_with_args(["verify", "--target", " --help"])
+        assert_true(c5 == 1)
+        assert_true(err5.contains("--target must be a path"))
+    }
+}
+
+test "doctor_classifies_binary_entry_and_manager_packages_vs_strict_pure_libraries" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        std.sys.Fs.make_dir_all("/repo/pkg/core") catch { err => std.test.fail_msg("mkdir core: ${err.kind.message()}") }
+        std.sys.Fs.make_dir_all("/repo/pkg/cron") catch { err => std.test.fail_msg("mkdir cron: ${err.kind.message()}") }
+        std.sys.Fs.make_dir_all("/repo/pkg/kube_ffitls") catch { err => std.test.fail_msg("mkdir kube_ffitls: ${err.kind.message()}") }
+        std.sys.Fs.make_dir_all("/repo/examples/cronjob") catch { err => std.test.fail_msg("mkdir cronjob: ${err.kind.message()}") }
+        std.sys.Fs.make_dir_all("/repo/examples/cronjob_manager") catch { err => std.test.fail_msg("mkdir cronjob_manager: ${err.kind.message()}") }
+        std.sys.Fs.make_dir_all("/repo/examples/custom_bin") catch { err => std.test.fail_msg("mkdir custom_bin: ${err.kind.message()}") }
+
+        must_write_text(
+            "/repo/workspace.blood",
+            "Workspace {\n    members: [\"pkg/core\", \"pkg/cron\", \"pkg/kube_ffitls\", \"examples/cronjob\", \"examples/cronjob_manager\", \"examples/custom_bin\"]\n    toolchain: \"0.0.23\"\n}\n",
+        )
+        must_write_text("/repo/pkg/core/package.blood", "Package {\n    name: \"marrow_core\"\n    caps: []\n}\n")
+        must_write_text("/repo/pkg/cron/package.blood", "Package {\n    name: \"marrow_cron\"\n    caps: []\n}\n")
+        must_write_text(
+            "/repo/pkg/kube_ffitls/package.blood",
+            "Package {\n    name: \"marrow_kube_ffitls\"\n    ffi: Ffi {\n        symbols: [\"marrow_tls_*\"]\n        common: Link {\n            c_sources: [\"c/marrow_tls.c\"]\n            libs: [\"curl\"]\n        }\n    }\n    caps: [.Net, .Fs]\n}\n",
+        )
+        must_write_text("/repo/examples/cronjob/package.blood", "Package {\n    name: \"marrow_example_cronjob\"\n    caps: []\n}\n")
+        must_write_text(
+            "/repo/examples/cronjob_manager/package.blood",
+            "Package {\n    name: \"marrow_example_cronjob_manager\"\n    entry: \"examples.cronjob.manager.main\"\n    caps: [.Clock, .Env, .Fs, .Net]\n}\n",
+        )
+        must_write_text(
+            "/repo/examples/custom_bin/package.blood",
+            "Package {\n    name: \"custom_bin\"\n    entry: \"examples.custom.main\"\n    caps: [.Stdio]\n}\n",
+        )
+
+        let (c_ok, out_ok, _) = run_with_args(["doctor", "--dir", "/repo"])
+        assert_true(c_ok == 0)
+        assert_true(out_ok.contains("3 pure/reconciler packages with caps: [], 3 host/binary packages"))
+
+        must_write_text(
+            "/repo/examples/cronjob/package.blood",
+            "Package {\n    name: \"marrow_example_cronjob\"\n    caps: [.Net]\n}\n",
+        )
+        let (c_bad_rec, out_bad_rec, _) = run_with_args(["doctor", "--dir", "/repo"])
+        assert_true(c_bad_rec == 1)
+        assert_true(out_bad_rec.contains("[FAIL] caps:"))
+        assert_true(out_bad_rec.contains("examples/cronjob"))
+
+        must_write_text("/repo/examples/cronjob/package.blood", "Package {\n    name: \"marrow_example_cronjob\"\n    caps: []\n}\n")
+        must_write_text("/repo/pkg/cron/package.blood", "Package {\n    name: \"marrow_cron\"\n}\n")
+        let (c_omit, out_omit, _) = run_with_args(["doctor", "--dir", "/repo"])
+        assert_true(c_omit == 1)
+        assert_true(out_omit.contains("pkg/cron"))
+        assert_true(out_omit.contains("omits explicit 'caps: []'"))
+    }
+}
+
+test "validation_errors_return_nonzero_with_actionable_hints" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (c1, _, err1) = run_with_args(["init", "--domain", "BAD_DOMAIN", "--name", "demo-op", "--dir", "/bad"])
+        assert_true(c1 == 1)
+        assert_true(err1.contains("invalid domain"))
+
+        let (c2, _, err2) = run_with_args(["init", "--domain", "example.io", "--name", "Bad_Name", "--dir", "/bad"])
+        assert_true(c2 == 1)
+        assert_true(err2.contains("invalid project name"))
+
+        let (c3, _, _) = run_with_args(["init", "--domain", "example.io", "--name", "good-op", "--dir", "/good"])
+        assert_true(c3 == 0)
+
+        let (c4, _, err4) = run_with_args([
+            "create", "api", "--group", "batch", "--version", "v1", "--kind", "cronjob", "--dir", "/good",
+        ])
+        assert_true(c4 == 1)
+        assert_true(err4.contains("must start with an uppercase"))
+
+        let (c5, _, err5) = run_with_args([
+            "gen", "manifests", "--kind", "crds", "--dir", "/good",
+        ])
+        assert_true(c5 == 1)
+        assert_true(err5.contains("conflicting manifest targets"))
+    }
+}
+
+test "multi_version_crd_emits_single_storage_version" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (c0, _, _) = run_with_args(["init", "--domain", "example.io", "--name", "mv-op", "--dir", "/mv"])
+        assert_true(c0 == 0)
+
+        let (c1, _, _) = run_with_args([
+            "create", "api", "--group", "batch", "--version", "v1alpha1", "--kind", "CronJob", "--scope", "cluster", "--dir", "/mv",
+        ])
+        assert_true(c1 == 0)
+
+        let (c2, _, _) = run_with_args([
+            "create", "api", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--scope", "cluster", "--dir", "/mv",
+        ])
+        assert_true(c2 == 0)
+
+        let (c3, _, _) = run_with_args(["gen", "--kind", "crds", "--dir", "/mv"])
+        assert_true(c3 == 0)
+
+        let yaml = must_read_text("/mv/config/crd/cronjobs.batch.example.io.yaml")
+        assert_true(yaml.contains("scope: Cluster"))
+        assert_true(yaml.contains("name: v1\n      served: true\n      storage: true"))
+        assert_true(yaml.contains("name: v1alpha1\n      served: true\n      storage: false"))
+    }
+}

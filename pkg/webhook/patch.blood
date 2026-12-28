@@ -1,0 +1,754 @@
+namespace marrow.webhook
+
+priv const MAX_JSON_DEPTH: u64 = 64
+
+/// RFC 6902 JSON Patch operation discriminator emitted by Marrow mutating webhooks.
+@derive(std.Eq, std.Show, Copy)
+pub enum PatchOpKind {
+    /// Insert a new member or array element (`"add"`).
+    Add,
+    /// Replace an existing member or array element (`"replace"`).
+    Replace,
+    /// Remove an existing member or array element (`"remove"`).
+    Remove,
+}
+
+/// Returns the RFC 6902 wire string for `k` (`"add"`, `"replace"`, or `"remove"`).
+pub fn PatchOpKind.as_str(k: PatchOpKind) -> str {
+    match k {
+        .Add => "add"
+        .Replace => "replace"
+        .Remove => "remove"
+    }
+}
+
+/// Single RFC 6902 JSON Patch operation (`op`, RFC 6901 `path`, and optional raw JSON `value`).
+@derive(std.Eq, std.Show)
+pub struct JsonPatchOp {
+    /// Patch operation kind (`.Add`, `.Replace`, or `.Remove`).
+    pub op: PatchOpKind,
+    /// RFC 6901 JSON Pointer targeting the location to modify (for example `"/spec/replicas"`).
+    pub path: str,
+    /// Raw compact JSON literal for `.Add` and `.Replace` operations; `.None` for `.Remove`.
+    pub value_json: Option<str> = .None,
+}
+
+/// Constructs an RFC 6902 `"add"` operation at RFC 6901 `path` with raw JSON `value_json`.
+pub fn JsonPatchOp.add(path: str, value_json: str) -> JsonPatchOp {
+    JsonPatchOp {
+        op: .Add,
+        path: path.clone(),
+        value_json: .Some(value_json.clone()),
+    }
+}
+
+/// Constructs an RFC 6902 `"replace"` operation at RFC 6901 `path` with raw JSON `value_json`.
+pub fn JsonPatchOp.replace(path: str, value_json: str) -> JsonPatchOp {
+    JsonPatchOp {
+        op: .Replace,
+        path: path.clone(),
+        value_json: .Some(value_json.clone()),
+    }
+}
+
+/// Constructs an RFC 6902 `"remove"` operation at RFC 6901 `path`.
+pub fn JsonPatchOp.remove(path: str) -> JsonPatchOp {
+    JsonPatchOp {
+        op: .Remove,
+        path: path.clone(),
+        value_json: .None,
+    }
+}
+
+/// Escapes a single RFC 6901 JSON Pointer reference token (`~` -> `~0`, `/` -> `~1`).
+pub fn escape_pointer_segment(segment: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(segment.len())
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if b == '~' {
+            out.push_str("~0")
+        } else if b == '/' {
+            out.push_str("~1")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => segment.clone() }
+}
+
+/// Unescapes a single RFC 6901 JSON Pointer reference token (`~1` -> `/`, `~0` -> `~`).
+pub fn unescape_pointer_segment(segment: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(segment.len())
+    let i: u64 = 0
+    while i < segment.len() {
+        let b = segment.byte(i)
+        if b == '~' {
+            if i + 1 >= segment.len() {
+                fail Error.patch_failed("invalid trailing '~' in JSON Pointer segment '${segment}'")
+            }
+            let next = segment.byte(i + 1)
+            if next == '0' {
+                out.push_byte('~')
+            } else if next == '1' {
+                out.push_byte('/')
+            } else {
+                fail Error.patch_failed("invalid escape '~' sequence in JSON Pointer segment '${segment}'")
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail Error.patch_failed("JSON Pointer segment is not valid UTF-8")
+    }
+}
+
+priv fn append_pointer(base: str, segment: str) -> str {
+    let esc = escape_pointer_segment(segment)
+    "${base}/${esc}"
+}
+
+priv const BASE64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Encodes `data` bytes using standard RFC 4648 base64 with `=` padding.
+pub fn encode_base64_bytes(data: [u8]) -> str {
+    if data.len == 0 {
+        return ""
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i + 3 <= data.len {
+        let b0 = data[i].to_u64()
+        let b1 = data[i + 1].to_u64()
+        let b2 = data[i + 2].to_u64()
+        let n = (b0 << 16) | (b1 << 8) | b2
+        let i0 = (n >> 18) & 63
+        let i1 = (n >> 12) & 63
+        let i2 = (n >> 6) & 63
+        let i3 = n & 63
+        out.push(BASE64_TABLE[i0..(i0 + 1)])
+        out.push(BASE64_TABLE[i1..(i1 + 1)])
+        out.push(BASE64_TABLE[i2..(i2 + 1)])
+        out.push(BASE64_TABLE[i3..(i3 + 1)])
+        i += 3
+    }
+    let rem = data.len - i
+    if rem == 1 {
+        let b0 = data[i].to_u64()
+        let n = b0 << 16
+        let i0 = (n >> 18) & 63
+        let i1 = (n >> 12) & 63
+        out.push(BASE64_TABLE[i0..(i0 + 1)])
+        out.push(BASE64_TABLE[i1..(i1 + 1)])
+        out.push("==")
+    } else if rem == 2 {
+        let b0 = data[i].to_u64()
+        let b1 = data[i + 1].to_u64()
+        let n = (b0 << 16) | (b1 << 8)
+        let i0 = (n >> 18) & 63
+        let i1 = (n >> 12) & 63
+        let i2 = (n >> 6) & 63
+        out.push(BASE64_TABLE[i0..(i0 + 1)])
+        out.push(BASE64_TABLE[i1..(i1 + 1)])
+        out.push(BASE64_TABLE[i2..(i2 + 1)])
+        out.push("=")
+    }
+    out
+}
+
+/// Encodes UTF-8 string `input` using standard RFC 4648 base64 with `=` padding.
+pub fn encode_base64(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    encode_base64_bytes(raw)
+}
+
+priv fn base64_decode_sextet(b: u8) -> u64 fails { Error } {
+    if b >= 'A' && b <= 'Z' {
+        return (b - 'A').to_u64()
+    }
+    if b >= 'a' && b <= 'z' {
+        return (b - 'a').to_u64() + 26
+    }
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u64() + 52
+    }
+    if b == '+' {
+        return 62
+    }
+    if b == '/' {
+        return 63
+    }
+    fail Error.patch_failed("invalid RFC 4648 base64 character")
+}
+
+/// Decodes standard RFC 4648 base64 text `encoded` into raw bytes.
+pub fn decode_base64_bytes(encoded: str) -> Vec<u8> fails { Error } {
+    if encoded.is_empty() {
+        return []
+    }
+    if encoded.len() % 4 != 0 {
+        fail Error.patch_failed("base64 length (${encoded.len()}) must be a multiple of 4")
+    }
+    let out = std.bytes.Bytes.with_capacity((encoded.len() / 4) * 3)
+    let i: u64 = 0
+    while i < encoded.len() {
+        let c0 = encoded.byte(i)
+        let c1 = encoded.byte(i + 1)
+        let c2 = encoded.byte(i + 2)
+        let c3 = encoded.byte(i + 3)
+
+        let v0 = base64_decode_sextet(c0)?
+        let v1 = base64_decode_sextet(c1)?
+
+        if c2 == '=' {
+            if c3 != '=' || i + 4 != encoded.len() {
+                fail Error.patch_failed("malformed base64 padding")
+            }
+            if (v1 & 0x0f) != 0 {
+                fail Error.patch_failed("non-zero canonical padding bits in base64")
+            }
+            out.push_byte(((v0 << 2) | (v1 >> 4)).to_u8())
+        } else if c3 == '=' {
+            if i + 4 != encoded.len() {
+                fail Error.patch_failed("malformed base64 padding before end of input")
+            }
+            let v2 = base64_decode_sextet(c2)?
+            if (v2 & 0x03) != 0 {
+                fail Error.patch_failed("non-zero canonical padding bits in base64")
+            }
+            out.push_byte(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push_byte((((v1 & 0x0f) << 4) | (v2 >> 2)).to_u8())
+        } else {
+            let v2 = base64_decode_sextet(c2)?
+            let v3 = base64_decode_sextet(c3)?
+            out.push_byte(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push_byte((((v1 & 0x0f) << 4) | (v2 >> 2)).to_u8())
+            out.push_byte((((v2 & 0x03) << 6) | v3).to_u8())
+        }
+        i += 4
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes standard RFC 4648 base64 text `encoded` into a UTF-8 string.
+pub fn decode_base64(encoded: str) -> str fails { Error } {
+    let bytes = decode_base64_bytes(encoded)?
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail Error.patch_failed("decoded base64 payload is not valid UTF-8")
+    }
+}
+
+priv struct JsonEntry {
+    priv key: str,
+    priv val: JsonNode,
+}
+
+priv enum JsonNode {
+    Null,
+    Bool { val: bool },
+    Num { raw: str },
+    Str { val: str },
+    Arr { items: Vec<JsonNode> },
+    Obj { entries: Vec<JsonEntry> },
+}
+
+priv fn parse_json_node(raw: str, context: str) -> JsonNode fails { Error } {
+    if raw.trim().is_empty() {
+        fail Error.decode(context, "JSON input is empty")
+    }
+    let c = std.json.Cursor.new(raw)
+    let node = parse_cursor_node(c, context, 0)?
+    let end_probe = c
+    end_probe.skip_value() catch {
+        err => fail Error.decode(context, err.format())
+    }
+    if !end_probe.at_end() {
+        fail Error.decode(context, "unexpected trailing characters after JSON value")
+    }
+    node
+}
+
+priv fn parse_cursor_node(c: std.json.Cursor, context: str, depth: u64) -> JsonNode fails { Error } {
+    if depth > MAX_JSON_DEPTH {
+        fail Error.decode(context, "JSON nesting exceeds maximum depth (${MAX_JSON_DEPTH})")
+    }
+    let kind = c.kind() catch {
+        err => fail Error.decode(context, err.format())
+    }
+    match kind {
+        .Null => .Null
+        .Bool => {
+            let b = c.as_bool() catch {
+                err => fail Error.decode(context, err.format())
+            }
+            .Bool { val: b }
+        }
+        .Number => {
+            let raw_bytes = c.raw() catch {
+                err => fail Error.decode(context, err.format())
+            }
+            let raw_str = std.text.from_utf8_slice(raw_bytes) catch {
+                std.Malformed { .. } => fail Error.decode(context, "JSON number is not valid UTF-8")
+            }
+            .Num { raw: move raw_str }
+        }
+        .Str => {
+            let s = c.as_str() catch {
+                err => fail Error.decode(context, err.format())
+            }
+            .Str { val: move s }
+        }
+        .Array => {
+            let items: Vec<JsonNode> = []
+            let iter = c
+            while true {
+                let elem_opt = iter.next_elem() catch {
+                    err => fail Error.decode(context, err.format())
+                }
+                let .Some(elem) = elem_opt else { break }
+                items.push(parse_cursor_node(elem, context, depth + 1)?)
+            }
+            .Arr { items: move items }
+        }
+        .Object => {
+            let entries: Vec<JsonEntry> = []
+            let iter = c
+            while true {
+                let field_opt = iter.next_field() catch {
+                    err => fail Error.decode(context, err.format())
+                }
+                let .Some(f) = field_opt else { break }
+                let key = f.key_str() catch {
+                    err => fail Error.decode(context, err.format())
+                }
+                let val = parse_cursor_node(f.value, context, depth + 1)?
+                // Last-key-wins semantics if duplicate keys appear in an input JSON object.
+                let found_idx: Option<u64> = .None
+                for j in 0..entries.len() {
+                    if entries[j].key == key {
+                        found_idx = .Some(j)
+                        break
+                    }
+                }
+                if found_idx is .Some(idx) {
+                    entries[idx].val = move val
+                } else {
+                    entries.push(JsonEntry { key: move key, val: move val })
+                }
+            }
+            .Obj { entries: move entries }
+        }
+    }
+}
+
+priv fn write_json_node(mut w: std.json.Writer, node: JsonNode) {
+    match node {
+        .Null => w.null()
+        .Bool { val } => w.bool(val)
+        .Num { raw } => {
+            w.raw(raw) catch { std.json.Bad { .. } => w.null() }
+        }
+        .Str { val } => w.str(val)
+        .Arr { items } => {
+            w.begin_array()
+            for i in 0..items.len() {
+                write_json_node(mut w, items[i])
+            }
+            w.end_array()
+        }
+        .Obj { entries } => {
+            let order: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+            for i in 0..entries.len() {
+                order.push(i)
+            }
+            order.sort_by { a, b =>
+                if entries[a].key < entries[b].key {
+                    .Less
+                } else if entries[a].key > entries[b].key {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+            w.begin_object()
+            for i in 0..order.len() {
+                let entry = entries[order[i]]
+                w.key(entry.key)
+                write_json_node(mut w, entry.val)
+            }
+            w.end_object()
+        }
+    }
+}
+
+priv fn encode_json_node(node: JsonNode) -> str {
+    let w = std.json.Writer.new()
+    write_json_node(mut w, node)
+    std.json.Writer.finish(move w)
+}
+
+priv fn numbers_semantically_equal(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    let ia: Option<i64> = try std.num.parse_i64(a)
+    let ib: Option<i64> = try std.num.parse_i64(b)
+    if ia is .Some(va) && ib is .Some(vb) {
+        return va == vb
+    }
+    let fa = try std.num.parse_f64(a)
+    let fb = try std.num.parse_f64(b)
+    if fa is .Ok(va) && fb is .Ok(vb) {
+        return va == vb
+    }
+    false
+}
+
+priv fn obj_find_index(entries: [JsonEntry], key: str) -> Option<u64> {
+    for i in 0..entries.len {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn json_nodes_equal(a: JsonNode, b: JsonNode) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { val: va } => {
+            if b is .Bool { val: vb } { va == vb } else { false }
+        }
+        .Num { raw: ra } => {
+            if b is .Num { raw: rb } { numbers_semantically_equal(ra, rb) } else { false }
+        }
+        .Str { val: sa } => {
+            if b is .Str { val: sb } { sa == sb } else { false }
+        }
+        .Arr { items: ia } => {
+            let .Arr { items: ib } = b else { return false }
+            if ia.len() != ib.len() {
+                return false
+            }
+            for i in 0..ia.len() {
+                if !json_nodes_equal(ia[i], ib[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        .Obj { entries: ea } => {
+            let .Obj { entries: eb } = b else { return false }
+            if ea.len() != eb.len() {
+                return false
+            }
+            for i in 0..ea.len() {
+                let .Some(j) = obj_find_index(eb, ea[i].key) else { return false }
+                if !json_nodes_equal(ea[i].val, eb[j].val) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Returns `true` when `a_json` and `b_json` represent semantically equal JSON values
+/// (independent of whitespace and object key ordering).
+pub fn json_semantically_equal(a_json: str, b_json: str) -> bool fails { Error } {
+    let na = parse_json_node(a_json, "json_a")?
+    let nb = parse_json_node(b_json, "json_b")?
+    json_nodes_equal(na, nb)
+}
+
+priv fn sorted_object_keys(entries: [JsonEntry]) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity<str>(entries.len)
+    for i in 0..entries.len {
+        keys.push(entries[i].key.clone())
+    }
+    keys.sort()
+    keys
+}
+
+priv fn diff_nodes(old_n: JsonNode, new_n: JsonNode, path: str, mut ops: Vec<JsonPatchOp>) {
+    if json_nodes_equal(old_n, new_n) {
+        return
+    }
+    match old_n {
+        .Obj { entries: old_entries } => {
+            if new_n is .Obj { entries: new_entries } {
+                let old_keys = sorted_object_keys(old_entries)
+                let new_keys = sorted_object_keys(new_entries)
+
+                // 1. Removals in deterministic sorted key order
+                for i in 0..old_keys.len() {
+                    let k = old_keys[i]
+                    if obj_find_index(new_entries, k).is_none() {
+                        ops.push(JsonPatchOp.remove(append_pointer(path, k)))
+                    }
+                }
+                // 2. Additions and recursive updates in deterministic sorted key order
+                for i in 0..new_keys.len() {
+                    let k = new_keys[i]
+                    let .Some(new_idx) = obj_find_index(new_entries, k) else { continue }
+                    let child_path = append_pointer(path, k)
+                    if obj_find_index(old_entries, k) is .Some(old_idx) {
+                        diff_nodes(old_entries[old_idx].val, new_entries[new_idx].val, child_path, mut ops)
+                    } else {
+                        ops.push(JsonPatchOp.add(child_path, encode_json_node(new_entries[new_idx].val)))
+                    }
+                }
+                return
+            }
+        }
+        .Arr { items: old_items } => {
+            if new_n is .Arr { items: new_items } {
+                let common = if old_items.len() < new_items.len() {
+                    old_items.len()
+                } else {
+                    new_items.len()
+                }
+                // Diff shared prefix
+                for i in 0..common {
+                    diff_nodes(old_items[i], new_items[i], "${path}/${i}", mut ops)
+                }
+                // Append extra new elements
+                if new_items.len() > old_items.len() {
+                    for i in old_items.len()..new_items.len() {
+                        ops.push(JsonPatchOp.add("${path}/-", encode_json_node(new_items[i])))
+                    }
+                }
+                // Remove trailing old elements in reverse index order to avoid index shifts
+                if old_items.len() > new_items.len() {
+                    let k = old_items.len()
+                    while k > new_items.len() {
+                        k -= 1
+                        ops.push(JsonPatchOp.remove("${path}/${k}"))
+                    }
+                }
+                return
+            }
+        }
+        _ => {}
+    }
+    ops.push(JsonPatchOp.replace(path, encode_json_node(new_n)))
+}
+
+/// Computes a minimal, deterministic list of RFC 6902 JSON Patch operations transforming
+/// `old_json` into `new_json`. Returns an empty `Vec` when the documents are semantically equal.
+pub fn diff_json_patch(old_json: str, new_json: str) -> Vec<JsonPatchOp> fails { Error } {
+    let old_node = parse_json_node(old_json, "old_json")?
+    let new_node = parse_json_node(new_json, "new_json")?
+    let ops: Vec<JsonPatchOp> = []
+    diff_nodes(old_node, new_node, "", mut ops)
+    ops
+}
+
+/// Encodes `ops` as a compact RFC 6902 JSON Patch array string.
+pub fn encode_json_patch(ops: [JsonPatchOp]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..ops.len {
+        let op = ops[i]
+        w.begin_object()
+        w.field_str("op", op.op.as_str())
+        w.field_str("path", op.path)
+        if op.value_json is .Some(raw_val) {
+            w.field_raw("value", raw_val) catch { std.json.Bad { .. } => w.field_null("value") }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    std.json.Writer.finish(move w)
+}
+
+priv fn parse_pointer_segments(path: str) -> Vec<str> fails { Error } {
+    if path.is_empty() {
+        return []
+    }
+    if path.byte(0) != '/' {
+        fail Error.patch_failed("RFC 6901 JSON Pointer '${path}' must be empty or start with '/'")
+    }
+    let out: Vec<str> = []
+    let start: u64 = 1
+    for i in 1..=path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            let seg: str = "${path[start..i]}"
+            out.push(unescape_pointer_segment(seg)?)
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn parse_array_index(seg: str, len: u64, allow_end: bool) -> u64 fails { Error } {
+    if seg == "-" {
+        if allow_end {
+            return len
+        }
+        fail Error.patch_failed("JSON Pointer '-' is only valid for array 'add' operations")
+    }
+    if seg.is_empty() || (seg.len() > 1 && seg.byte(0) == '0') {
+        fail Error.patch_failed("invalid RFC 6901 array index '${seg}'")
+    }
+    let idx = std.num.parse_u64(seg) catch {
+        _ => fail Error.patch_failed("non-numeric array index '${seg}'")
+    }
+    if allow_end {
+        if idx > len {
+            fail Error.patch_failed("array index ${idx} out of bounds for length ${len}")
+        }
+    } else {
+        if idx >= len {
+            fail Error.patch_failed("array index ${idx} out of bounds for length ${len}")
+        }
+    }
+    idx
+}
+
+priv fn vec_insert_node(mut items: Vec<JsonNode>, idx: u64, move val: JsonNode) {
+    let n = items.len()
+    let rebuilt: Vec<JsonNode> = Vec.with_capacity<JsonNode>(n + 1)
+    let inserted = false
+    for i in 0..n {
+        if i == idx {
+            rebuilt.push(val.clone())
+            inserted = true
+        }
+        rebuilt.push(items[i].clone())
+    }
+    if !inserted {
+        rebuilt.push(move val)
+    }
+    items = move rebuilt
+}
+
+priv fn vec_remove_node(mut items: Vec<JsonNode>, idx: u64) {
+    let n = items.len()
+    let rebuilt: Vec<JsonNode> = Vec.with_capacity<JsonNode>(n - 1)
+    for i in 0..n {
+        if i != idx {
+            rebuilt.push(items[i].clone())
+        }
+    }
+    items = move rebuilt
+}
+
+priv fn apply_single_op_at(
+    move cur: JsonNode,
+    segments: [str],
+    depth: u64,
+    op: JsonPatchOp,
+) -> JsonNode fails { Error } {
+    if depth == segments.len {
+        match op.op {
+            .Add | .Replace => {
+                let .Some(raw_val) = op.value_json else {
+                    fail Error.patch_failed("patch op '${op.op.as_str()}' at '${op.path}' requires a value")
+                }
+                return parse_json_node(raw_val, "patch.value")?
+            }
+            .Remove => fail Error.patch_failed("cannot remove the root JSON document")
+        }
+    }
+
+    let seg = segments[depth]
+    let is_last = depth + 1 == segments.len
+
+    match cur {
+        .Obj { entries } => {
+            if is_last {
+                match op.op {
+                    .Add => {
+                        let .Some(raw_val) = op.value_json else {
+                            fail Error.patch_failed("'add' op at '${op.path}' missing value")
+                        }
+                        let new_val = parse_json_node(raw_val, "patch.value")?
+                        if obj_find_index(entries, seg) is .Some(idx) {
+                            entries[idx].val = move new_val
+                        } else {
+                            entries.push(JsonEntry { key: seg.clone(), val: move new_val })
+                        }
+                        return .Obj { entries: move entries }
+                    }
+                    .Replace => {
+                        let .Some(raw_val) = op.value_json else {
+                            fail Error.patch_failed("'replace' op at '${op.path}' missing value")
+                        }
+                        let .Some(idx) = obj_find_index(entries, seg) else {
+                            fail Error.patch_failed("'replace' target '${op.path}' does not exist")
+                        }
+                        entries[idx].val = parse_json_node(raw_val, "patch.value")?
+                        return .Obj { entries: move entries }
+                    }
+                    .Remove => {
+                        let .Some(idx) = obj_find_index(entries, seg) else {
+                            fail Error.patch_failed("'remove' target '${op.path}' does not exist")
+                        }
+                        let rebuilt: Vec<JsonEntry> = Vec.with_capacity<JsonEntry>(entries.len() - 1)
+                        for i in 0..entries.len() {
+                            if i != idx {
+                                rebuilt.push(entries[i].clone())
+                            }
+                        }
+                        return .Obj { entries: move rebuilt }
+                    }
+                }
+            } else {
+                let .Some(idx) = obj_find_index(entries, seg) else {
+                    fail Error.patch_failed("parent path segment '${seg}' not found while applying '${op.path}'")
+                }
+                let child = entries[idx].val.clone()
+                entries[idx].val = apply_single_op_at(move child, segments, depth + 1, op)?
+                return .Obj { entries: move entries }
+            }
+        }
+        .Arr { items } => {
+            if is_last {
+                match op.op {
+                    .Add => {
+                        let .Some(raw_val) = op.value_json else {
+                            fail Error.patch_failed("'add' op at '${op.path}' missing value")
+                        }
+                        let idx = parse_array_index(seg, items.len(), true)?
+                        let new_val = parse_json_node(raw_val, "patch.value")?
+                        vec_insert_node(mut items, idx, move new_val)
+                        return .Arr { items: move items }
+                    }
+                    .Replace => {
+                        let .Some(raw_val) = op.value_json else {
+                            fail Error.patch_failed("'replace' op at '${op.path}' missing value")
+                        }
+                        let idx = parse_array_index(seg, items.len(), false)?
+                        items[idx] = parse_json_node(raw_val, "patch.value")?
+                        return .Arr { items: move items }
+                    }
+                    .Remove => {
+                        let idx = parse_array_index(seg, items.len(), false)?
+                        vec_remove_node(mut items, idx)
+                        return .Arr { items: move items }
+                    }
+                }
+            } else {
+                let idx = parse_array_index(seg, items.len(), false)?
+                let child = items[idx].clone()
+                items[idx] = apply_single_op_at(move child, segments, depth + 1, op)?
+                return .Arr { items: move items }
+            }
+        }
+        _ => fail Error.patch_failed("cannot traverse non-container JSON node at segment '${seg}' for '${op.path}'")
+    }
+}
+
+/// Applies RFC 6902 `ops` sequentially to `doc_json` and returns the resulting canonical JSON
+/// document.
+pub fn apply_json_patch(doc_json: str, ops: [JsonPatchOp]) -> str fails { Error } {
+    let cur = parse_json_node(doc_json, "doc_json")?
+    for i in 0..ops.len {
+        let segs = parse_pointer_segments(ops[i].path)?
+        cur = apply_single_op_at(move cur, segs, 0, ops[i])?
+    }
+    encode_json_node(cur)
+}

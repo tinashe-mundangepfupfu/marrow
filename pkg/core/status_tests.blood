@@ -1,0 +1,68 @@
+namespace marrow.core
+
+test "StatusError constructors and classification predicates" {
+    let nf = StatusError.not_found("pods/web-0", "pod not found")
+    assert nf.is_not_found()
+    assert !nf.is_retryable()
+    assert nf.resource == .Some("pods/web-0")
+
+    let cf = StatusError.conflict("cronjobs/nightly", "resourceVersion mismatch")
+    assert cf.is_conflict()
+    assert !cf.is_already_exists()
+
+    let ae = StatusError.already_exists("cronjobs/nightly", "already exists")
+    assert ae.is_already_exists()
+    assert !ae.is_conflict()
+
+    let gone = StatusError.gone("too old resource version")
+    assert gone.is_gone()
+
+    let inv = StatusError.invalid("cronjobs/nightly", "spec.schedule is invalid")
+    assert inv.is_invalid()
+    assert !inv.is_retryable()
+
+    let rl = StatusError.too_many_requests("slow down", .Some(5))
+    assert rl.is_rate_limited()
+    assert rl.is_retryable()
+    assert rl.retry_after_seconds == .Some(5)
+
+    let su = StatusError.service_unavailable("apiserver restarting", .Some(2))
+    assert su.is_retryable()
+
+    let from_http = StatusError.from_http_status(504, "gateway timeout")
+    assert from_http.reason == .Timeout
+    assert from_http.is_retryable()
+}
+
+test "AC-103 StatusError.from_k8s_status_json parses real Kubernetes metav1.Status fixtures" {
+    let json_404 = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"pods \\\"web-0\\\" not found\",\"reason\":\"NotFound\",\"details\":{\"name\":\"web-0\",\"kind\":\"pods\"},\"code\":404}"
+    let e404 = StatusError.from_k8s_status_json(json_404)?
+    assert e404.code == 404
+    assert e404.is_not_found()
+    assert e404.resource == .Some("pods/web-0")
+    assert e404.message == "pods \"web-0\" not found"
+
+    let json_409 = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"Operation cannot be fulfilled\",\"reason\":\"Conflict\",\"details\":{\"name\":\"nightly\",\"kind\":\"cronjobs\"},\"code\":409}"
+    let e409 = StatusError.from_k8s_status_json(json_409)?
+    assert e409.is_conflict()
+    assert !e409.is_already_exists()
+
+    let json_410 = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"too old resource version: 10 (50)\",\"reason\":\"Expired\",\"code\":410}"
+    let e410 = StatusError.from_k8s_status_json(json_410)?
+    assert e410.is_gone()
+    assert e410.reason == .Expired
+
+    let json_422 = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"CronJob is invalid\",\"reason\":\"Invalid\",\"details\":{\"name\":\"bad\",\"kind\":\"CronJob\",\"causes\":[{\"reason\":\"FieldValueInvalid\"}]},\"code\":422}"
+    let e422 = StatusError.from_k8s_status_json(json_422)?
+    assert e422.is_invalid()
+    assert e422.resource == .Some("CronJob/bad")
+
+    let json_429 = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"Too many requests\",\"reason\":\"TooManyRequests\",\"details\":{\"retryAfterSeconds\":12},\"code\":429}"
+    let e429 = StatusError.from_k8s_status_json(json_429)?
+    assert e429.is_rate_limited()
+    assert e429.is_retryable()
+    assert e429.retry_after_seconds == .Some(12)
+
+    assert (try StatusError.from_k8s_status_json("not json")).is_err()
+    assert (try StatusError.from_k8s_status_json("{\"code\":404} trailing")).is_err()
+}

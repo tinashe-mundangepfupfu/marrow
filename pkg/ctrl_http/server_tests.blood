@@ -1,0 +1,141 @@
+namespace marrow.ctrl.http
+
+test "AC-312 handle_probe_request serves /healthz, /readyz, /metrics, 404, and 405" {
+    let cfg = ProbeServerConfig.default()
+    let probes = marrow.ctrl.ProbeRegistry.new()
+    defer marrow.ctrl.ProbeRegistry.close(move probes)
+    let metrics = marrow.ctrl.MetricsRegistry.new()
+    defer marrow.ctrl.MetricsRegistry.close(move metrics)
+
+    probes.register_liveness("manager", true)
+    probes.register_readiness("informer", false)
+    probes.register_readiness("leader", false)
+
+    // 1. /healthz 200 OK when live, 503 when unhealthy
+    let h_ok = handle_probe_request(cfg, probes, metrics, "GET", "/healthz")
+    assert h_ok.status == 200u16
+    assert h_ok.body == "ok\n"
+
+    // Query string on /healthz still routes cleanly
+    let h_q = handle_probe_request(cfg, probes, metrics, "GET", "/healthz?verbose=1")
+    assert h_q.status == 200u16
+
+    probes.set_live("manager", false)
+    let h_fail = handle_probe_request(cfg, probes, metrics, "GET", "/healthz")
+    assert h_fail.status == 503u16
+    assert h_fail.body.contains("manager")
+    probes.set_live("manager", true)
+
+    // 2. /readyz transitions 503 -> 503 -> 200 as informer & leader probes flip
+    let r_unready = handle_probe_request(cfg, probes, metrics, "GET", "/readyz")
+    assert r_unready.status == 503u16
+    assert r_unready.body.contains("informer")
+    assert r_unready.body.contains("leader")
+
+    probes.set_ready("informer", true)
+    let r_half = handle_probe_request(cfg, probes, metrics, "GET", "/readyz")
+    assert r_half.status == 503u16
+    assert !r_half.body.contains("informer")
+    assert r_half.body.contains("leader")
+
+    probes.set_ready("leader", true)
+    let r_ok = handle_probe_request(cfg, probes, metrics, "GET", "/readyz")
+    assert r_ok.status == 200u16
+    assert r_ok.body == "ok\n"
+
+    // 3. /metrics serves Prometheus 0.0.4 text format with exact Content-Type
+    metrics.inc_reconcile("cronjob", "ok")
+    metrics.observe_reconcile_duration_ms("cronjob", 25)
+    metrics.set_workqueue_depth("cronjob", 2)
+    metrics.inc_api_request("get", "jobs", "200")
+
+    let m = handle_probe_request(cfg, probes, metrics, "GET", "/metrics")
+    assert m.status == 200u16
+    assert m.content_type == "text/plain; version=0.0.4; charset=utf-8"
+    assert m.body.contains("marrow_reconcile_total{controller=\"cronjob\",result=\"ok\"} 1\n")
+    assert m.body.contains("marrow_reconcile_duration_seconds_count{controller=\"cronjob\"} 1\n")
+    assert m.body.contains("marrow_workqueue_depth{controller=\"cronjob\"} 2\n")
+    assert m.body.contains("marrow_api_requests_total{verb=\"get\",resource=\"jobs\",code=\"200\"} 1\n")
+
+    // 4. Unknown path -> 404; non-GET -> 405
+    let nf = handle_probe_request(cfg, probes, metrics, "GET", "/unknown")
+    assert nf.status == 404u16
+
+    let post_h = handle_probe_request(cfg, probes, metrics, "POST", "/healthz")
+    assert post_h.status == 405u16
+    let put_m = handle_probe_request(cfg, probes, metrics, "PUT", "/metrics")
+    assert put_m.status == 405u16
+}
+
+test "AC-312 socketless http.Call.Loopback end-to-end probe and metrics HTTP pipeline" {
+    let cfg = ProbeServerConfig.default()
+    let probes = marrow.ctrl.ProbeRegistry.new()
+    defer marrow.ctrl.ProbeRegistry.close(move probes)
+    let metrics = marrow.ctrl.MetricsRegistry.new()
+    defer marrow.ctrl.MetricsRegistry.close(move metrics)
+
+    probes.register_liveness("manager", true)
+    probes.register_readiness("leader", false)
+    metrics.inc_reconcile("widget", "ok")
+    metrics.inc_api_request("list", "widgets", "200")
+
+    provide {
+        ProbeApp(cfg, probes, metrics),
+        http.Call.Loopback,
+    } {
+        // 1. GET /healthz -> 200 OK
+        let r_live = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/healthz"))?
+        assert r_live.status == 200u16
+        assert std.text.from_utf8(r_live.body)? == "ok\n"
+
+        // 2. GET /readyz -> 503 while leader probe is false, then 200 once true
+        let r_not_ready = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/readyz"))?
+        assert r_not_ready.status == 503u16
+        assert (std.text.from_utf8(r_not_ready.body)?).contains("leader")
+
+        probes.set_ready("leader", true)
+        let r_ready = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/readyz"))?
+        assert r_ready.status == 200u16
+        assert std.text.from_utf8(r_ready.body)? == "ok\n"
+
+        // 3. GET /metrics -> 200 with Prometheus Content-Type header and payload
+        let r_metrics = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/metrics"))?
+        assert r_metrics.status == 200u16
+        let ct = r_metrics.headers.get("content-type") ?? ""
+        assert ct == "text/plain; version=0.0.4; charset=utf-8"
+        let body = std.text.from_utf8(r_metrics.body)?
+        assert body.contains("marrow_reconcile_total{controller=\"widget\",result=\"ok\"} 1\n")
+        assert body.contains("marrow_api_requests_total{verb=\"list\",resource=\"widgets\",code=\"200\"} 1\n")
+
+        // 4. GET /nope -> 404 Not Found
+        let r_404 = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/nope"))?
+        assert r_404.status == 404u16
+
+        // 5. POST /healthz -> 405 Method Not Allowed with Allow: GET
+        let r_405 = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8081/healthz"))?
+        assert r_405.status == 405u16
+        assert (r_405.headers.get("allow") ?? "").contains("GET")
+    }
+}
+
+test "parse_bind_addr accepts valid IPv4/host addresses and rejects malformed ones" {
+    let (ip0, p0) = parse_bind_addr("0.0.0.0:8081")?
+    assert ip0 == http.ANY_ADDR
+    assert p0 == 8081u16
+
+    let (ip1, p1) = parse_bind_addr("127.0.0.1:9090")?
+    assert ip1 == http.LOOPBACK
+    assert p1 == 9090u16
+
+    let (ip2, p2) = parse_bind_addr(":8080")?
+    assert ip2 == http.ANY_ADDR
+    assert p2 == 8080u16
+
+    let (ip3, p3) = parse_bind_addr("localhost:8082")?
+    assert ip3 == http.LOOPBACK
+    assert p3 == 8082u16
+
+    assert (try parse_bind_addr("no-port")).is_err()
+    assert (try parse_bind_addr("127.0.0.1:99999")).is_err()
+    assert (try parse_bind_addr("999.0.0.1:8081")).is_err()
+}

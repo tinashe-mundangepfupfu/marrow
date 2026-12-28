@@ -1,0 +1,593 @@
+namespace marrow.kube
+
+/// Kubernetes API operation selector for `FaultRule` and `InjectedFault` reporting.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum ApiOp {
+    /// Matches any API operation.
+    Any,
+    /// `Api.get`.
+    Get,
+    /// `Api.list`.
+    List,
+    /// `Api.create`.
+    Create,
+    /// `Api.update`.
+    Update,
+    /// `Api.patch`.
+    Patch,
+    /// `Api.patch_status`.
+    PatchStatus,
+    /// `Api.update_status`.
+    UpdateStatus,
+    /// `Api.apply`.
+    Apply,
+    /// `Api.delete`.
+    Delete,
+    /// `Api.watch`.
+    Watch,
+    /// `Api.watch_next` / `Api.watch_try_next`.
+    WatchNext,
+}
+
+/// Deterministic failure mode injected by `Api.Faults`.
+@derive(std.Eq, std.Show, Copy)
+pub enum FaultKind {
+    /// Inject a `409 Conflict` optimistic-concurrency error.
+    Conflict409,
+    /// Inject a `410 Gone` watch/list compaction error.
+    Gone410,
+    /// Inject a `429 TooManyRequests` error with `retry_after_seconds`.
+    TooManyRequests429 { retry_after_seconds: u64 },
+    /// Inject a `503 ServiceUnavailable` error with optional `retry_after_seconds`.
+    ServiceUnavailable503 { retry_after_seconds: Option<u64> },
+    /// Drop a watch stream with `TransportError.StreamClosed`.
+    WatchDrop,
+    /// Deliver the next watch event twice consecutively.
+    WatchDuplicate,
+    /// Swap the next two adjacent watch events in delivery order.
+    WatchReorderAdjacent,
+}
+
+/// Scripted fault rule firing `kind` on the `nth_call` invocation (1-indexed; `0` fires on every
+/// matching call) of `op`.
+@derive(std.Eq, std.Show, Copy)
+pub struct FaultRule {
+    /// Target API operation (`ApiOp.Any` matches every call).
+    pub op: ApiOp,
+    /// 1-indexed matching call number (`0` matches every call).
+    pub nth_call: u64,
+    /// Fault to inject when the rule triggers.
+    pub kind: FaultKind,
+}
+
+/// Declarative fault-injection plan supporting both scripted per-operation rules and deterministic
+/// seeded PRNG fault generation (`caps: []`, zero `std.sys.Random`).
+@derive(std.Eq, std.Show)
+pub struct FaultPlan {
+    /// Scripted per-operation fault rules evaluated in order.
+    pub rules: Vec<FaultRule> = [],
+    /// Optional deterministic PRNG seed for probabilistic fault injection.
+    pub seed: Option<u64> = .None,
+    /// Per-call fault probability in parts per million (`0..=1_000_000`) when `seed` is `.Some`.
+    pub probability_ppm: u64 = 0,
+    /// Fault kinds eligible for seeded PRNG selection on request operations.
+    pub seeded_request_faults: Vec<FaultKind> = [],
+    /// Fault kinds eligible for seeded PRNG selection on `WatchNext` operations.
+    pub seeded_watch_faults: Vec<FaultKind> = [],
+}
+
+/// Constructs an empty scripted `FaultPlan`.
+pub fn FaultPlan.new() -> FaultPlan {
+    FaultPlan {
+        rules: [],
+        seed: .None,
+        probability_ppm: 0,
+        seeded_request_faults: [],
+        seeded_watch_faults: [],
+    }
+}
+
+/// Appends a scripted fault rule firing `kind` on the `nth_call` invocation of `op`.
+pub fn FaultPlan.on_op(move plan: FaultPlan, op: ApiOp, nth_call: u64, kind: FaultKind) -> FaultPlan {
+    plan.rules.push(FaultRule { op: op, nth_call: nth_call, kind: kind })
+    plan
+}
+
+/// Constructs a deterministic seeded `FaultPlan` that injects request and watch faults with
+/// probability `probability_ppm / 1_000_000` using a pure SplitMix64 PRNG.
+pub fn FaultPlan.seeded(seed: u64, probability_ppm: u64) -> FaultPlan {
+    FaultPlan {
+        rules: [],
+        seed: .Some(seed),
+        probability_ppm: probability_ppm,
+        seeded_request_faults: [
+            FaultKind.Conflict409,
+            FaultKind.TooManyRequests429 { retry_after_seconds: 1 },
+            FaultKind.ServiceUnavailable503 { retry_after_seconds: .Some(2) },
+        ],
+        seeded_watch_faults: [
+            FaultKind.WatchDrop,
+            FaultKind.WatchDuplicate,
+            FaultKind.WatchReorderAdjacent,
+            FaultKind.Gone410,
+        ],
+    }
+}
+
+/// Overrides the candidate fault list used by seeded PRNG mode for request operations.
+pub fn FaultPlan.with_seeded_request_faults(move plan: FaultPlan, faults: Vec<FaultKind>) -> FaultPlan {
+    plan.seeded_request_faults = faults.clone()
+    plan
+}
+
+/// Overrides the candidate fault list used by seeded PRNG mode for watch operations.
+pub fn FaultPlan.with_seeded_watch_faults(move plan: FaultPlan, faults: Vec<FaultKind>) -> FaultPlan {
+    plan.seeded_watch_faults = faults.clone()
+    plan
+}
+
+/// Audit record capturing a single fault injected by `Api.Faults`.
+@derive(std.Eq, std.Show, Copy)
+pub struct InjectedFault {
+    /// Operation on which the fault fired.
+    pub op: ApiOp,
+    /// 1-indexed call count for `op` when the fault fired.
+    pub call_index: u64,
+    /// Fault kind that was injected.
+    pub kind: FaultKind,
+}
+
+priv struct FaultTrackerState {
+    injected: Vec<InjectedFault>,
+}
+
+priv fn release_fault_tracker_state(move st: std.sync.Shared<std.sync.Mutex<FaultTrackerState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+/// Thread-safe handle for inspecting faults injected by `Api.FaultsTracked`.
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `FaultTracker.close(move t)`.
+pub struct FaultTracker {
+    priv state: std.sync.Shared<std.sync.Mutex<FaultTrackerState>>,
+}
+
+/// Creates a new empty `FaultTracker`.
+pub fn FaultTracker.new() -> FaultTracker {
+    FaultTracker {
+        state: std.sync.Shared.new_mutex<FaultTrackerState>(FaultTrackerState { injected: [] }),
+    }
+}
+
+/// Creates an independent shared handle referencing the same `FaultTracker`.
+pub fn FaultTracker.share(t: FaultTracker) -> FaultTracker {
+    FaultTracker { state: t.state.share() }
+}
+
+/// Returns the total number of faults recorded by `t`.
+pub fn FaultTracker.count(t: FaultTracker) -> u64 {
+    t.state.with_mutex { mut st =>
+        st.injected.len()
+    }
+}
+
+/// Returns a cloned trace of all `InjectedFault` records in chronological order.
+pub fn FaultTracker.events(t: FaultTracker) -> Vec<InjectedFault> {
+    t.state.with_mutex { mut st =>
+        st.injected.clone()
+    }
+}
+
+/// Consumes and releases this `FaultTracker` handle.
+pub fn FaultTracker.close(move t: FaultTracker) {
+    let FaultTracker { state } = move t
+    release_fault_tracker_state(move state)
+}
+
+priv struct WatchFaultBuffer {
+    watch_id: u64,
+    queued: Vec<RawWatchEvent>,
+}
+
+priv struct FaultRuntimeState {
+    plan: FaultPlan,
+    rng_state: u64,
+    op_counts: [u64; 12],
+    total_calls: u64,
+    watch_buffers: Vec<WatchFaultBuffer>,
+    tracker: Option<std.sync.Shared<std.sync.Mutex<FaultTrackerState>>>,
+}
+
+priv fn op_slot_index(op: ApiOp) -> u64 {
+    match op {
+        .Any => 0
+        .Get => 1
+        .List => 2
+        .Create => 3
+        .Update => 4
+        .Patch => 5
+        .PatchStatus => 6
+        .UpdateStatus => 7
+        .Apply => 8
+        .Delete => 9
+        .Watch => 10
+        .WatchNext => 11
+    }
+}
+
+@overflow(wrap)
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn fault_runtime_new(
+    plan: FaultPlan,
+    move tracker: Option<std.sync.Shared<std.sync.Mutex<FaultTrackerState>>>,
+) -> std.sync.Shared<std.sync.Mutex<FaultRuntimeState>> {
+    let init_seed = plan.seed ?? 0
+    std.sync.Shared.new_mutex<FaultRuntimeState>(FaultRuntimeState {
+        plan: plan.clone(),
+        rng_state: init_seed,
+        op_counts: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        total_calls: 0,
+        watch_buffers: [],
+        tracker: move tracker,
+    })
+}
+
+priv fn fault_runtime_untracked(plan: FaultPlan) -> std.sync.Shared<std.sync.Mutex<FaultRuntimeState>> {
+    fault_runtime_new(plan, move Option.None)
+}
+
+priv fn fault_runtime_tracked(plan: FaultPlan, tracker: FaultTracker) -> std.sync.Shared<std.sync.Mutex<FaultRuntimeState>> {
+    let opt: Option<std.sync.Shared<std.sync.Mutex<FaultTrackerState>>> = Option.Some(tracker.state.share())
+    fault_runtime_new(plan, move opt)
+}
+
+priv fn release_fault_runtime(move st: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>>) {
+    std.sync.Shared.release_mutex_with(move st) { move inner =>
+        let FaultRuntimeState { plan: _, rng_state: _, op_counts: _, total_calls: _, watch_buffers: _, tracker } = move inner
+        if move tracker is .Some(tr) {
+            release_fault_tracker_state(move tr)
+        }
+    }
+}
+
+priv fn record_injected(mut st: FaultRuntimeState, op: ApiOp, call_index: u64, kind: FaultKind) {
+    if st.tracker is .Some(tr) {
+        tr.with_mutex { mut ts =>
+            ts.injected.push(InjectedFault {
+                op: op,
+                call_index: call_index,
+                kind: kind,
+            })
+        }
+    }
+}
+
+priv fn decide_fault(
+    rt: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>>,
+    op: ApiOp,
+    is_watch_next: bool,
+) -> Option<FaultKind> {
+    rt.with_mutex { mut st =>
+        let slot = op_slot_index(op)
+        st.op_counts[slot] = st.op_counts[slot] + 1
+        st.total_calls += 1
+        let op_call = st.op_counts[slot]
+        let all_call = st.total_calls
+
+        // 1. Evaluate scripted rules in declaration order.
+        for i in 0..st.plan.rules.len() {
+            let rule = st.plan.rules[i]
+            let matches_op = (rule.op == op) || (rule.op is .Any)
+            if !matches_op {
+                continue
+            }
+            let effective_call = if rule.op is .Any { all_call } else { op_call }
+            if rule.nth_call == 0 || rule.nth_call == effective_call {
+                record_injected(mut st, op, op_call, rule.kind)
+                return Option.Some(rule.kind)
+            }
+        }
+
+        // 2. Evaluate deterministic seeded PRNG if configured.
+        if st.plan.seed is .Some(_) {
+            if st.plan.probability_ppm > 0 {
+                let draw = splitmix64_next(mut st.rng_state)
+                if (draw % 1_000_000) < st.plan.probability_ppm {
+                    let pool = if is_watch_next {
+                        st.plan.seeded_watch_faults.view_of()
+                    } else {
+                        st.plan.seeded_request_faults.view_of()
+                    }
+                    if pool.len > 0 {
+                        let pick_draw = splitmix64_next(mut st.rng_state)
+                        let chosen = pool[pick_draw % pool.len]
+                        record_injected(mut st, op, op_call, chosen)
+                        return Option.Some(chosen)
+                    }
+                }
+            }
+        }
+
+        Option.None
+    }
+}
+
+priv fn fault_to_error(kind: FaultKind, op: ApiOp) -> Error {
+    match kind {
+        .Conflict409 => Error.Status(marrow.core.StatusError.conflict(
+            "",
+            "injected 409 Conflict fault on ${std.text.show(op)}",
+        ))
+        .Gone410 => Error.Status(marrow.core.StatusError.gone(
+            "injected 410 Gone fault on ${std.text.show(op)}",
+        ))
+        .TooManyRequests429 { retry_after_seconds } => Error.Status(marrow.core.StatusError.too_many_requests(
+            "injected 429 TooManyRequests fault on ${std.text.show(op)}",
+            .Some(retry_after_seconds),
+        ))
+        .ServiceUnavailable503 { retry_after_seconds } => Error.Status(marrow.core.StatusError.service_unavailable(
+            "injected 503 ServiceUnavailable fault on ${std.text.show(op)}",
+            retry_after_seconds,
+        ))
+        .WatchDrop => Error.Transport(TransportError.StreamClosed {
+            detail: "injected watch stream drop fault",
+        })
+        .WatchDuplicate => Error.Transport(TransportError.ProtocolError {
+            detail: "WatchDuplicate fault is only applicable to watch streams",
+        })
+        .WatchReorderAdjacent => Error.Transport(TransportError.ProtocolError {
+            detail: "WatchReorderAdjacent fault is only applicable to watch streams",
+        })
+    }
+}
+
+priv fn maybe_fail_request(
+    rt: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>>,
+    op: ApiOp,
+) fails { Error } {
+    if decide_fault(rt, op, false) is .Some(kind) {
+        fail fault_to_error(kind, op)
+    }
+}
+
+priv fn pop_watch_buffered(
+    rt: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>>,
+    watch_id: u64,
+) -> Option<RawWatchEvent> {
+    rt.with_mutex { mut st =>
+        for i in 0..st.watch_buffers.len() {
+            if st.watch_buffers[i].watch_id == watch_id {
+                if !st.watch_buffers[i].queued.is_empty() {
+                    let first = st.watch_buffers[i].queued[0].clone()
+                    let rest: Vec<RawWatchEvent> = []
+                    for j in 1..st.watch_buffers[i].queued.len() {
+                        rest.push(st.watch_buffers[i].queued[j].clone())
+                    }
+                    st.watch_buffers[i].queued = move rest
+                    return Option.Some(move first)
+                }
+                return .None
+            }
+        }
+        .None
+    }
+}
+
+priv fn push_watch_buffered(
+    rt: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>>,
+    watch_id: u64,
+    ev: RawWatchEvent,
+) {
+    rt.with_mutex { mut st =>
+        for i in 0..st.watch_buffers.len() {
+            if st.watch_buffers[i].watch_id == watch_id {
+                st.watch_buffers[i].queued.push(ev.clone())
+                return
+            }
+        }
+        st.watch_buffers.push(WatchFaultBuffer {
+            watch_id: watch_id,
+            queued: [ev.clone()],
+        })
+    }
+}
+
+priv fn clear_watch_buffer(
+    rt: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>>,
+    watch_id: u64,
+) {
+    rt.with_mutex { mut st =>
+        let kept: Vec<WatchFaultBuffer> = []
+        for i in 0..st.watch_buffers.len() {
+            if st.watch_buffers[i].watch_id != watch_id {
+                kept.push(st.watch_buffers[i].clone())
+            }
+        }
+        st.watch_buffers = move kept
+    }
+}
+
+priv fn faulted_watch_next(
+    rt: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>>,
+    id: u64,
+    non_blocking: bool,
+) -> Option<RawWatchEvent> needs { Api } fails { Error } {
+    if pop_watch_buffered(rt, id) is .Some(buffered) {
+        return .Some(move buffered)
+    }
+
+    if decide_fault(rt, .WatchNext, true) is .Some(kind) {
+        match kind {
+            .WatchDrop | .Gone410 | .Conflict409 | .TooManyRequests429 { .. } | .ServiceUnavailable503 { .. } => {
+                fail fault_to_error(kind, .WatchNext)
+            }
+            .WatchDuplicate => {
+                let ev_opt = if non_blocking { Api.watch_try_next(id)? } else { Api.watch_next(id)? }
+                let .Some(ev) = ev_opt else { return .None }
+                push_watch_buffered(rt, id, ev)
+                return .Some(move ev)
+            }
+            .WatchReorderAdjacent => {
+                let first_opt = if non_blocking { Api.watch_try_next(id)? } else { Api.watch_next(id)? }
+                let .Some(first) = first_opt else { return .None }
+                let second_opt = if non_blocking { Api.watch_try_next(id)? } else { Api.watch_next(id)? }
+                let .Some(second) = second_opt else { return .Some(move first) }
+                push_watch_buffered(rt, id, first)
+                return .Some(move second)
+            }
+        }
+    }
+
+    if non_blocking {
+        Api.watch_try_next(id)?
+    } else {
+        Api.watch_next(id)?
+    }
+}
+
+/// Composable deterministic fault-injection middleware wrapping any inner `Api` (`caps: []`).
+pub layer Api.Faults(plan: FaultPlan): Api needs { Api } {
+    let rt: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>> = fault_runtime_untracked(plan)
+    defer release_fault_runtime(move rt)
+
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Get)?
+        Api.get(gvr, ns, name)?
+    }
+
+    fn list(gvr: marrow.core.Gvr, ns: str, opts: ListOptions) -> RawList fails { Error } {
+        maybe_fail_request(rt, .List)?
+        Api.list(gvr, ns, opts)?
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Create)?
+        Api.create(gvr, ns, body)?
+    }
+
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Update)?
+        Api.update(gvr, ns, name, body)?
+    }
+
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Patch)?
+        Api.patch(gvr, ns, name, patch_type, body)?
+    }
+
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .PatchStatus)?
+        Api.patch_status(gvr, ns, name, patch_type, body)?
+    }
+
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .UpdateStatus)?
+        Api.update_status(gvr, ns, name, body)?
+    }
+
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, opts: marrow.core.ApplyOptions, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Apply)?
+        Api.apply(gvr, ns, name, opts, body)?
+    }
+
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, opts: DeleteOptions) -> () fails { Error } {
+        maybe_fail_request(rt, .Delete)?
+        Api.delete(gvr, ns, name, opts)?
+    }
+
+    fn watch(gvr: marrow.core.Gvr, ns: str, opts: WatchOptions) -> WatchHandle fails { Error } {
+        maybe_fail_request(rt, .Watch)?
+        Api.watch(gvr, ns, opts)?
+    }
+
+    fn watch_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        faulted_watch_next(rt, id, false)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        faulted_watch_next(rt, id, true)?
+    }
+
+    fn watch_close(id: u64) {
+        clear_watch_buffer(rt, id)
+        Api.watch_close(id)
+    }
+}
+
+/// Composable deterministic fault-injection middleware that records every injected fault into
+/// `tracker` for test assertions (`caps: []`).
+pub layer Api.FaultsTracked(plan: FaultPlan, tracker: FaultTracker): Api needs { Api } {
+    let rt: std.sync.Shared<std.sync.Mutex<FaultRuntimeState>> = fault_runtime_tracked(plan, tracker)
+    defer release_fault_runtime(move rt)
+
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Get)?
+        Api.get(gvr, ns, name)?
+    }
+
+    fn list(gvr: marrow.core.Gvr, ns: str, opts: ListOptions) -> RawList fails { Error } {
+        maybe_fail_request(rt, .List)?
+        Api.list(gvr, ns, opts)?
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Create)?
+        Api.create(gvr, ns, body)?
+    }
+
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Update)?
+        Api.update(gvr, ns, name, body)?
+    }
+
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Patch)?
+        Api.patch(gvr, ns, name, patch_type, body)?
+    }
+
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .PatchStatus)?
+        Api.patch_status(gvr, ns, name, patch_type, body)?
+    }
+
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .UpdateStatus)?
+        Api.update_status(gvr, ns, name, body)?
+    }
+
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, opts: marrow.core.ApplyOptions, body: str) -> str fails { Error } {
+        maybe_fail_request(rt, .Apply)?
+        Api.apply(gvr, ns, name, opts, body)?
+    }
+
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, opts: DeleteOptions) -> () fails { Error } {
+        maybe_fail_request(rt, .Delete)?
+        Api.delete(gvr, ns, name, opts)?
+    }
+
+    fn watch(gvr: marrow.core.Gvr, ns: str, opts: WatchOptions) -> WatchHandle fails { Error } {
+        maybe_fail_request(rt, .Watch)?
+        Api.watch(gvr, ns, opts)?
+    }
+
+    fn watch_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        faulted_watch_next(rt, id, false)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        faulted_watch_next(rt, id, true)?
+    }
+
+    fn watch_close(id: u64) {
+        clear_watch_buffer(rt, id)
+        Api.watch_close(id)
+    }
+}

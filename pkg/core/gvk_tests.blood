@@ -1,0 +1,90 @@
+namespace marrow.core
+
+@budget(max_heap_allocs: 0)
+priv fn bench_write_key_zero_alloc(nn: NamespacedName, mut buf: std.bytes.Bytes) {
+    buf.clear()
+    nn.write_key_into(mut buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_write_item_path_zero_alloc(gvr: Gvr, ns: str, name: str, mut buf: std.bytes.Bytes) {
+    buf.clear()
+    gvr.write_item_path(ns, name, mut buf)
+}
+
+test "Gvk construction, api_version, parsing, and TypeMeta conversion" {
+    let pod = Gvk.core("v1", "Pod")
+    assert pod.is_core()
+    assert pod.api_version() == "v1"
+    let pod_tm = pod.to_type_meta()
+    assert pod_tm == TypeMeta.new("v1", "Pod")
+    assert std.json.encode(pod_tm) == "{\"apiVersion\":\"v1\",\"kind\":\"Pod\"}"
+
+    let deploy = Gvk.new("apps", "v1", "Deployment")
+    assert !deploy.is_core()
+    assert deploy.api_version() == "apps/v1"
+
+    assert Gvk.from_api_version("v1", "Pod")? == pod
+    assert Gvk.from_api_version("apps/v1", "Deployment")? == deploy
+    assert pod_tm.to_gvk()? == pod
+
+    assert (try Gvk.from_api_version("", "Pod")).is_err()
+    assert (try Gvk.from_api_version("/v1", "Pod")).is_err()
+    assert (try Gvk.from_api_version("apps/", "Deployment")).is_err()
+    assert (try Gvk.from_api_version("a/b/c", "Weird")).is_err()
+
+    let buf = std.bytes.Bytes.with_capacity(64)
+    deploy.write_api_version(mut buf)
+    assert buf.to_str()? == "apps/v1"
+}
+
+test "Gvr paths for core and grouped resources" {
+    let pods = Gvr.core("v1", "pods")
+    assert pods.is_core()
+    assert pods.collection_path("") == "/api/v1/pods"
+    assert pods.collection_path("default") == "/api/v1/namespaces/default/pods"
+    assert pods.item_path("default", "web-0") == "/api/v1/namespaces/default/pods/web-0"
+    assert pods.item_path("", "node-1") == "/api/v1/pods/node-1"
+
+    let crons = Gvr.new("batch.marrow.io", "v1", "cronjobs")
+    assert !crons.is_core()
+    assert crons.collection_path("") == "/apis/batch.marrow.io/v1/cronjobs"
+    assert crons.collection_path("prod") == "/apis/batch.marrow.io/v1/namespaces/prod/cronjobs"
+    assert crons.item_path("prod", "nightly") == "/apis/batch.marrow.io/v1/namespaces/prod/cronjobs/nightly"
+
+    let buf = std.bytes.Bytes.with_capacity(128)
+    bench_write_item_path_zero_alloc(crons, "prod", "nightly", mut buf)
+    assert buf.to_str()? == "/apis/batch.marrow.io/v1/namespaces/prod/cronjobs/nightly"
+}
+
+test "NamespacedName key formatting, parsing, split_key, and zero-alloc write" {
+    let nn = NamespacedName.new("kube-system", "coredns")
+    assert !nn.is_cluster_scoped()
+    assert nn.key() == "kube-system/coredns"
+    assert nn.to_key() == "kube-system/coredns"
+    assert NamespacedName.parse("kube-system/coredns")? == nn
+
+    let cl = NamespacedName.cluster("worker-node-1")
+    assert cl.is_cluster_scoped()
+    assert cl.key() == "worker-node-1"
+    assert NamespacedName.parse("worker-node-1")? == cl
+
+    let (ns_v, name_v) = split_key("prod/api-server")?
+    assert ns_v == "prod"
+    assert name_v == "api-server"
+
+    let (c_ns, c_name) = split_key("cluster-role")?
+    assert c_ns == ""
+    assert c_name == "cluster-role"
+
+    assert (try NamespacedName.parse("")).is_err()
+    assert (try NamespacedName.parse("/name")).is_err()
+    assert (try NamespacedName.parse("ns/")).is_err()
+    assert (try NamespacedName.parse("a/b/c")).is_err()
+
+    let buf = std.bytes.Bytes.with_capacity(64)
+    bench_write_key_zero_alloc(nn, mut buf)
+    assert buf.to_str()? == "kube-system/coredns"
+    bench_write_key_zero_alloc(cl, mut buf)
+    assert buf.to_str()? == "worker-node-1"
+}

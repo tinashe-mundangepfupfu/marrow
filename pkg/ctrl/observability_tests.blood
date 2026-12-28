@@ -1,0 +1,224 @@
+namespace marrow.ctrl
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_inc_reconcile(reg: MetricsRegistry) {
+    reg.inc_reconcile("widget", "ok")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_observe_reconcile_duration(reg: MetricsRegistry) {
+    reg.observe_reconcile_duration_ms("widget", 42)
+}
+
+priv fn parse_prom_bucket_count(prom: str, metric_prefix: str) -> u64 {
+    let lines = prom.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with(metric_prefix) {
+            let tail = "${line[metric_prefix.len()..line.len()]}"
+            let parsed: Option<u64> = try std.num.parse_u64(tail.trim())
+            if parsed is .Some(v) {
+                return v
+            }
+            return 999_999u64
+        }
+    }
+    999_999u64
+}
+
+test "MetricsRegistry counters, histograms, depth gauge, zero-alloc increment, and Prometheus render" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let reg = MetricsRegistry.new()
+        defer MetricsRegistry.close(move reg)
+
+        reg.inc_reconcile("widget", "ok")
+        zero_alloc_inc_reconcile(reg)
+        reg.inc_reconcile("widget", "error")
+        reg.observe_reconcile_duration_ms("widget", 25)
+        zero_alloc_observe_reconcile_duration(reg)
+        reg.observe_reconcile_duration_ms("widget", 150)
+        reg.set_workqueue_depth("widget", 7)
+        reg.inc_api_request("get", "widgets", "200")
+        reg.inc_api_request("get", "widgets", "200")
+        reg.observe_api_duration_ms("get", "widgets", 12)
+
+        assert reg.reconcile_count("widget", "ok") == 2
+        assert reg.reconcile_count("widget", "error") == 1
+        assert reg.workqueue_depth("widget") == 7
+        assert reg.api_request_count("get", "widgets", "200") == 2
+
+        let prom = reg.render_prometheus()
+        assert prom.contains("# TYPE marrow_reconcile_total counter")
+        assert prom.contains("marrow_reconcile_total{controller=\"widget\",result=\"ok\"} 2")
+        assert prom.contains("marrow_reconcile_total{controller=\"widget\",result=\"error\"} 1")
+        assert prom.contains("# TYPE marrow_reconcile_duration_seconds histogram")
+        assert prom.contains("marrow_reconcile_duration_seconds_bucket{controller=\"widget\",le=\"0.001\"} 0")
+        assert prom.contains("marrow_reconcile_duration_seconds_bucket{controller=\"widget\",le=\"0.025\"} 1")
+        assert prom.contains("marrow_reconcile_duration_seconds_bucket{controller=\"widget\",le=\"0.05\"} 2")
+        assert prom.contains("marrow_reconcile_duration_seconds_bucket{controller=\"widget\",le=\"0.25\"} 3")
+        assert prom.contains("marrow_reconcile_duration_seconds_bucket{controller=\"widget\",le=\"+Inf\"} 3")
+        assert prom.contains("marrow_reconcile_duration_seconds_sum{controller=\"widget\"} 0.217")
+        assert prom.contains("marrow_reconcile_duration_seconds_count{controller=\"widget\"} 3")
+        assert prom.contains("marrow_workqueue_depth{controller=\"widget\"} 7")
+        assert prom.contains("marrow_api_requests_total{verb=\"get\",resource=\"widgets\",code=\"200\"} 2")
+        assert prom.contains("# TYPE marrow_api_request_duration_seconds histogram")
+        assert prom.contains("marrow_api_request_duration_seconds_bucket{verb=\"get\",resource=\"widgets\",le=\"0.001\"} 0")
+        assert prom.contains("marrow_api_request_duration_seconds_bucket{verb=\"get\",resource=\"widgets\",le=\"0.025\"} 1")
+        assert prom.contains("marrow_api_request_duration_seconds_bucket{verb=\"get\",resource=\"widgets\",le=\"+Inf\"} 1")
+        assert prom.contains("marrow_api_request_duration_seconds_count{verb=\"get\",resource=\"widgets\"} 1")
+    }
+}
+
+test "MetricsRegistry histogram exact bucket placement, monotonicity, and deterministic rendering" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let reg = MetricsRegistry.new()
+        defer MetricsRegistry.close(move reg)
+
+        // Register out of alphabetical order to verify deterministic sort order in render_prometheus()
+        reg.observe_reconcile_duration_ms("zeta", 1)
+        reg.observe_reconcile_duration_ms("alpha", 1)
+        reg.observe_reconcile_duration_ms("alpha", 12)
+        reg.observe_reconcile_duration_ms("alpha", 250)
+        reg.observe_reconcile_duration_ms("alpha", 15000)
+
+        // API latency histogram samples across multiple buckets and overflow (>10s)
+        reg.observe_api_duration_ms("list", "pods", 1)
+        reg.observe_api_duration_ms("list", "pods", 12)
+        reg.observe_api_duration_ms("list", "pods", 250)
+        reg.observe_api_duration_ms("list", "pods", 15000)
+        reg.observe_api_duration_ms("get", "jobs", 5)
+
+        let prom = reg.render_prometheus()
+        // Deterministic across repeated renders
+        assert prom == reg.render_prometheus()
+
+        // Verify exact cumulative bucket counts for alpha (samples: 1ms, 12ms, 250ms, 15000ms)
+        let labels = ["0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "+Inf"]
+        let expected = [1u64, 1u64, 1u64, 2u64, 2u64, 2u64, 3u64, 3u64, 3u64, 3u64, 3u64, 3u64, 4u64]
+
+        let prev_rec = 0u64
+        let prev_api = 0u64
+        for i in 0..labels.len() {
+            let rec_prefix = "marrow_reconcile_duration_seconds_bucket{controller=\"alpha\",le=\"${labels[i]}\"} "
+            let rec_val = parse_prom_bucket_count(prom, rec_prefix)
+            assert rec_val == expected[i]
+            assert rec_val >= prev_rec
+            prev_rec = rec_val
+
+            let api_prefix = "marrow_api_request_duration_seconds_bucket{verb=\"list\",resource=\"pods\",le=\"${labels[i]}\"} "
+            let api_val = parse_prom_bucket_count(prom, api_prefix)
+            assert api_val == expected[i]
+            assert api_val >= prev_api
+            prev_api = api_val
+        }
+
+        // +Inf equals _count for both reconcile and API histograms
+        let rec_count = parse_prom_bucket_count(prom, "marrow_reconcile_duration_seconds_count{controller=\"alpha\"} ")
+        assert prev_rec == rec_count
+        assert rec_count == 4u64
+        assert prom.contains("marrow_reconcile_duration_seconds_sum{controller=\"alpha\"} 15.263\n")
+
+        let api_count = parse_prom_bucket_count(prom, "marrow_api_request_duration_seconds_count{verb=\"list\",resource=\"pods\"} ")
+        assert prev_api == api_count
+        assert api_count == 4u64
+        assert prom.contains("marrow_api_request_duration_seconds_sum{verb=\"list\",resource=\"pods\"} 15.263\n")
+
+        // Verify deterministic lexicographical ordering: alpha before zeta; get/jobs before list/pods
+        let alpha_pos = prom.find("controller=\"alpha\"") catch { std.NotFound {} => 999_999u64 }
+        let zeta_pos = prom.find("controller=\"zeta\"") catch { std.NotFound {} => 999_999u64 }
+        assert alpha_pos < zeta_pos
+
+        let get_pos = prom.find("verb=\"get\",resource=\"jobs\"") catch { std.NotFound {} => 999_999u64 }
+        let list_pos = prom.find("verb=\"list\",resource=\"pods\"") catch { std.NotFound {} => 999_999u64 }
+        assert get_pos < list_pos
+    }
+}
+
+test "ProbeRegistry liveness and readiness transitions" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let probes = ProbeRegistry.new()
+        defer ProbeRegistry.close(move probes)
+
+        assert probes.check_live().healthy
+        assert probes.check_ready().healthy
+
+        probes.register_liveness("ping", true)
+        probes.register_readiness("informer_synced", false)
+        probes.register_readiness("leader_elected", false)
+
+        let r0 = probes.check_ready()
+        assert !r0.healthy
+        assert r0.details.contains("informer_synced")
+        assert r0.details.contains("leader_elected")
+
+        probes.set_ready("informer_synced", true)
+        assert !probes.check_ready().healthy
+
+        probes.set_ready("leader_elected", true)
+        let r1 = probes.check_ready()
+        assert r1.healthy
+        assert r1.details == "ok\n"
+
+        probes.set_live("ping", false)
+        assert !probes.check_live().healthy
+    }
+}
+
+test "EventRecorder Memory, Noop, and Live layers" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let w = make_widget("default", "alpha", "img:1", 1)
+        w.metadata.uid = "uid-alpha-1"
+
+        // 1. Memory layer captures Normal and Warning events
+        let mem = MemoryEvents.new()
+        defer MemoryEvents.close(move mem)
+        provide { EventRecorder.Memory(mem) } {
+            record_normal(w, "Synced", "Widget reconciled")
+            record_warning(w, "QuotaLow", "Approaching limit")
+        }
+        assert mem.len() == 2
+        let evs = mem.events()
+        assert evs[0].event_type == EventType.Normal
+        assert evs[0].reason == "Synced"
+        assert evs[0].involved_kind == "Widget"
+        assert evs[0].involved_name == "alpha"
+        assert evs[1].event_type == EventType.Warning
+        assert evs[1].reason == "QuotaLow"
+
+        mem.clear()
+        assert mem.len() == 0
+
+        // 2. Noop layer compiles and discards cleanly
+        provide { EventRecorder.Noop } {
+            record_normal(w, "Ignored", "no-op")
+        }
+
+        // 3. Live layer emits v1 Event objects to Api.Memory
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(
+                marrow.core.Gvr.core("v1", "events"),
+                marrow.kube.ResourceOptions.namespaced(),
+            )
+        defer marrow.kube.MemoryCluster.close(move cluster)
+
+        provide {
+            std.tasks.SimClock,
+            marrow.kube.Api.Memory(cluster),
+            EventRecorder.Live("widget-controller"),
+        } {
+            record_normal(w, "Created", "Created backing resources")
+            let raw_list = marrow.kube.Api.list(
+                marrow.core.Gvr.core("v1", "events"),
+                "default",
+                marrow.kube.ListOptions.new(),
+            )?
+            assert raw_list.raw_json.contains("\"reason\":\"Created\"")
+            assert raw_list.raw_json.contains("\"component\":\"widget-controller\"")
+            assert raw_list.raw_json.contains("\"involvedObject\"")
+        }
+    }
+}

@@ -1,0 +1,564 @@
+namespace marrow.ctrl
+
+@derive(std.Eq, std.Ord, std.Hash)
+priv struct RawCacheScope {
+    gvr: marrow.core.Gvr,
+    ns: str,
+}
+
+priv struct RawCacheBucket {
+    items: Map<marrow.core.NamespacedName, str>,
+    last_rv: str,
+}
+
+priv struct RawCacheState {
+    by_gvr: Map<marrow.core.Gvr, RawCacheBucket>,
+    synced_scopes: Set<RawCacheScope>,
+    hits: u64,
+    misses: u64,
+}
+
+priv enum CacheGetResult {
+    Hit(str),
+    NotFound,
+    Miss,
+}
+
+priv fn is_synced_locked(st: RawCacheState, gvr: marrow.core.Gvr, ns: str) -> bool {
+    let cluster_scope = RawCacheScope { gvr: gvr.clone(), ns: "" }
+    if st.synced_scopes.contains(cluster_scope) {
+        return true
+    }
+    if ns.is_empty() {
+        return false
+    }
+    let ns_scope = RawCacheScope { gvr: gvr.clone(), ns: ns.clone() }
+    st.synced_scopes.contains(ns_scope)
+}
+
+priv fn sorted_raw_keys_for_ns(
+    items: Map<marrow.core.NamespacedName, str>,
+    ns: str,
+) -> Vec<marrow.core.NamespacedName> {
+    let out: Vec<marrow.core.NamespacedName> = []
+    let ks = items.keys_view()
+    for i in 0..ks.len {
+        if ns.is_empty() || ks[i].ns == ns {
+            out.push(ks[i].clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn build_raw_list_locked(
+    st: RawCacheState,
+    gvr: marrow.core.Gvr,
+    ns: str,
+) -> marrow.kube.RawList {
+    let rv: str = ""
+    let buf = std.bytes.Bytes.new()
+
+    if st.by_gvr.get_view(gvr) is .Some(bucket) {
+        rv = bucket.last_rv.clone()
+        buf.push_str("{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{\"resourceVersion\":")
+        std.json.push_str_with(mut buf, rv, std.json.PutStrOptions {})
+        buf.push_str("},\"items\":[")
+        let keys = sorted_raw_keys_for_ns(bucket.items, ns)
+        for i in 0..keys.len() {
+            if i > 0 {
+                buf.push_byte(',')
+            }
+            if bucket.items.get_view(keys[i]) is .Some(raw) {
+                buf.push_str(raw)
+            }
+        }
+        buf.push_str("]}")
+    } else {
+        buf.push_str("{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{\"resourceVersion\":\"\"},\"items\":[]}")
+    }
+
+    let raw_json = buf.to_str() catch { std.Malformed { .. } => "{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{\"resourceVersion\":\"\"},\"items\":[]}" }
+    marrow.kube.RawList {
+        raw_json: move raw_json,
+        metadata: marrow.core.ListMeta {
+            resource_version: move rv,
+            continue_token: "",
+            remaining_item_count: .None,
+        },
+    }
+}
+
+priv fn raw_cache_try_get(
+    c: RawCache,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    name: str,
+) -> CacheGetResult {
+    c.state.with_mutex { mut st =>
+        if !is_synced_locked(st, gvr, ns) {
+            st.misses += 1
+            return .Miss
+        }
+        st.hits += 1
+        let key = marrow.core.NamespacedName.new(ns, name)
+        if st.by_gvr.get_view(gvr) is .Some(bucket) {
+            if bucket.items.lookup(key) is .Some(raw) {
+                return .Hit(move raw)
+            }
+        }
+        .NotFound
+    }
+}
+
+priv fn raw_cache_try_list(
+    c: RawCache,
+    gvr: marrow.core.Gvr,
+    ns: str,
+) -> Option<marrow.kube.RawList> {
+    c.state.with_mutex { mut st =>
+        if !is_synced_locked(st, gvr, ns) {
+            st.misses += 1
+            return .None
+        }
+        st.hits += 1
+        .Some(build_raw_list_locked(st, gvr, ns))
+    }
+}
+
+priv fn raw_cache_inc_miss(c: RawCache) {
+    c.state.with_mutex { mut st =>
+        st.misses += 1
+    }
+}
+
+priv fn raw_cache_set_rv(c: RawCache, gvr: marrow.core.Gvr, rv: str) {
+    if rv.is_empty() {
+        return
+    }
+    c.state.with_mutex { mut st =>
+        let bucket = st.by_gvr.remove(gvr) ?? RawCacheBucket {
+            items: Map.new<marrow.core.NamespacedName, str>(),
+            last_rv: "",
+        }
+        bucket.last_rv = rv.clone()
+        st.by_gvr.insert(gvr.clone(), move bucket)
+    }
+}
+
+priv fn raw_cache_write_through(
+    cache: RawCache,
+    gvr: marrow.core.Gvr,
+    fallback_ns: str,
+    fallback_name: str,
+    returned_json: str,
+) {
+    // Unwatched resources (for example Events) have no informer to evict expired objects.
+    if !cache.is_synced(gvr, fallback_ns) {
+        return
+    }
+    let peek_res = try marrow.core.peek_meta(returned_json)
+    match peek_res {
+        .Ok(m) => {
+            let eff_ns = if !m.ns.is_empty() {
+                m.ns_view(returned_json).to_owned()
+            } else {
+                fallback_ns.clone()
+            }
+            let eff_name = if !m.name.is_empty() {
+                m.name_view(returned_json).to_owned()
+            } else {
+                fallback_name.clone()
+            }
+            let rv = m.resource_version_view(returned_json).to_owned()
+            if !eff_name.is_empty() {
+                cache.upsert(
+                    gvr,
+                    marrow.core.NamespacedName.new(eff_ns, eff_name),
+                    returned_json,
+                    rv,
+                )
+            }
+        }
+        .Err(_) => {
+            if !fallback_name.is_empty() {
+                cache.upsert(
+                    gvr,
+                    marrow.core.NamespacedName.new(fallback_ns, fallback_name),
+                    returned_json,
+                    "",
+                )
+            }
+        }
+    }
+}
+
+priv fn scan_has_non_empty_finalizers(raw: str) -> bool fails { std.json.Bad } {
+    let p = std.json.Cursor.new(raw).to_pull()?
+    p.enter_object()?
+    while true {
+        let .Some(key) = p.next_field_key()? else { break }
+        if std.json.key_eq(key, "metadata") {
+            let mk = p.peek_kind()?
+            if mk is .Object {
+                p.enter_object()?
+                while true {
+                    let .Some(fk) = p.next_field_key()? else { break }
+                    if std.json.key_eq(fk, "finalizers") {
+                        let vk = p.peek_kind()?
+                        if vk is .Array {
+                            p.enter_array()?
+                            let first = p.next_elem_kind()?
+                            return first.is_some()
+                        }
+                        return false
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            }
+            return false
+        } else {
+            p.skip_value()?
+        }
+    }
+    false
+}
+
+priv fn json_has_non_empty_finalizers(raw: str) -> bool {
+    scan_has_non_empty_finalizers(raw) catch { std.json.Bad { .. } => false }
+}
+
+/// Thread-safe, `Shareable` raw JSON cache keyed by `(Gvr, ns, name)` with per-scope sync
+/// tracking and hit/miss statistics for read-through `ApiCached` serving (`caps: []`).
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly released via
+/// `RawCache.close(move c)`.
+pub struct RawCache {
+    priv state: std.sync.Shared<std.sync.Mutex<RawCacheState>>,
+}
+
+/// Constructs a new empty `RawCache`.
+pub fn RawCache.new() -> RawCache {
+    let st = RawCacheState {
+        by_gvr: Map.new<marrow.core.Gvr, RawCacheBucket>(),
+        synced_scopes: Set.new<RawCacheScope>(),
+        hits: 0,
+        misses: 0,
+    }
+    RawCache { state: std.sync.Shared.new_mutex<RawCacheState>(move st) }
+}
+
+/// Returns an independent shared handle referencing the same underlying `RawCache`.
+pub fn RawCache.share(c: RawCache) -> RawCache {
+    RawCache { state: c.state.share() }
+}
+
+/// Marks `(gvr, ns)` as synced (`ns == ""` covers all namespaces for `gvr`).
+pub fn RawCache.mark_synced(c: RawCache, gvr: marrow.core.Gvr, ns: str) {
+    c.state.with_mutex { mut st =>
+        let _ = st.synced_scopes.insert(RawCacheScope {
+            gvr: gvr.clone(),
+            ns: ns.clone(),
+        })
+    }
+}
+
+/// Returns `true` when `(gvr, "")` (cluster-wide) or `(gvr, ns)` has been marked synced.
+pub fn RawCache.is_synced(c: RawCache, gvr: marrow.core.Gvr, ns: str) -> bool {
+    c.state.with_mutex { mut st =>
+        is_synced_locked(st, gvr, ns)
+    }
+}
+
+/// Replaces all cached items for `(gvr, ns)` with `items`, records `rv`, and marks `(gvr, ns)`
+/// synced. When `ns` is non-empty, items in other namespaces for `gvr` are preserved.
+pub fn RawCache.replace_all(
+    c: RawCache,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    move items: Vec<(marrow.core.NamespacedName, str)>,
+    rv: str,
+) {
+    c.state.with_mutex { mut st =>
+        let next_items = Map.new<marrow.core.NamespacedName, str>()
+        let prev_rv: str = ""
+        if st.by_gvr.remove(gvr) is .Some(prev_bucket) {
+            prev_rv = prev_bucket.last_rv.clone()
+            if !ns.is_empty() {
+                let ks = prev_bucket.items.keys_view()
+                for i in 0..ks.len {
+                    if ks[i].ns != ns {
+                        if prev_bucket.items.lookup(ks[i]) is .Some(existing) {
+                            next_items.insert(ks[i].clone(), move existing)
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..items.len() {
+            let (k, raw) = items[i]
+            next_items.insert(k.clone(), raw.clone())
+        }
+        let eff_rv = if !rv.is_empty() { rv.clone() } else { move prev_rv }
+        st.by_gvr.insert(gvr.clone(), RawCacheBucket {
+            items: move next_items,
+            last_rv: move eff_rv,
+        })
+        let _ = st.synced_scopes.insert(RawCacheScope {
+            gvr: gvr.clone(),
+            ns: ns.clone(),
+        })
+    }
+}
+
+/// Inserts or updates the cached raw JSON object at `(gvr, key)` and updates `rv` if non-empty.
+pub fn RawCache.upsert(
+    c: RawCache,
+    gvr: marrow.core.Gvr,
+    key: marrow.core.NamespacedName,
+    raw_json: str,
+    rv: str,
+) {
+    c.state.with_mutex { mut st =>
+        let bucket = st.by_gvr.remove(gvr) ?? RawCacheBucket {
+            items: Map.new<marrow.core.NamespacedName, str>(),
+            last_rv: "",
+        }
+        bucket.items.insert(key.clone(), raw_json.clone())
+        if !rv.is_empty() {
+            bucket.last_rv = rv.clone()
+        }
+        st.by_gvr.insert(gvr.clone(), move bucket)
+    }
+}
+
+/// Removes the cached object at `(gvr, key)` and updates `rv` if non-empty.
+pub fn RawCache.delete(
+    c: RawCache,
+    gvr: marrow.core.Gvr,
+    key: marrow.core.NamespacedName,
+    rv: str,
+) {
+    c.state.with_mutex { mut st =>
+        if st.by_gvr.remove(gvr) is .Some(bucket) {
+            let _ = bucket.items.remove(key)
+            if !rv.is_empty() {
+                bucket.last_rv = rv.clone()
+            }
+            st.by_gvr.insert(gvr.clone(), move bucket)
+        }
+    }
+}
+
+/// Looks up the cached raw JSON for `(gvr, ns, name)`, returning `.None` if absent.
+pub fn RawCache.get(c: RawCache, gvr: marrow.core.Gvr, ns: str, name: str) -> Option<str> {
+    c.state.with_mutex { mut st =>
+        if st.by_gvr.get_view(gvr) is .Some(bucket) {
+            bucket.items.lookup(marrow.core.NamespacedName.new(ns, name))
+        } else {
+            .None
+        }
+    }
+}
+
+/// Builds a deterministic key-sorted `marrow.kube.RawList` from cached items for `(gvr, ns)` if
+/// `(gvr, ns)` is synced, or returns `.None` if not yet synced.
+pub fn RawCache.list_raw(
+    c: RawCache,
+    gvr: marrow.core.Gvr,
+    ns: str,
+) -> Option<marrow.kube.RawList> {
+    c.state.with_mutex { mut st =>
+        if !is_synced_locked(st, gvr, ns) {
+            return .None
+        }
+        .Some(build_raw_list_locked(st, gvr, ns))
+    }
+}
+
+/// Returns the number of cached objects stored for `gvr` across all namespaces.
+pub fn RawCache.len(c: RawCache, gvr: marrow.core.Gvr) -> u64 {
+    c.state.with_mutex { mut st =>
+        if st.by_gvr.get_view(gvr) is .Some(bucket) {
+            bucket.items.len()
+        } else {
+            0u64
+        }
+    }
+}
+
+/// Returns the cumulative number of `ApiCached` reads served directly from `c`.
+pub fn RawCache.hits(c: RawCache) -> u64 {
+    c.state.with_mutex { mut st =>
+        st.hits
+    }
+}
+
+/// Returns the cumulative number of `ApiCached` reads that fell through to the upstream `Api`.
+pub fn RawCache.misses(c: RawCache) -> u64 {
+    c.state.with_mutex { mut st =>
+        st.misses
+    }
+}
+
+/// Resets `hits` and `misses` counters on `c` to `0`.
+pub fn RawCache.reset_stats(c: RawCache) {
+    c.state.with_mutex { mut st =>
+        st.hits = 0
+        st.misses = 0
+    }
+}
+
+/// Releases this `RawCache` handle, freeing the underlying cache once the final handle closes.
+pub fn RawCache.close(move c: RawCache) {
+    let RawCache { state } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Composable read-through / write-through `marrow.kube.Api` caching middleware (`caps: []`).
+///
+/// Serves `get` and unfiltered `list` requests directly from `cache` with zero upstream API calls
+/// once the requested `(gvr, ns)` scope is synced. Explicit resource versions always go upstream.
+/// Updates synced scopes immediately on successful
+/// writes (`create`, `update`, `patch`, `patch_status`, `update_status`, `apply`), evicts on
+/// `delete` when the cached object has no finalizers, and passes watch operations straight through.
+pub layer ApiCached(cache: RawCache): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        match raw_cache_try_get(cache, gvr, ns, name) {
+            .Hit(raw) => raw
+            .NotFound => {
+                let res_desc = if ns.is_empty() {
+                    "${gvr.resource}/${name}"
+                } else {
+                    "${gvr.resource}/${ns}/${name}"
+                }
+                fail marrow.kube.Error.Status(
+                    marrow.core.StatusError.not_found(res_desc, "not found in cache"),
+                )
+            }
+            .Miss => marrow.kube.Api.get(gvr, ns, name)?
+        }
+    }
+
+    fn list(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.ListOptions,
+    ) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        let can_use_cache = options.label_selector.is_empty()
+            && options.field_selector.is_empty()
+            && options.resource_version.is_empty()
+            && options.limit.is_none()
+            && options.continue_token.is_empty()
+        if !can_use_cache {
+            raw_cache_inc_miss(cache)
+            return marrow.kube.Api.list(gvr, ns, options)?
+        }
+        if raw_cache_try_list(cache, gvr, ns) is .Some(raw_list) {
+            return raw_list
+        }
+        marrow.kube.Api.list(gvr, ns, options)?
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        let returned = marrow.kube.Api.create(gvr, ns, body)?
+        raw_cache_write_through(cache, gvr, ns, "", returned)
+        returned
+    }
+
+    fn update(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let returned = marrow.kube.Api.update(gvr, ns, name, body)?
+        raw_cache_write_through(cache, gvr, ns, name, returned)
+        returned
+    }
+
+    fn patch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let returned = marrow.kube.Api.patch(gvr, ns, name, patch_type, body)?
+        raw_cache_write_through(cache, gvr, ns, name, returned)
+        returned
+    }
+
+    fn patch_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        patch_type: marrow.core.PatchType,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let returned = marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)?
+        raw_cache_write_through(cache, gvr, ns, name, returned)
+        returned
+    }
+
+    fn update_status(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let returned = marrow.kube.Api.update_status(gvr, ns, name, body)?
+        raw_cache_write_through(cache, gvr, ns, name, returned)
+        returned
+    }
+
+    fn apply(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.core.ApplyOptions,
+        body: str,
+    ) -> str fails { marrow.kube.Error } {
+        let returned = marrow.kube.Api.apply(gvr, ns, name, options, body)?
+        raw_cache_write_through(cache, gvr, ns, name, returned)
+        returned
+    }
+
+    fn delete(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        name: str,
+        options: marrow.kube.DeleteOptions,
+    ) -> () fails { marrow.kube.Error } {
+        marrow.kube.Api.delete(gvr, ns, name, options)?
+        let keep_in_cache = if cache.get(gvr, ns, name) is .Some(cached_json) {
+            json_has_non_empty_finalizers(cached_json)
+        } else {
+            false
+        }
+        if !keep_in_cache {
+            cache.delete(gvr, marrow.core.NamespacedName.new(ns, name), "")
+        }
+    }
+
+    fn watch(
+        gvr: marrow.core.Gvr,
+        ns: str,
+        options: marrow.kube.WatchOptions,
+    ) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        marrow.kube.Api.watch(gvr, ns, options)?
+    }
+
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_next(id)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        marrow.kube.Api.watch_try_next(id)?
+    }
+
+    fn watch_close(id: u64) {
+        marrow.kube.Api.watch_close(id)
+    }
+}

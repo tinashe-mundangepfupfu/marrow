@@ -1,0 +1,9 @@
+Workspace {
+    members: ["pkg/core", "pkg/schema", "pkg/cron", "pkg/kube", "pkg/kube_http", "pkg/kube_ffitls", "pkg/ctrl", "pkg/ctrl_http", "pkg/verify", "pkg/webhook", "pkg/webhook_http", "cmd/marrow", "examples/cronjob", "examples/cronjob_manager"]
+    toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

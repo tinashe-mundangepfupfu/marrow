@@ -1,0 +1,449 @@
+namespace marrow.kube
+
+/// HTTP request verb used by `Transport`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum HttpMethod {
+    /// HTTP `GET`.
+    Get,
+    /// HTTP `POST`.
+    Post,
+    /// HTTP `PUT`.
+    Put,
+    /// HTTP `PATCH`.
+    Patch,
+    /// HTTP `DELETE`.
+    Delete,
+}
+
+/// Returns the uppercase HTTP method wire string for `m`.
+pub fn HttpMethod.as_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+    }
+}
+
+/// Single HTTP header name/value pair.
+@derive(std.Eq, std.Show)
+pub struct HttpHeader {
+    /// Header field name (for example `"Content-Type"` or `"Accept"`).
+    pub name: str,
+    /// Header field value.
+    pub value: str,
+}
+
+/// Constructs an `HttpHeader`.
+pub fn HttpHeader.new(name: str, value: str) -> HttpHeader {
+    HttpHeader { name: name.clone(), value: value.clone() }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Anti-corruption HTTP request value passed to `Transport` (zero external `http.*` types).
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    /// HTTP method.
+    pub method: HttpMethod,
+    /// Request path and optional query string (for example `"/api/v1/namespaces/default/pods?limit=10"`).
+    pub path_and_query: str,
+    /// Request headers.
+    pub headers: Vec<HttpHeader> = [],
+    /// Request body (empty for `GET` / bodyless requests).
+    pub body: str = "",
+}
+
+/// Constructs an `HttpRequest` with `method` and `path_and_query`.
+pub fn HttpRequest.new(method: HttpMethod, path_and_query: str) -> HttpRequest {
+    HttpRequest {
+        method: method,
+        path_and_query: path_and_query.clone(),
+        headers: [],
+        body: "",
+    }
+}
+
+/// Appends a header `(name, value)` to `req`.
+pub fn HttpRequest.with_header(move req: HttpRequest, name: str, value: str) -> HttpRequest {
+    req.headers.push(HttpHeader.new(name, value))
+    req
+}
+
+/// Sets the request body on `req`.
+pub fn HttpRequest.with_body(move req: HttpRequest, body: str) -> HttpRequest {
+    req.body = body.clone()
+    req
+}
+
+/// Looks up the first header matching `name` (ASCII case-insensitive) without cloning.
+pub fn HttpRequest.header_view(req: HttpRequest, name: str) -> Option<view str> from { req } {
+    for i in 0..req.headers.len() {
+        if ascii_eq_ignore_case(req.headers[i].name, name) {
+            return .Some(req.headers[i].value)
+        }
+    }
+    .None
+}
+
+/// Anti-corruption HTTP response returned by `Transport.request`.
+@derive(std.Eq, std.Show)
+pub struct HttpResponse {
+    /// HTTP status code (for example `200`, `201`, `404`, `409`).
+    pub status: u16,
+    /// Response headers.
+    pub headers: Vec<HttpHeader> = [],
+    /// Complete response body text.
+    pub body: str = "",
+}
+
+/// Constructs an `HttpResponse` with `status` and `body`.
+pub fn HttpResponse.new(status: u16, body: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        headers: [],
+        body: body.clone(),
+    }
+}
+
+/// Appends a header `(name, value)` to `resp`.
+pub fn HttpResponse.with_header(move resp: HttpResponse, name: str, value: str) -> HttpResponse {
+    resp.headers.push(HttpHeader.new(name, value))
+    resp
+}
+
+/// Looks up the first header matching `name` (ASCII case-insensitive) without cloning.
+pub fn HttpResponse.header_view(resp: HttpResponse, name: str) -> Option<view str> from { resp } {
+    for i in 0..resp.headers.len() {
+        if ascii_eq_ignore_case(resp.headers[i].name, name) {
+            return .Some(resp.headers[i].value)
+        }
+    }
+    .None
+}
+
+/// Linear handle to an open HTTP streaming response body owned by a `Transport` provider.
+pub linear struct ByteStream {
+    priv id: u64,
+}
+
+/// Constructs a `ByteStream` from a provider-assigned numeric stream ID.
+pub fn ByteStream.from_raw_id(id: u64) -> ByteStream {
+    ByteStream { id: id }
+}
+
+/// Returns the provider-assigned numeric stream ID without consuming `s`.
+pub fn ByteStream.raw_id(s: ByteStream) -> u64 {
+    s.id
+}
+
+/// Consumes `s` and returns its provider-assigned numeric stream ID.
+pub fn ByteStream.into_raw_id(move s: ByteStream) -> u64 {
+    let ByteStream { id } = move s
+    id
+}
+
+/// Opened streaming HTTP response carrying status code, headers, and a linear `ByteStream`.
+pub linear struct OpenedStream {
+    priv status_code: u16,
+    priv resp_headers: Vec<HttpHeader>,
+    priv stream: ByteStream,
+}
+
+/// Constructs an `OpenedStream` from response `status`, `headers`, and linear `stream`.
+pub fn OpenedStream.new(status: u16, headers: Vec<HttpHeader>, move stream: ByteStream) -> OpenedStream {
+    OpenedStream {
+        status_code: status,
+        resp_headers: headers.clone(),
+        stream: move stream,
+    }
+}
+
+/// Returns the HTTP response status code.
+pub fn OpenedStream.status(s: OpenedStream) -> u16 {
+    s.status_code
+}
+
+/// Looks up the first response header matching `name` (ASCII case-insensitive) without cloning.
+pub fn OpenedStream.header_view(s: OpenedStream, name: str) -> Option<view str> from { s } {
+    for i in 0..s.resp_headers.len() {
+        if ascii_eq_ignore_case(s.resp_headers[i].name, name) {
+            return .Some(s.resp_headers[i].value)
+        }
+    }
+    .None
+}
+
+/// Consumes `s` and returns its inner linear `ByteStream`.
+pub fn OpenedStream.into_stream(move s: OpenedStream) -> ByteStream {
+    let OpenedStream { status_code: _, resp_headers: _, stream } = move s
+    move stream
+}
+
+/// Single chunk returned by `Transport.read_stream`.
+@derive(std.Eq, std.Show)
+pub enum StreamChunk {
+    /// One non-empty chunk of response bytes.
+    Data(Vec<u8>),
+    /// Clean end-of-stream marker.
+    Eof,
+}
+
+/// Anti-corruption HTTP/Watch transport service isolating `Api.Live` from `pkg/http` and
+/// `pkg/http/tls`.
+pub shareable service Transport {
+    /// Executes a request/response HTTP call and returns the complete `HttpResponse`.
+    fn request(req: HttpRequest) -> HttpResponse fails { TransportError };
+    /// Opens a streaming HTTP response (for watch streams).
+    fn open_stream(req: HttpRequest) -> OpenedStream fails { TransportError };
+    /// Reads the next chunk from an open `ByteStream` identified by `id`.
+    /// An idle stream can yield `ReadPending`. Resume with the same ID or close it.
+    fn read_stream(id: u64) -> StreamChunk fails { TransportError };
+    /// Closes an open `ByteStream` identified by `id` and frees underlying transport resources.
+    fn close_stream(id: u64);
+}
+
+priv enum ScriptedReply {
+    Resp(HttpResponse),
+    Err(TransportError),
+}
+
+priv struct ScriptedStreamDef {
+    status: u16,
+    headers: Vec<HttpHeader>,
+    chunks: Vec<Vec<u8>>,
+    tail_error: Option<TransportError>,
+}
+
+priv enum ScriptedStreamReply {
+    Stream(ScriptedStreamDef),
+    Err(TransportError),
+}
+
+priv struct ActiveScriptedStream {
+    chunks: Vec<Vec<u8>>,
+    cursor: u64,
+    tail_error: Option<TransportError>,
+    closed: bool,
+}
+
+priv struct ScriptedState {
+    replies: Vec<ScriptedReply>,
+    reply_cursor: u64,
+    stream_replies: Vec<ScriptedStreamReply>,
+    stream_reply_cursor: u64,
+    active_streams: Vec<ActiveScriptedStream>,
+    recorded: Vec<HttpRequest>,
+}
+
+priv fn scripted_state_new() -> ScriptedState {
+    ScriptedState {
+        replies: [],
+        reply_cursor: 0,
+        stream_replies: [],
+        stream_reply_cursor: 0,
+        active_streams: [],
+        recorded: [],
+    }
+}
+
+priv fn release_scripted_state(move st: std.sync.Shared<std.sync.Mutex<ScriptedState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+/// Deterministic in-memory HTTP/Watch transport handle for socketless `Api.Live` unit tests
+/// (`caps: []`).
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `ScriptedTransport.close(move s)` or moved into `Transport.Scripted`.
+pub struct ScriptedTransport {
+    priv state: std.sync.Shared<std.sync.Mutex<ScriptedState>>,
+}
+
+/// Creates a new empty `ScriptedTransport`.
+pub fn ScriptedTransport.new() -> ScriptedTransport {
+    ScriptedTransport {
+        state: std.sync.Shared.new_mutex<ScriptedState>(scripted_state_new()),
+    }
+}
+
+/// Creates a shared handle referencing the same underlying `ScriptedTransport` queue and request
+/// log.
+pub fn ScriptedTransport.share(s: ScriptedTransport) -> ScriptedTransport {
+    ScriptedTransport { state: s.state.share() }
+}
+
+/// Queues a scripted `HttpResponse` for the next `Transport.request` call.
+pub fn ScriptedTransport.push_response(s: ScriptedTransport, resp: HttpResponse) {
+    s.state.with_mutex { mut st =>
+        st.replies.push(ScriptedReply.Resp(resp.clone()))
+    }
+}
+
+/// Queues a scripted `TransportError` for the next `Transport.request` call.
+pub fn ScriptedTransport.push_error(s: ScriptedTransport, err: TransportError) {
+    s.state.with_mutex { mut st =>
+        st.replies.push(ScriptedReply.Err(err.clone()))
+    }
+}
+
+/// Queues a scripted streaming response (chunk sequence ending in `.Eof`) for the next
+/// `Transport.open_stream` call.
+pub fn ScriptedTransport.push_stream(s: ScriptedTransport, status: u16, headers: Vec<HttpHeader>, chunks: Vec<Vec<u8>>) {
+    s.state.with_mutex { mut st =>
+        st.stream_replies.push(ScriptedStreamReply.Stream(ScriptedStreamDef {
+            status: status,
+            headers: headers.clone(),
+            chunks: chunks.clone(),
+            tail_error: .None,
+        }))
+    }
+}
+
+/// Queues a scripted streaming response that yields `chunks` and then fails with `tail_err`.
+pub fn ScriptedTransport.push_stream_with_error(
+    s: ScriptedTransport,
+    status: u16,
+    headers: Vec<HttpHeader>,
+    chunks: Vec<Vec<u8>>,
+    tail_err: TransportError,
+) {
+    s.state.with_mutex { mut st =>
+        st.stream_replies.push(ScriptedStreamReply.Stream(ScriptedStreamDef {
+            status: status,
+            headers: headers.clone(),
+            chunks: chunks.clone(),
+            tail_error: .Some(tail_err.clone()),
+        }))
+    }
+}
+
+/// Queues a scripted `TransportError` for the next `Transport.open_stream` call.
+pub fn ScriptedTransport.push_stream_error(s: ScriptedTransport, err: TransportError) {
+    s.state.with_mutex { mut st =>
+        st.stream_replies.push(ScriptedStreamReply.Err(err.clone()))
+    }
+}
+
+/// Returns a cloned snapshot of every `HttpRequest` recorded by `s` in order.
+pub fn ScriptedTransport.recorded_requests(s: ScriptedTransport) -> Vec<HttpRequest> {
+    s.state.with_mutex { mut st =>
+        st.recorded.clone()
+    }
+}
+
+/// Returns the number of currently unclosed streams in `s`.
+pub fn ScriptedTransport.active_stream_count(s: ScriptedTransport) -> u64 {
+    s.state.with_mutex { mut st =>
+        let count: u64 = 0
+        for i in 0..st.active_streams.len() {
+            if !st.active_streams[i].closed {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
+/// Consumes and releases this `ScriptedTransport` handle.
+pub fn ScriptedTransport.close(move s: ScriptedTransport) {
+    let ScriptedTransport { state } = move s
+    release_scripted_state(move state)
+}
+
+/// Pure in-memory `Transport` layer driven by a `ScriptedTransport` queue (`caps: []`).
+pub layer Transport.Scripted(script: ScriptedTransport): Transport {
+    fn request(req: HttpRequest) -> HttpResponse fails { TransportError } {
+        let res: Result<HttpResponse, TransportError> = script.state.with_mutex { mut inner =>
+            inner.recorded.push(req.clone())
+            if inner.reply_cursor >= inner.replies.len() {
+                return Result.Err(TransportError.ProtocolError {
+                    detail: "Transport.Scripted has no queued response for ${req.method.as_str()} ${req.path_and_query}",
+                })
+            }
+            let idx = inner.reply_cursor
+            inner.reply_cursor += 1
+            match inner.replies[idx] {
+                .Resp(r) => Result.Ok(r.clone())
+                .Err(e) => Result.Err(e.clone())
+            }
+        }
+        res?
+    }
+
+    fn open_stream(req: HttpRequest) -> OpenedStream fails { TransportError } {
+        let res: Result<OpenedStream, TransportError> = script.state.with_mutex { mut inner =>
+            inner.recorded.push(req.clone())
+            if inner.stream_reply_cursor >= inner.stream_replies.len() {
+                return Result.Err(TransportError.ProtocolError {
+                    detail: "Transport.Scripted has no queued stream for ${req.method.as_str()} ${req.path_and_query}",
+                })
+            }
+            let idx = inner.stream_reply_cursor
+            inner.stream_reply_cursor += 1
+            match inner.stream_replies[idx] {
+                .Err(e) => Result.Err(e.clone())
+                .Stream(def) => {
+                    let stream_id = inner.active_streams.len() + 1
+                    inner.active_streams.push(ActiveScriptedStream {
+                        chunks: def.chunks.clone(),
+                        cursor: 0,
+                        tail_error: def.tail_error.clone(),
+                        closed: false,
+                    })
+                    Result.Ok(OpenedStream.new(def.status, def.headers, ByteStream.from_raw_id(stream_id)))
+                }
+            }
+        }
+        res?
+    }
+
+    fn read_stream(id: u64) -> StreamChunk fails { TransportError } {
+        let res: Result<StreamChunk, TransportError> = script.state.with_mutex { mut inner =>
+            if id == 0 || id > inner.active_streams.len() {
+                return Result.Err(TransportError.StreamClosed { detail: "unknown scripted stream id $id" })
+            }
+            let slot = id - 1
+            if inner.active_streams[slot].closed {
+                return Result.Ok(StreamChunk.Eof)
+            }
+            let cur = inner.active_streams[slot].cursor
+            if cur < inner.active_streams[slot].chunks.len() {
+                let data = inner.active_streams[slot].chunks[cur].clone()
+                inner.active_streams[slot].cursor = cur + 1
+                return Result.Ok(StreamChunk.Data(move data))
+            }
+            if inner.active_streams[slot].tail_error is .Some(err) {
+                let cloned = err.clone()
+                inner.active_streams[slot].tail_error = .None
+                inner.active_streams[slot].closed = true
+                return Result.Err(move cloned)
+            }
+            Result.Ok(StreamChunk.Eof)
+        }
+        res?
+    }
+
+    fn close_stream(id: u64) {
+        script.state.with_mutex { mut inner =>
+            if id > 0 && id <= inner.active_streams.len() {
+                inner.active_streams[id - 1].closed = true
+            }
+        }
+    }
+}

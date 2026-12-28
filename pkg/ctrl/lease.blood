@@ -1,0 +1,437 @@
+namespace marrow.ctrl
+
+/// Specification of a Kubernetes `coordination.k8s.io/v1` `Lease` object.
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LeaseSpec {
+    /// Identity of the current lease holder, if any.
+    @std.Json(omit_empty)
+    pub holder_identity: Option<str> = .None,
+    /// Duration in seconds that non-leaders wait before considering the lease expired.
+    @std.Json(omit_empty)
+    pub lease_duration_seconds: Option<u64> = .None,
+    /// RFC 3339 timestamp when the current holder acquired the lease.
+    @std.Json(omit_empty)
+    pub acquire_time: Option<str> = .None,
+    /// RFC 3339 timestamp when the current holder most recently renewed the lease.
+    @std.Json(omit_empty)
+    pub renew_time: Option<str> = .None,
+    /// Number of leadership transitions observed on this lease.
+    @std.Json(omit_empty)
+    pub lease_transitions: Option<u64> = .None,
+}
+
+impl std.Default for LeaseSpec {
+    fn default() -> LeaseSpec {
+        LeaseSpec {
+            holder_identity: .None,
+            lease_duration_seconds: .None,
+            acquire_time: .None,
+            renew_time: .None,
+            lease_transitions: .None,
+        }
+    }
+}
+
+/// Kubernetes `coordination.k8s.io/v1` `Lease` resource used for controller leader election.
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Lease {
+    /// API version (`"coordination.k8s.io/v1"`).
+    pub api_version: str = "coordination.k8s.io/v1",
+    /// Resource kind (`"Lease"`).
+    pub kind: str = "Lease",
+    /// Standard Kubernetes object metadata (`metadata.namespace`, `metadata.name`, `resourceVersion`).
+    pub metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    /// Lease holder, duration, timestamps, and transition counter.
+    pub spec: LeaseSpec = LeaseSpec {},
+}
+
+/// Constructs an empty `coordination.k8s.io/v1` `Lease` in namespace `ns` named `name`.
+pub fn Lease.new(ns: str, name: str) -> Lease {
+    Lease {
+        api_version: "coordination.k8s.io/v1",
+        kind: "Lease",
+        metadata: marrow.core.ObjectMeta.named(ns, name),
+        spec: LeaseSpec {},
+    }
+}
+
+impl marrow.kube.Resource for Lease {
+    fn gvk() -> marrow.core.Gvk {
+        marrow.core.Gvk.new("coordination.k8s.io", "v1", "Lease")
+    }
+
+    fn gvr() -> marrow.core.Gvr {
+        marrow.core.Gvr.new("coordination.k8s.io", "v1", "leases")
+    }
+
+    fn is_namespaced() -> bool {
+        true
+    }
+
+    fn meta(obj: Lease) -> view marrow.core.ObjectMeta {
+        obj.metadata
+    }
+}
+
+/// Leader-election timing and identity configuration for `LeaseGuard` and `ManagerConfig`.
+@derive(std.Eq, std.Show)
+pub struct LeaseConfig {
+    /// Namespace containing the `Lease` object.
+    pub ns: str,
+    /// Name of the `Lease` object.
+    pub name: str,
+    /// Unique identity of this controller replica (for example pod name or hostname).
+    pub holder_identity: str,
+    /// Duration in seconds non-leaders wait before taking over an unrenewed lease.
+    pub lease_duration_seconds: u64 = 15,
+    /// Deadline in seconds within which the active leader must successfully renew leadership.
+    pub renew_deadline_seconds: u64 = 10,
+    /// Interval in seconds between acquire or renew attempts.
+    pub retry_period_seconds: u64 = 2,
+}
+
+/// Constructs a `LeaseConfig` with standard Kubernetes defaults (`15s` / `10s` / `2s`).
+pub fn LeaseConfig.new(ns: str, name: str, holder: str) -> LeaseConfig {
+    LeaseConfig {
+        ns: ns.clone(),
+        name: name.clone(),
+        holder_identity: holder.clone(),
+        lease_duration_seconds: 15,
+        renew_deadline_seconds: 10,
+        retry_period_seconds: 2,
+    }
+}
+
+/// Overrides the `lease_duration_seconds`, `renew_deadline_seconds`, and `retry_period_seconds`
+/// timings on `config`.
+pub fn LeaseConfig.with_timings(
+    move config: LeaseConfig,
+    lease_duration_seconds: u64,
+    renew_deadline_seconds: u64,
+    retry_period_seconds: u64,
+) -> LeaseConfig {
+    config.lease_duration_seconds = lease_duration_seconds
+    config.renew_deadline_seconds = renew_deadline_seconds
+    config.retry_period_seconds = retry_period_seconds
+    config
+}
+
+/// Validates that `config` has non-empty `ns`, `name`, and `holder_identity`, and satisfies
+/// `lease_duration_seconds > renew_deadline_seconds > retry_period_seconds > 0`.
+pub fn LeaseConfig.validate(config: LeaseConfig) fails { Error } {
+    if config.ns.is_empty() {
+        fail Error.LeaseInvalid {
+            field: "ns",
+            detail: "lease namespace must not be empty",
+        }
+    }
+    if config.name.is_empty() {
+        fail Error.LeaseInvalid {
+            field: "name",
+            detail: "lease name must not be empty",
+        }
+    }
+    if config.holder_identity.is_empty() {
+        fail Error.LeaseInvalid {
+            field: "holder_identity",
+            detail: "lease holder_identity must not be empty",
+        }
+    }
+    if config.retry_period_seconds == 0 {
+        fail Error.LeaseInvalid {
+            field: "retry_period_seconds",
+            detail: "retry_period_seconds must be greater than 0",
+        }
+    }
+    if config.renew_deadline_seconds <= config.retry_period_seconds {
+        fail Error.LeaseInvalid {
+            field: "renew_deadline_seconds",
+            detail: "renew_deadline_seconds must be strictly greater than retry_period_seconds",
+        }
+    }
+    if config.lease_duration_seconds <= config.renew_deadline_seconds {
+        fail Error.LeaseInvalid {
+            field: "lease_duration_seconds",
+            detail: "lease_duration_seconds must be strictly greater than renew_deadline_seconds",
+        }
+    }
+}
+
+priv const LEASE_NS_PER_SEC: u64 = 1_000_000_000u64
+
+priv fn secs_to_rfc3339(secs: u64) -> str {
+    let max_secs = (std.i64.MAX / 1_000_000_000i64).to_u64()
+    let clamped = std.num.min<u64>(secs, max_secs)
+    let ts = std.time.Timestamp { ns: (clamped * LEASE_NS_PER_SEC).to_i64() }
+    std.time.format_rfc3339(ts)
+}
+
+priv fn rfc3339_to_secs(raw: str) -> Option<u64> {
+    let parsed = try std.time.parse_rfc3339(raw)
+    match parsed {
+        .Ok(ts) => {
+            if ts.ns <= 0 {
+                .Some(0u64)
+            } else {
+                .Some((ts.ns / 1_000_000_000i64).to_u64())
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn is_lease_expired(spec: LeaseSpec, now_secs: u64, fallback_duration: u64) -> bool {
+    let dur = spec.lease_duration_seconds ?? fallback_duration
+    let .Some(renew_str) = spec.renew_time else { return true }
+    let .Some(renew_secs) = rfc3339_to_secs(renew_str) else { return true }
+    now_secs >= renew_secs && (now_secs - renew_secs) >= dur
+}
+
+/// Linear leadership token proving this replica currently holds a `coordination.k8s.io/v1` `Lease`.
+///
+/// Must be explicitly consumed via `LeaseGuard.release(move g)`; omitting release is a
+/// compile-time error (`linear_not_consumed`).
+pub linear struct LeaseGuard {
+    priv cfg: LeaseConfig,
+    priv rv: str,
+    priv transitions: u64,
+    priv valid: bool,
+    priv acquire_time: str,
+}
+
+/// Attempts to acquire or take over the `Lease` described by `config` at epoch timestamp `now_secs`.
+///
+/// - Creates the `Lease` if absent (returning `.None` on `409 AlreadyExists` race loss).
+/// - Updates the `Lease` using optimistic concurrency (`resourceVersion`) if held by us, unheld,
+///   or expired (`now_secs >= renew_secs + lease_duration_seconds`), incrementing
+///   `lease_transitions` when taking over from a different holder.
+/// - Returns `.None` if held by another unexpired holder or on `409 Conflict`.
+pub fn LeaseGuard.try_acquire(
+    config: LeaseConfig,
+    now_secs: u64,
+) -> Option<LeaseGuard> needs { marrow.kube.Api } fails { Error } {
+    config.validate()?
+    let existing_opt = marrow.kube.get_opt<Lease>(config.ns, config.name) catch {
+        err => fail Error.from_api(err)
+    }
+    let now_rfc = secs_to_rfc3339(now_secs)
+
+    let .Some(existing) = existing_opt else {
+        let lease = Lease {
+            api_version: "coordination.k8s.io/v1",
+            kind: "Lease",
+            metadata: marrow.core.ObjectMeta.named(config.ns, config.name),
+            spec: LeaseSpec {
+                holder_identity: .Some(config.holder_identity.clone()),
+                lease_duration_seconds: .Some(config.lease_duration_seconds),
+                acquire_time: .Some(now_rfc.clone()),
+                renew_time: .Some(now_rfc.clone()),
+                lease_transitions: .Some(0u64),
+            },
+        }
+        let created_res = try marrow.kube.create<Lease>(config.ns, lease)
+        match created_res {
+            .Ok(created) => {
+                return .Some(LeaseGuard {
+                    cfg: config.clone(),
+                    rv: created.metadata.resource_version.clone(),
+                    transitions: created.spec.lease_transitions ?? 0u64,
+                    valid: true,
+                    acquire_time: move now_rfc,
+                })
+            }
+            .Err(err) => {
+                if err.is_already_exists() || err.is_conflict() {
+                    return .None
+                }
+                fail Error.from_api(err)
+            }
+        }
+    }
+
+    let existing_holder = match existing.spec.holder_identity {
+        .Some(h) => h.clone()
+        .None => ""
+    }
+    let is_unheld = existing_holder.is_empty()
+    let is_ours = existing_holder == config.holder_identity
+    let expired = is_lease_expired(existing.spec, now_secs, config.lease_duration_seconds)
+
+    if !is_unheld && !is_ours && !expired {
+        return .None
+    }
+
+    let prev_transitions = existing.spec.lease_transitions ?? 0u64
+    let next_transitions = if !is_ours && !is_unheld {
+        prev_transitions + 1u64
+    } else {
+        prev_transitions
+    }
+    let next_acquire = if is_ours {
+        match existing.spec.acquire_time {
+            .Some(at) => at.clone()
+            .None => now_rfc.clone()
+        }
+    } else {
+        now_rfc.clone()
+    }
+
+    let updated = Lease {
+        api_version: "coordination.k8s.io/v1",
+        kind: "Lease",
+        metadata: existing.metadata.clone(),
+        spec: LeaseSpec {
+            holder_identity: .Some(config.holder_identity.clone()),
+            lease_duration_seconds: .Some(config.lease_duration_seconds),
+            acquire_time: .Some(next_acquire.clone()),
+            renew_time: .Some(now_rfc.clone()),
+            lease_transitions: .Some(next_transitions),
+        },
+    }
+
+    let save_res = try marrow.kube.update<Lease>(updated)
+    match save_res {
+        .Ok(saved) => {
+            .Some(LeaseGuard {
+                cfg: config.clone(),
+                rv: saved.metadata.resource_version.clone(),
+                transitions: next_transitions,
+                valid: true,
+                acquire_time: move next_acquire,
+            })
+        }
+        .Err(err) => {
+            if err.is_conflict() {
+                return .None
+            }
+            fail Error.from_api(err)
+        }
+    }
+}
+
+/// Renews `g` at epoch timestamp `now_secs` using optimistic concurrency (`resourceVersion`).
+///
+/// Returns `true` on success (advancing `g`'s stored `resourceVersion`). On `409 Conflict`,
+/// `404 NotFound`, or external holder takeover, marks `g.valid = false` and returns `false`.
+/// Transient API errors (`503`, `429`, transport failures) propagate via `fails { Error }`.
+pub fn LeaseGuard.renew(
+    mut g: LeaseGuard,
+    now_secs: u64,
+) -> bool needs { marrow.kube.Api } fails { Error } {
+    if !g.valid {
+        return false
+    }
+
+    let existing_opt = marrow.kube.get_opt<Lease>(g.cfg.ns, g.cfg.name) catch {
+        err => fail Error.from_api(err)
+    }
+    let .Some(existing) = existing_opt else {
+        g.valid = false
+        return false
+    }
+    if existing.metadata.resource_version != g.rv {
+        g.valid = false
+        return false
+    }
+    let current_holder = match existing.spec.holder_identity {
+        .Some(h) => h.clone()
+        .None => ""
+    }
+    if current_holder != g.cfg.holder_identity {
+        g.valid = false
+        return false
+    }
+
+    let now_rfc = secs_to_rfc3339(now_secs)
+    let updated = Lease {
+        api_version: "coordination.k8s.io/v1",
+        kind: "Lease",
+        metadata: existing.metadata.clone(),
+        spec: LeaseSpec {
+            holder_identity: .Some(g.cfg.holder_identity.clone()),
+            lease_duration_seconds: .Some(g.cfg.lease_duration_seconds),
+            acquire_time: .Some(g.acquire_time.clone()),
+            renew_time: .Some(move now_rfc),
+            lease_transitions: .Some(g.transitions),
+        },
+    }
+
+    let save_res = try marrow.kube.update<Lease>(updated)
+    match save_res {
+        .Ok(saved) => {
+            g.rv = saved.metadata.resource_version.clone()
+            true
+        }
+        .Err(err) => {
+            if err.is_conflict() || err.is_not_found() {
+                g.valid = false
+                return false
+            }
+            fail Error.from_api(err)
+        }
+    }
+}
+
+/// Borrows the holder identity configured on `g`.
+pub fn LeaseGuard.holder(g: LeaseGuard) -> view str from { g } {
+    g.cfg.holder_identity
+}
+
+/// Borrows the most recent `resourceVersion` confirmed by the API server for `g`.
+pub fn LeaseGuard.resource_version(g: LeaseGuard) -> view str from { g } {
+    g.rv
+}
+
+/// Returns the `leaseTransitions` count recorded when `g` acquired leadership.
+pub fn LeaseGuard.transitions(g: LeaseGuard) -> u64 {
+    g.transitions
+}
+
+/// Returns `true` while `g` is still believed to hold leadership.
+pub fn LeaseGuard.is_valid(g: LeaseGuard) -> bool {
+    g.valid
+}
+
+/// Consumes `g` and, if still valid and held at our `resourceVersion`, clears `holderIdentity`
+/// on the `Lease` on a best-effort basis so a standby replica can take over immediately.
+/// Never fails or panics during shutdown.
+pub fn LeaseGuard.release(move g: LeaseGuard) needs { marrow.kube.Api } {
+    let LeaseGuard { cfg, rv, transitions, valid, acquire_time } = move g
+    if !valid {
+        return
+    }
+    let cur_res = try marrow.kube.get_opt<Lease>(cfg.ns, cfg.name)
+    let .Ok(.Some(existing)) = cur_res else { return }
+    if existing.metadata.resource_version != rv {
+        return
+    }
+    let current_holder = match existing.spec.holder_identity {
+        .Some(h) => h.clone()
+        .None => ""
+    }
+    if current_holder != cfg.holder_identity {
+        return
+    }
+    let released = Lease {
+        api_version: "coordination.k8s.io/v1",
+        kind: "Lease",
+        metadata: existing.metadata.clone(),
+        spec: LeaseSpec {
+            holder_identity: .None,
+            lease_duration_seconds: .Some(0u64),
+            acquire_time: .Some(acquire_time),
+            renew_time: existing.spec.renew_time.clone(),
+            lease_transitions: .Some(transitions),
+        },
+    }
+    let updated_res = try marrow.kube.update<Lease>(released)
+    match updated_res {
+        .Ok(_) => {}
+        .Err(err) => {
+            // Best-effort step-down never aborts or fails shutdown.
+            let _ = err.is_retryable()
+        }
+    }
+}

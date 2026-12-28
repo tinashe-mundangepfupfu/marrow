@@ -1,0 +1,275 @@
+namespace marrow.webhook
+
+/// Decision returned by a validating admission webhook handler.
+@derive(std.Eq, std.Show)
+pub enum ValidationDecision {
+    /// Admit the resource, optionally attaching non-blocking client `warnings`.
+    Allow {
+        /// Warning messages surfaced to the Kubernetes client.
+        warnings: Vec<str>,
+    },
+    /// Reject the resource with HTTP `code`, Kubernetes `StatusReason` `reason`, and `message`.
+    Deny {
+        /// HTTP status code (typically `422` for Invalid or `403` for Forbidden).
+        code: u16,
+        /// Machine-readable Kubernetes `StatusReason` (for example `"Invalid"` or `"Forbidden"`).
+        reason: str,
+        /// Human-readable rejection message.
+        message: str,
+    },
+}
+
+/// Constructs an unconditional `.Allow` decision with no warnings.
+pub fn ValidationDecision.allow() -> ValidationDecision {
+    .Allow { warnings: [] }
+}
+
+/// Constructs an `.Allow` decision attaching client `warnings`.
+pub fn ValidationDecision.allow_with_warnings(move warnings: Vec<str>) -> ValidationDecision {
+    .Allow { warnings: move warnings }
+}
+
+/// Constructs a `.Deny` decision with explicit HTTP `code`, `reason`, and `message`.
+pub fn ValidationDecision.deny(code: u16, reason: str, message: str) -> ValidationDecision {
+    .Deny {
+        code: code,
+        reason: reason.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Constructs a `422 Invalid` `.Deny` decision with `message`.
+pub fn ValidationDecision.invalid(message: str) -> ValidationDecision {
+    ValidationDecision.deny(422u16, "Invalid", message)
+}
+
+/// Constructs a `403 Forbidden` `.Deny` decision with `message`.
+pub fn ValidationDecision.forbidden(message: str) -> ValidationDecision {
+    ValidationDecision.deny(403u16, "Forbidden", message)
+}
+
+priv fn decision_to_response(uid: str, move decision: ValidationDecision) -> AdmissionResponse {
+    match decision {
+        .Allow { warnings } => {
+            if warnings.is_empty() {
+                AdmissionResponse.allow(uid)
+            } else {
+                AdmissionResponse.allow_with_warnings(uid, move warnings)
+            }
+        }
+        .Deny { code, reason, message } => AdmissionResponse.deny(uid, code, reason, message)
+    }
+}
+
+priv fn require_admission_request(raw_json: str) -> AdmissionRequest fails { Error } {
+    let review = parse_admission_review(raw_json)?
+    let .Some(req) = review.request else {
+        fail Error.invalid_review("AdmissionReview is missing 'request'")
+    }
+    req
+}
+
+priv fn format_findings(findings: [ValidationFinding]) -> str {
+    let parts: Vec<str> = Vec.with_capacity<str>(findings.len)
+    for i in 0..findings.len {
+        parts.push(std.text.show(findings[i]))
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Processes a raw Kubernetes `AdmissionReview` JSON request using a raw `AdmissionRequest`
+/// validator closure and returns the encoded `AdmissionReview` response JSON echoing `request.uid`.
+pub fn handle_validate_raw(
+    req_json: str,
+    validate: (AdmissionRequest) -> ValidationDecision fails E,
+) -> str fails { Error, E } {
+    let req = require_admission_request(req_json)?
+    let uid = req.uid.clone()
+    let decision = validate(req)?
+    let resp = decision_to_response(uid, move decision)
+    encode_admission_review(AdmissionReview.for_response(move resp))
+}
+
+/// Processes a Kubernetes `AdmissionReview` JSON request by decoding `request.object` (and
+/// `request.oldObject` when present) into typed `T`, running `validate(obj, old_obj, operation)`,
+/// and returning the encoded `AdmissionReview` response JSON echoing `request.uid`.
+pub fn handle_validate<T: std.Json>(
+    req_json: str,
+    validate: (T, Option<T>, Operation) -> ValidationDecision fails E,
+) -> str fails { Error, E } {
+    let req = require_admission_request(req_json)?
+    let uid = req.uid.clone()
+    let op = req.operation
+
+    let (primary_raw, secondary_raw): (str, Option<str>) = if req.object_json is .Some(obj_raw) {
+        (obj_raw.clone(), req.old_object_json.clone())
+    } else if op == .Delete && req.old_object_json is .Some(old_raw) {
+        (old_raw.clone(), .None)
+    } else {
+        fail Error.invalid_review("AdmissionRequest '${uid}' is missing 'object' payload")
+    }
+
+    let obj = std.json.decode<T>(primary_raw) catch {
+        err => fail Error.decode("request.object", err.format())
+    }
+    let old_obj: Option<T> = if secondary_raw is .Some(raw_old) {
+        let decoded = std.json.decode<T>(raw_old) catch {
+            err => fail Error.decode("request.oldObject", err.format())
+        }
+        .Some(move decoded)
+    } else {
+        .None
+    }
+
+    let decision = validate(obj, old_obj, op)?
+    let resp = decision_to_response(uid, move decision)
+    encode_admission_review(AdmissionReview.for_response(move resp))
+}
+
+/// Processes a Kubernetes `AdmissionReview` JSON request by validating `request.object.spec`
+/// directly against `schema` (`DX-003` Single Source of Truth), including `.immutable()` field
+/// checks against `request.oldObject.spec` on `.Update`.
+pub fn handle_validate_with_schema(
+    req_json: str,
+    schema: marrow.schema.Schema,
+) -> str fails { Error } {
+    let req = require_admission_request(req_json)?
+    let uid = req.uid.clone()
+
+    if req.operation == .Delete && req.object_json.is_none() {
+        return encode_admission_review(AdmissionReview.for_response(AdmissionResponse.allow(uid)))
+    }
+
+    let .Some(obj_raw) = req.object_json else {
+        fail Error.invalid_review("AdmissionRequest '${uid}' is missing 'object' payload")
+    }
+
+    let root = parse_json_node(obj_raw, "request.object")?
+    let .Some(spec_node) = extract_object_field_node(root, "spec") else {
+        let resp = AdmissionResponse.deny(
+            uid,
+            422u16,
+            "Invalid",
+            "$.spec: missing required field 'spec'",
+        )
+        return encode_admission_review(AdmissionReview.for_response(move resp))
+    }
+
+    let old_spec_node: Option<JsonNode> = if req.old_object_json is .Some(old_raw) {
+        let old_root = parse_json_node(old_raw, "request.oldObject")?
+        extract_object_field_node(old_root, "spec")
+    } else {
+        .None
+    }
+
+    let findings: Vec<ValidationFinding> = []
+    validate_node_against_schema(
+        schema,
+        spec_node,
+        old_spec_node,
+        "$.spec",
+        0,
+        mut findings,
+    )?
+
+    let resp = if findings.is_empty() {
+        AdmissionResponse.allow(uid)
+    } else {
+        AdmissionResponse.deny(uid, 422u16, "Invalid", format_findings(findings))
+    }
+    encode_admission_review(AdmissionReview.for_response(move resp))
+}
+
+/// Processes a mutating Kubernetes `AdmissionReview` JSON request by decoding `request.object`
+/// into typed `T`, invoking `mutate(obj, operation)`, computing the minimal RFC 6902 JSON Patch
+/// via `diff_json_patch`, base64-encoding it, and returning the encoded `AdmissionReview` response
+/// JSON.
+///
+/// When the mutated object is semantically identical to `request.object`, `patch` and `patchType`
+/// are omitted from the response (zero-op mutation).
+pub fn handle_mutate<T: std.Json>(
+    req_json: str,
+    mutate: (T, Operation) -> T fails E,
+) -> str fails { Error, E } {
+    let req = require_admission_request(req_json)?
+    let uid = req.uid.clone()
+    let .Some(obj_raw) = req.object_json else {
+        fail Error.invalid_review("AdmissionRequest '${uid}' is missing 'object' payload")
+    }
+    let obj = std.json.decode<T>(obj_raw) catch {
+        err => fail Error.decode("request.object", err.format())
+    }
+    let mutated = mutate(obj, req.operation)?
+    let mutated_json = std.json.encode(mutated)
+    let ops = diff_json_patch(obj_raw, mutated_json)?
+    let resp = AdmissionResponse.allow_patch(uid, ops)
+    encode_admission_review(AdmissionReview.for_response(move resp))
+}
+
+/// Processes a Kubernetes `apiextensions.k8s.io/v1` `ConversionReview` JSON request by invoking
+/// `convert(raw_object_json, desired_api_version)` on every object in `request.objects`.
+///
+/// Echoes `request.uid` verbatim and sets `result` to `Success` if all conversions succeed or
+/// `Failure` with the formatted error message if any conversion fails.
+pub fn handle_convert(
+    req_json: str,
+    convert: (str, str) -> str fails E,
+) -> str fails { Error, E } {
+    let review = parse_conversion_review(req_json)?
+    let .Some(req) = review.request else {
+        fail Error.invalid_review("ConversionReview is missing 'request'")
+    }
+    let uid = req.uid.clone()
+    let desired = req.desired_api_version.clone()
+    let converted: Vec<str> = Vec.with_capacity<str>(req.objects_json.len())
+    for i in 0..req.objects_json.len() {
+        let out_obj = convert(req.objects_json[i], desired)?
+        // Ensure each converted object is valid JSON before emitting the response.
+        let _ = parse_json_node(out_obj, "response.convertedObjects[${i}]")?
+        converted.push(move out_obj)
+    }
+    let resp = ConversionResponse {
+        uid: move uid,
+        converted_objects_json: move converted,
+        result: AdmissionStatus.success(),
+    }
+    encode_conversion_review(ConversionReview.for_response(move resp))
+}
+
+/// Processes a `ConversionReview` request where `convert` returns `Result<str, Error>`,
+/// translating `.Err(err)` into a structured `ConversionResponse` with `Failure` status instead
+/// of failing the HTTP handler.
+pub fn handle_convert_result(
+    req_json: str,
+    convert: (str, str) -> Result<str, Error>,
+) -> str fails { Error } {
+    let review = parse_conversion_review(req_json)?
+    let .Some(req) = review.request else {
+        fail Error.invalid_review("ConversionReview is missing 'request'")
+    }
+    let uid = req.uid.clone()
+    let desired = req.desired_api_version.clone()
+    let converted: Vec<str> = Vec.with_capacity<str>(req.objects_json.len())
+    for i in 0..req.objects_json.len() {
+        match convert(req.objects_json[i], desired) {
+            .Ok(out_obj) => {
+                let _ = parse_json_node(out_obj, "response.convertedObjects[${i}]")?
+                converted.push(move out_obj)
+            }
+            .Err(err) => {
+                let resp = ConversionResponse {
+                    uid: move uid,
+                    converted_objects_json: [],
+                    result: AdmissionStatus.failure(422u16, "Invalid", std.text.show(err)),
+                }
+                return encode_conversion_review(ConversionReview.for_response(move resp))
+            }
+        }
+    }
+    let resp = ConversionResponse {
+        uid: move uid,
+        converted_objects_json: move converted,
+        result: AdmissionStatus.success(),
+    }
+    encode_conversion_review(ConversionReview.for_response(move resp))
+}

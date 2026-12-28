@@ -1,0 +1,11 @@
+Package {
+    name: "marrow_webhook"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_schema", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

@@ -1,0 +1,136 @@
+namespace marrow.core
+
+/// Errors returned when parsing Kubernetes identifier or status strings.
+@derive(std.Eq)
+pub enum ParseError {
+    /// An `apiVersion` string is empty, missing a group or version, or contains more than one `/`.
+    InvalidApiVersion { input: str, reason: str },
+    /// A `NamespacedName` key is empty, has an empty segment, or contains more than one `/`.
+    InvalidNamespacedName { input: str, reason: str },
+    /// A `ConditionStatus` string is not `"True"`, `"False"`, or `"Unknown"`.
+    InvalidConditionStatus { input: str },
+    /// A timestamp string is not valid RFC 3339.
+    InvalidTimestamp { input: str, reason: str },
+}
+
+impl std.Show for ParseError {
+    fn show(x: ParseError, mut s: str) {
+        match x {
+            .InvalidApiVersion { input, reason } => {
+                s.push("invalid apiVersion '")
+                s.push(input)
+                s.push("': ")
+                s.push(reason)
+            }
+            .InvalidNamespacedName { input, reason } => {
+                s.push("invalid namespaced name '")
+                s.push(input)
+                s.push("': ")
+                s.push(reason)
+            }
+            .InvalidConditionStatus { input } => {
+                s.push("invalid condition status '")
+                s.push(input)
+                s.push("': expected True, False, or Unknown")
+            }
+            .InvalidTimestamp { input, reason } => {
+                s.push("invalid timestamp '")
+                s.push(input)
+                s.push("': ")
+                s.push(reason)
+            }
+        }
+    }
+}
+
+/// Errors returned when building or attaching controller `OwnerReference` records.
+@derive(std.Eq)
+pub enum OwnerRefError {
+    /// The owner `ObjectMeta` has an empty `name`.
+    MissingOwnerName,
+    /// The owner `ObjectMeta` has an empty `uid`.
+    MissingOwnerUid,
+    /// The object already has a different controller `OwnerReference`.
+    AlreadyControlled { existing_name: str, existing_uid: str },
+}
+
+impl std.Show for OwnerRefError {
+    fn show(x: OwnerRefError, mut s: str) {
+        match x {
+            .MissingOwnerName => s.push("owner metadata is missing required name")
+            .MissingOwnerUid => s.push("owner metadata is missing required uid")
+            .AlreadyControlled { existing_name, existing_uid } => {
+                s.push("object is already controlled by '")
+                s.push(existing_name)
+                s.push("' (uid ")
+                s.push(existing_uid)
+                s.push(")")
+            }
+        }
+    }
+}
+
+/// Actionable error returned by Kubernetes identifier and timestamp validators.
+@derive(std.Eq)
+pub struct ValidationError {
+    /// Logical field path being validated, if known.
+    pub field: str,
+    /// The offending input value.
+    pub value: str,
+    /// Short explanation of why validation failed.
+    pub reason: str,
+    /// Concrete remediation hint for callers.
+    pub hint: str,
+}
+
+/// Returns a copy of `err` tagged with `field`.
+pub fn ValidationError.with_field(err: ValidationError, field: str) -> ValidationError {
+    ValidationError {
+        field: field.clone(),
+        value: err.value.clone(),
+        reason: err.reason.clone(),
+        hint: err.hint.clone(),
+    }
+}
+
+impl std.Show for ValidationError {
+    fn show(x: ValidationError, mut s: str) {
+        if !x.field.is_empty() {
+            s.push(x.field)
+            s.push(": ")
+        }
+        s.push("invalid value '")
+        s.push(x.value)
+        s.push("': ")
+        s.push(x.reason)
+        if !x.hint.is_empty() {
+            s.push(" — ")
+            s.push(x.hint)
+        }
+    }
+}
+
+/// Actionable error returned when scanning or parsing raw Kubernetes JSON metadata or status payloads.
+@derive(std.Eq)
+pub struct MetaParseError {
+    /// JSONPath-like location of the failure (for example `"$.metadata.generation"`).
+    pub path: str,
+    /// Short description of the parse error.
+    pub message: str,
+    /// Concrete remediation hint for callers.
+    pub hint: str,
+}
+
+impl std.Show for MetaParseError {
+    fn show(x: MetaParseError, mut s: str) {
+        if !x.path.is_empty() {
+            s.push(x.path)
+            s.push(": ")
+        }
+        s.push(x.message)
+        if !x.hint.is_empty() {
+            s.push(" — ")
+            s.push(x.hint)
+        }
+    }
+}

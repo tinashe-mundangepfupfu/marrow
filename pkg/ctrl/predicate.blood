@@ -1,0 +1,247 @@
+namespace marrow.ctrl
+
+priv enum PredicateNode<T> {
+    Always,
+    GenerationChanged,
+    ResourceVersionChanged,
+    LabelChanged(str),
+    AnnotationChanged(str),
+    Deleting,
+    And { left: u64, right: u64 },
+    Or { left: u64, right: u64 },
+    Not { inner: u64 },
+    Custom {
+        on_create: fn(T) -> bool,
+        on_update: fn(T, T) -> bool,
+        on_delete: fn(T) -> bool,
+    },
+}
+
+/// Composable, non-capturing event filter controlling which cache diffs enqueue keys.
+///
+/// Built-in variants (`always`, `generation_changed`, `resource_version_changed`,
+/// `label_changed`, `annotation_changed`, `deleting`, and boolean combinators) evaluate with
+/// zero heap allocations.
+pub struct Predicate<T> {
+    priv nodes: Vec<PredicateNode<T>>,
+    priv root: u64,
+}
+
+priv fn single_node<T>(move node: PredicateNode<T>) -> Predicate<T> {
+    let nodes: Vec<PredicateNode<T>> = []
+    nodes.push(move node)
+    Predicate { nodes: move nodes, root: 0 }
+}
+
+priv fn shift_node<T>(node: PredicateNode<T>, offset: u64) -> PredicateNode<T> {
+    match node {
+        .Always => PredicateNode.Always
+        .GenerationChanged => PredicateNode.GenerationChanged
+        .ResourceVersionChanged => PredicateNode.ResourceVersionChanged
+        .LabelChanged(k) => PredicateNode.LabelChanged(k.clone())
+        .AnnotationChanged(k) => PredicateNode.AnnotationChanged(k.clone())
+        .Deleting => PredicateNode.Deleting
+        .And { left, right } => PredicateNode.And { left: left + offset, right: right + offset }
+        .Or { left, right } => PredicateNode.Or { left: left + offset, right: right + offset }
+        .Not { inner } => PredicateNode.Not { inner: inner + offset }
+        .Custom { on_create, on_update, on_delete } => PredicateNode.Custom {
+            on_create: on_create,
+            on_update: on_update,
+            on_delete: on_delete,
+        }
+    }
+}
+
+/// Constructs a predicate accepting every create, update, and delete event.
+pub fn Predicate.always<T>() -> Predicate<T> {
+    single_node(move PredicateNode.Always)
+}
+
+/// Constructs a predicate accepting updates where `metadata.generation` changed (plus creates
+/// and deletes).
+pub fn Predicate.generation_changed<T>() -> Predicate<T> {
+    single_node(move PredicateNode.GenerationChanged)
+}
+
+/// Constructs a predicate accepting updates where `metadata.resourceVersion` changed (plus
+/// creates and deletes).
+pub fn Predicate.resource_version_changed<T>() -> Predicate<T> {
+    single_node(move PredicateNode.ResourceVersionChanged)
+}
+
+/// Constructs a predicate matching changes to label `key`.
+pub fn Predicate.label_changed<T>(key: str) -> Predicate<T> {
+    single_node(move PredicateNode.LabelChanged(key.clone()))
+}
+
+/// Constructs a predicate matching changes to annotation `key`.
+pub fn Predicate.annotation_changed<T>(key: str) -> Predicate<T> {
+    single_node(move PredicateNode.AnnotationChanged(key.clone()))
+}
+
+/// Constructs a predicate matching objects with `metadata.deletionTimestamp` set (or deletes).
+pub fn Predicate.deleting<T>() -> Predicate<T> {
+    single_node(move PredicateNode.Deleting)
+}
+
+/// Constructs the logical conjunction (`left && right`) of two predicates.
+pub fn Predicate.and<T>(move left: Predicate<T>, move right: Predicate<T>) -> Predicate<T> {
+    let nodes: Vec<PredicateNode<T>> = []
+    for i in 0..left.nodes.len() {
+        nodes.push(shift_node(left.nodes[i], 0))
+    }
+    let offset = nodes.len()
+    for i in 0..right.nodes.len() {
+        nodes.push(shift_node(right.nodes[i], offset))
+    }
+    let root_idx = nodes.len()
+    nodes.push(PredicateNode.And { left: left.root, right: right.root + offset })
+    Predicate { nodes: move nodes, root: root_idx }
+}
+
+/// Constructs the logical disjunction (`left || right`) of two predicates.
+pub fn Predicate.or<T>(move left: Predicate<T>, move right: Predicate<T>) -> Predicate<T> {
+    let nodes: Vec<PredicateNode<T>> = []
+    for i in 0..left.nodes.len() {
+        nodes.push(shift_node(left.nodes[i], 0))
+    }
+    let offset = nodes.len()
+    for i in 0..right.nodes.len() {
+        nodes.push(shift_node(right.nodes[i], offset))
+    }
+    let root_idx = nodes.len()
+    nodes.push(PredicateNode.Or { left: left.root, right: right.root + offset })
+    Predicate { nodes: move nodes, root: root_idx }
+}
+
+/// Constructs the logical negation (`!inner`) of `inner`.
+pub fn Predicate.not<T>(move inner: Predicate<T>) -> Predicate<T> {
+    let nodes: Vec<PredicateNode<T>> = []
+    for i in 0..inner.nodes.len() {
+        nodes.push(shift_node(inner.nodes[i], 0))
+    }
+    let root_idx = nodes.len()
+    nodes.push(PredicateNode.Not { inner: inner.root })
+    Predicate { nodes: move nodes, root: root_idx }
+}
+
+/// Constructs a custom predicate from non-capturing function pointers.
+pub fn Predicate.custom<T>(
+    on_create: fn(T) -> bool,
+    on_update: fn(T, T) -> bool,
+    on_delete: fn(T) -> bool,
+) -> Predicate<T> {
+    single_node(move PredicateNode.Custom {
+        on_create: on_create,
+        on_update: on_update,
+        on_delete: on_delete,
+    })
+}
+
+priv fn opt_str_view_ne(a: Option<view str>, b: Option<view str>) -> bool {
+    match a {
+        .None => b is .Some(_)
+        .Some(sa) => {
+            match b {
+                .None => true
+                .Some(sb) => sa != sb
+            }
+        }
+    }
+}
+
+priv fn eval_create_node<T: marrow.kube.Resource>(
+    nodes: [PredicateNode<T>],
+    idx: u64,
+    obj: T,
+) -> bool {
+    match nodes[idx] {
+        .Always => true
+        .GenerationChanged => true
+        .ResourceVersionChanged => true
+        .LabelChanged(key) => marrow.kube.Resource.meta(obj).label(key) is .Some(_)
+        .AnnotationChanged(key) => marrow.kube.Resource.meta(obj).annotation(key) is .Some(_)
+        .Deleting => marrow.kube.Resource.meta(obj).is_deleting()
+        .And { left, right } => eval_create_node(nodes, left, obj) && eval_create_node(nodes, right, obj)
+        .Or { left, right } => eval_create_node(nodes, left, obj) || eval_create_node(nodes, right, obj)
+        .Not { inner } => !eval_create_node(nodes, inner, obj)
+        .Custom { on_create, .. } => on_create(obj)
+    }
+}
+
+priv fn eval_update_node<T: marrow.kube.Resource>(
+    nodes: [PredicateNode<T>],
+    idx: u64,
+    old_obj: T,
+    new_obj: T,
+) -> bool {
+    match nodes[idx] {
+        .Always => true
+        .GenerationChanged => {
+            marrow.kube.Resource.meta(old_obj).generation != marrow.kube.Resource.meta(new_obj).generation
+        }
+        .ResourceVersionChanged => {
+            marrow.kube.Resource.meta(old_obj).resource_version != marrow.kube.Resource.meta(new_obj).resource_version
+        }
+        .LabelChanged(key) => {
+            let old_val = marrow.kube.Resource.meta(old_obj).label(key)
+            let new_val = marrow.kube.Resource.meta(new_obj).label(key)
+            opt_str_view_ne(old_val, new_val)
+        }
+        .AnnotationChanged(key) => {
+            let old_val = marrow.kube.Resource.meta(old_obj).annotation(key)
+            let new_val = marrow.kube.Resource.meta(new_obj).annotation(key)
+            opt_str_view_ne(old_val, new_val)
+        }
+        .Deleting => marrow.kube.Resource.meta(new_obj).is_deleting()
+        .And { left, right } => {
+            eval_update_node(nodes, left, old_obj, new_obj)
+                && eval_update_node(nodes, right, old_obj, new_obj)
+        }
+        .Or { left, right } => {
+            eval_update_node(nodes, left, old_obj, new_obj)
+                || eval_update_node(nodes, right, old_obj, new_obj)
+        }
+        .Not { inner } => !eval_update_node(nodes, inner, old_obj, new_obj)
+        .Custom { on_update, .. } => on_update(old_obj, new_obj)
+    }
+}
+
+priv fn eval_delete_node<T: marrow.kube.Resource>(
+    nodes: [PredicateNode<T>],
+    idx: u64,
+    obj: T,
+) -> bool {
+    match nodes[idx] {
+        .Always => true
+        .GenerationChanged => true
+        .ResourceVersionChanged => true
+        .LabelChanged(key) => marrow.kube.Resource.meta(obj).label(key) is .Some(_)
+        .AnnotationChanged(key) => marrow.kube.Resource.meta(obj).annotation(key) is .Some(_)
+        .Deleting => true
+        .And { left, right } => eval_delete_node(nodes, left, obj) && eval_delete_node(nodes, right, obj)
+        .Or { left, right } => eval_delete_node(nodes, left, obj) || eval_delete_node(nodes, right, obj)
+        .Not { inner } => !eval_delete_node(nodes, inner, obj)
+        .Custom { on_delete, .. } => on_delete(obj)
+    }
+}
+
+/// Evaluates `p` for a newly created object with zero heap allocations for built-in variants.
+pub fn Predicate.eval_create<T: marrow.kube.Resource>(p: Predicate<T>, obj: T) -> bool {
+    eval_create_node(p.nodes.view_of(), p.root, obj)
+}
+
+/// Evaluates `p` for an object update `(old_obj, new_obj)` with zero heap allocations for
+/// built-in variants.
+pub fn Predicate.eval_update<T: marrow.kube.Resource>(
+    p: Predicate<T>,
+    old_obj: T,
+    new_obj: T,
+) -> bool {
+    eval_update_node(p.nodes.view_of(), p.root, old_obj, new_obj)
+}
+
+/// Evaluates `p` for a deleted object with zero heap allocations for built-in variants.
+pub fn Predicate.eval_delete<T: marrow.kube.Resource>(p: Predicate<T>, obj: T) -> bool {
+    eval_delete_node(p.nodes.view_of(), p.root, obj)
+}

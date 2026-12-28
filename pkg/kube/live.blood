@@ -1,0 +1,621 @@
+namespace marrow.kube
+
+priv fn is_unreserved_url_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn push_percent_encoded(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_unreserved_url_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble(b >> 4))
+            out.push_byte(hex_upper_nibble(b & 0x0f))
+        }
+    }
+}
+
+priv fn push_query_param(mut out: std.bytes.Bytes, mut has_query: bool, key: str, val: str) {
+    if has_query {
+        out.push_byte('&')
+    } else {
+        out.push_byte('?')
+        has_query = true
+    }
+    out.push_str(key)
+    out.push_byte('=')
+    push_percent_encoded(mut out, val)
+}
+
+priv fn push_query_u64(mut out: std.bytes.Bytes, mut has_query: bool, key: str, val: u64) {
+    if has_query {
+        out.push_byte('&')
+    } else {
+        out.push_byte('?')
+        has_query = true
+    }
+    out.push_str(key)
+    out.push_byte('=')
+    out.push_u64(val)
+}
+
+priv fn bytes_to_str_lossless(buf: std.bytes.Bytes) -> str {
+    buf.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn build_list_url(gvr: marrow.core.Gvr, ns: str, opts: ListOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    gvr.write_collection_path(ns, mut out)
+    let has_q: bool = false
+    if !opts.label_selector.is_empty() {
+        push_query_param(mut out, mut has_q, "labelSelector", opts.label_selector)
+    }
+    if !opts.field_selector.is_empty() {
+        push_query_param(mut out, mut has_q, "fieldSelector", opts.field_selector)
+    }
+    if !opts.resource_version.is_empty() {
+        push_query_param(mut out, mut has_q, "resourceVersion", opts.resource_version)
+    }
+    if opts.limit is .Some(lim) {
+        push_query_u64(mut out, mut has_q, "limit", lim)
+    }
+    if !opts.continue_token.is_empty() {
+        push_query_param(mut out, mut has_q, "continue", opts.continue_token)
+    }
+    bytes_to_str_lossless(out)
+}
+
+priv fn build_watch_url(gvr: marrow.core.Gvr, ns: str, opts: WatchOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    gvr.write_collection_path(ns, mut out)
+    let has_q: bool = false
+    push_query_param(mut out, mut has_q, "watch", "true")
+    if opts.allow_watch_bookmarks {
+        push_query_param(mut out, mut has_q, "allowWatchBookmarks", "true")
+    }
+    if !opts.label_selector.is_empty() {
+        push_query_param(mut out, mut has_q, "labelSelector", opts.label_selector)
+    }
+    if !opts.field_selector.is_empty() {
+        push_query_param(mut out, mut has_q, "fieldSelector", opts.field_selector)
+    }
+    if !opts.resource_version.is_empty() {
+        push_query_param(mut out, mut has_q, "resourceVersion", opts.resource_version)
+    }
+    if opts.timeout_seconds is .Some(secs) {
+        push_query_u64(mut out, mut has_q, "timeoutSeconds", secs)
+    }
+    bytes_to_str_lossless(out)
+}
+
+priv fn build_apply_url(gvr: marrow.core.Gvr, ns: str, name: str, opts: marrow.core.ApplyOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    gvr.write_item_path(ns, name, mut out)
+    let has_q: bool = false
+    push_query_param(mut out, mut has_q, "fieldManager", opts.field_manager)
+    if opts.force {
+        push_query_param(mut out, mut has_q, "force", "true")
+    }
+    bytes_to_str_lossless(out)
+}
+
+priv fn build_delete_url(gvr: marrow.core.Gvr, ns: str, name: str, opts: DeleteOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    gvr.write_item_path(ns, name, mut out)
+    let has_q: bool = false
+    push_query_param(mut out, mut has_q, "propagationPolicy", opts.propagation_policy.as_str())
+    bytes_to_str_lossless(out)
+}
+
+priv fn build_delete_body(opts: DeleteOptions) -> str {
+    if opts.precondition_rv.is_none() && opts.precondition_uid.is_none() {
+        return ""
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("preconditions")
+    w.begin_object()
+    if opts.precondition_rv is .Some(rv) {
+        w.field_str("resourceVersion", rv)
+    }
+    if opts.precondition_uid is .Some(uid) {
+        w.field_str("uid", uid)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_retry_after_header(val: str) -> Option<u64> {
+    let trimmed = val.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        let secs = std.num.parse_u64(trimmed)?
+        Option.Some(secs)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn map_http_error(status: u16, body: str, retry_after_header: Option<str>) -> Error {
+    let st = try {
+        let parsed = marrow.core.StatusError.from_k8s_status_json(body)?
+        if parsed.code == 0 {
+            marrow.core.StatusError { code: status, ..parsed }
+        } else {
+            parsed
+        }
+    } catch {
+        marrow.core.MetaParseError { .. } => {
+            let msg = if body.is_empty() { "HTTP $status" } else { body.clone() }
+            marrow.core.StatusError.from_http_status(status, msg)
+        }
+    }
+    if st.retry_after_seconds.is_none() {
+        if retry_after_header is .Some(hdr) {
+            st.retry_after_seconds = parse_retry_after_header(hdr)
+        }
+    }
+    Error.Status(move st)
+}
+
+priv fn ensure_non_empty_name(op: str, name: str) fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest {
+            message: "$op requires a non-empty object name",
+            hint: "pass a valid Kubernetes metadata.name",
+        }
+    }
+}
+
+priv fn perform_request(req: HttpRequest) -> HttpResponse needs { Transport } fails { Error } {
+    let resp = Transport.request(req) catch {
+        err => fail Error.Transport(move err)
+    }
+    if resp.status >= 400 {
+        let retry_hdr: Option<str> = match resp.header_view("Retry-After") {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        fail map_http_error(resp.status, resp.body, retry_hdr)
+    }
+    resp
+}
+
+priv struct LiveWatchSlot {
+    stream: ByteStream,
+    buf: std.bytes.Bytes,
+    eof: bool,
+}
+
+priv struct LiveWatchTable {
+    slots: Vec<Option<LiveWatchSlot>>,
+}
+
+priv fn new_live_watch_table() -> std.sync.Shared<std.sync.Mutex<LiveWatchTable>> {
+    std.sync.Shared.new_mutex<LiveWatchTable>(LiveWatchTable {
+        slots: Vec.new_linear<Option<LiveWatchSlot>>(),
+    })
+}
+
+priv fn drop_live_watch_slot(move slot_opt: Option<LiveWatchSlot>) {
+    match move slot_opt {
+        .Some(slot) => {
+            let LiveWatchSlot { stream, buf: _, eof: _ } = move slot
+            let _ = stream.into_raw_id()
+        }
+        .None => {}
+    }
+}
+
+priv fn release_live_watch_table(move tbl: std.sync.Shared<std.sync.Mutex<LiveWatchTable>>) {
+    std.sync.Shared.release_mutex_with(move tbl) { move inner =>
+        let LiveWatchTable { slots } = move inner
+        slots.drain_with { move slot_opt =>
+            drop_live_watch_slot(move slot_opt)
+        }
+    }
+}
+
+priv fn register_live_watch(
+    tbl: std.sync.Shared<std.sync.Mutex<LiveWatchTable>>,
+    move stream: ByteStream,
+) -> u64 {
+    tbl.with_mutex { mut inner =>
+        let slot = LiveWatchSlot {
+            stream: move stream,
+            buf: std.bytes.Bytes.with_capacity(4096),
+            eof: false,
+        }
+        for i in 0..inner.slots.len() {
+            if inner.slots[i].is_none() {
+                let prev = std.mem.replace(mut inner.slots[i], Option.Some(move slot))
+                drop_live_watch_slot(move prev)
+                return i + 1
+            }
+        }
+        inner.slots.push_linear(Option.Some(move slot))
+        inner.slots.len()
+    }
+}
+
+priv enum PollLineResult {
+    Line(Vec<u8>),
+    NeedChunk(u64),
+    Eof,
+}
+
+priv fn extract_line_from_bytes(mut buf: std.bytes.Bytes, eof: bool) -> Option<Vec<u8>> {
+    let view = buf.view_of()
+    let nl_pos: Option<u64> = .None
+    for i in 0..view.len {
+        if view[i] == '\n' {
+            nl_pos = .Some(i)
+            break
+        }
+    }
+    if nl_pos is .Some(pos) {
+        let line_end = if pos > 0 && view[pos - 1] == '\r' { pos - 1 } else { pos }
+        let line: Vec<u8> = Vec.with_capacity<u8>(line_end)
+        for i in 0..line_end {
+            line.push(view[i])
+        }
+        let rem_start = pos + 1
+        let rem_len = view.len - rem_start
+        let rem = std.bytes.Bytes.with_capacity(if rem_len > 64 { rem_len } else { 64 })
+        if rem_len > 0 {
+            rem.push_bytes(view[rem_start..view.len])
+        }
+        buf = move rem
+        return .Some(move line)
+    }
+    if eof && view.len > 0 {
+        let line_end = if view[view.len - 1] == '\r' { view.len - 1 } else { view.len }
+        let line: Vec<u8> = Vec.with_capacity<u8>(line_end)
+        for i in 0..line_end {
+            line.push(view[i])
+        }
+        buf.clear()
+        return .Some(move line)
+    }
+    .None
+}
+
+priv fn is_blank_line(line: [u8]) -> bool {
+    for i in 0..line.len {
+        let b = line[i]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn poll_watch_table_line(
+    tbl: std.sync.Shared<std.sync.Mutex<LiveWatchTable>>,
+    id: u64,
+) -> PollLineResult {
+    tbl.with_mutex { mut inner =>
+        if id == 0 || id > inner.slots.len() {
+            return PollLineResult.Eof
+        }
+        let idx = id - 1
+        let taken = std.mem.replace(mut inner.slots[idx], .None)
+        let .Some(slot) = move taken else { return PollLineResult.Eof }
+        let LiveWatchSlot { stream, buf, eof } = move slot
+        let line_opt = extract_line_from_bytes(mut buf, eof)
+        let res = if line_opt is .Some(line) {
+            PollLineResult.Line(move line)
+        } else if eof {
+            PollLineResult.Eof
+        } else {
+            PollLineResult.NeedChunk(stream.raw_id())
+        }
+        let put_back = std.mem.replace(
+            mut inner.slots[idx],
+            Option.Some(LiveWatchSlot { stream: move stream, buf: move buf, eof: eof }),
+        )
+        drop_live_watch_slot(move put_back)
+        res
+    }
+}
+
+priv fn append_watch_chunk(
+    tbl: std.sync.Shared<std.sync.Mutex<LiveWatchTable>>,
+    id: u64,
+    chunk: StreamChunk,
+) -> bool {
+    tbl.with_mutex { mut inner =>
+        if id == 0 || id > inner.slots.len() {
+            return false
+        }
+        let idx = id - 1
+        let taken = std.mem.replace(mut inner.slots[idx], .None)
+        let .Some(slot) = move taken else { return false }
+        let LiveWatchSlot { stream, buf, eof } = move slot
+        match chunk {
+            .Data(bytes) => buf.push_bytes(bytes.view_of())
+            .Eof => eof = true
+        }
+        let put_back = std.mem.replace(
+            mut inner.slots[idx],
+            Option.Some(LiveWatchSlot { stream: move stream, buf: move buf, eof: eof }),
+        )
+        drop_live_watch_slot(move put_back)
+        true
+    }
+}
+
+priv fn remove_live_watch(
+    tbl: std.sync.Shared<std.sync.Mutex<LiveWatchTable>>,
+    id: u64,
+) -> Option<u64> {
+    tbl.with_mutex { mut inner =>
+        if id == 0 || id > inner.slots.len() {
+            return .None
+        }
+        let idx = id - 1
+        let taken = std.mem.replace(mut inner.slots[idx], .None)
+        match move taken {
+            .Some(slot) => {
+                let LiveWatchSlot { stream, buf: _, eof: _ } = move slot
+                .Some(stream.into_raw_id())
+            }
+            .None => .None
+        }
+    }
+}
+
+priv fn decode_watch_line_to_event(line: [u8]) -> RawWatchEvent fails { Error } {
+    let hdr = peek_watch_frame(line)?
+    let obj_bytes = hdr.object_bytes(line)
+    if hdr.kind is .Error {
+        let st = marrow.core.StatusError.from_k8s_status_json(obj_bytes) catch {
+            err => fail Error.Decode {
+                context: "watch ERROR frame",
+                detail: std.text.show(err),
+            }
+        }
+        fail Error.Status(move st)
+    }
+    let obj_str = std.text.from_utf8_slice(obj_bytes) catch {
+        std.Malformed { .. } => fail Error.Decode {
+            context: "watch frame object",
+            detail: "watch frame object is not valid UTF-8",
+        }
+    }
+    let rv_bytes = hdr.resource_version.as_bytes(line)
+    let rv_str = if rv_bytes.len == 0 {
+        ""
+    } else {
+        std.text.from_utf8_slice(rv_bytes) catch {
+            std.Malformed { .. } => fail Error.Decode {
+                context: "watch frame resourceVersion",
+                detail: "resourceVersion is not valid UTF-8",
+            }
+        }
+    }
+    RawWatchEvent {
+        kind: hdr.kind,
+        object_json: move obj_str,
+        resource_version: move rv_str,
+    }
+}
+
+priv fn read_error_stream_body(move stream: ByteStream) -> str needs { Transport } {
+    let sid = stream.into_raw_id()
+    let out = std.bytes.Bytes.with_capacity(512)
+    while true {
+        let chunk_res: Result<StreamChunk, TransportError> = try Transport.read_stream(sid)
+        match chunk_res {
+            .Ok(.Data(bytes)) => out.push_bytes(bytes.view_of())
+            .Ok(.Eof) => break
+            .Err(err) => {
+                if out.is_empty() {
+                    out.push_str(std.text.show(err))
+                }
+                break
+            }
+        }
+    }
+    Transport.close_stream(sid)
+    bytes_to_str_lossless(out)
+}
+
+priv fn live_watch_next_impl(
+    tbl: std.sync.Shared<std.sync.Mutex<LiveWatchTable>>,
+    id: u64,
+) -> Option<RawWatchEvent> needs { Transport } fails { Error } {
+    while true {
+        let polled = poll_watch_table_line(tbl, id)
+        match polled {
+            .Eof => return .None
+            .Line(line) => {
+                if is_blank_line(line.view_of()) {
+                    continue
+                }
+                let ev = decode_watch_line_to_event(line.view_of())?
+                return .Some(move ev)
+            }
+            .NeedChunk(stream_id) => {
+                let chunk = Transport.read_stream(stream_id) catch {
+                    err => fail Error.Transport(move err)
+                }
+                let ok = append_watch_chunk(tbl, id, chunk)
+                if !ok {
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn live_watch_try_next_impl(
+    tbl: std.sync.Shared<std.sync.Mutex<LiveWatchTable>>,
+    id: u64,
+) -> Option<RawWatchEvent> fails { Error } {
+    while true {
+        let polled = poll_watch_table_line(tbl, id)
+        match polled {
+            .Eof => return .None
+            .Line(line) => {
+                if is_blank_line(line.view_of()) {
+                    continue
+                }
+                let ev = decode_watch_line_to_event(line.view_of())?
+                return .Some(move ev)
+            }
+            .NeedChunk(_) => return .None
+        }
+    }
+    .None
+}
+
+/// Pure Kubernetes REST/JSON/NDJSON-Watch `Api` implementation layered over `Transport` (`caps: []`).
+pub layer Api.Live: Api needs { Transport } {
+    let table: std.sync.Shared<std.sync.Mutex<LiveWatchTable>> = new_live_watch_table()
+    defer release_live_watch_table(move table)
+
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error } {
+        ensure_non_empty_name("get", name)?
+        let req = HttpRequest.new(.Get, gvr.item_path(ns, name))
+            .with_header("Accept", "application/json")
+        let resp = perform_request(req)?
+        resp.body
+    }
+
+    fn list(gvr: marrow.core.Gvr, ns: str, opts: ListOptions) -> RawList fails { Error } {
+        let req = HttpRequest.new(.Get, build_list_url(gvr, ns, opts))
+            .with_header("Accept", "application/json")
+        let resp = perform_request(req)?
+        RawList.from_json(resp.body)?
+    }
+
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { Error } {
+        let req = HttpRequest.new(.Post, gvr.collection_path(ns))
+            .with_header("Accept", "application/json")
+            .with_header("Content-Type", "application/json")
+            .with_body(body)
+        let resp = perform_request(req)?
+        resp.body
+    }
+
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        ensure_non_empty_name("update", name)?
+        let req = HttpRequest.new(.Put, gvr.item_path(ns, name))
+            .with_header("Accept", "application/json")
+            .with_header("Content-Type", "application/json")
+            .with_body(body)
+        let resp = perform_request(req)?
+        resp.body
+    }
+
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        ensure_non_empty_name("patch", name)?
+        let req = HttpRequest.new(.Patch, gvr.item_path(ns, name))
+            .with_header("Accept", "application/json")
+            .with_header("Content-Type", patch_type.content_type())
+            .with_body(body)
+        let resp = perform_request(req)?
+        resp.body
+    }
+
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { Error } {
+        ensure_non_empty_name("patch_status", name)?
+        let path = "${gvr.item_path(ns, name)}/status"
+        let req = HttpRequest.new(.Patch, path)
+            .with_header("Accept", "application/json")
+            .with_header("Content-Type", patch_type.content_type())
+            .with_body(body)
+        let resp = perform_request(req)?
+        resp.body
+    }
+
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { Error } {
+        ensure_non_empty_name("update_status", name)?
+        let path = "${gvr.item_path(ns, name)}/status"
+        let req = HttpRequest.new(.Put, path)
+            .with_header("Accept", "application/json")
+            .with_header("Content-Type", "application/json")
+            .with_body(body)
+        let resp = perform_request(req)?
+        resp.body
+    }
+
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, opts: marrow.core.ApplyOptions, body: str) -> str fails { Error } {
+        ensure_non_empty_name("apply", name)?
+        if opts.field_manager.is_empty() {
+            fail Error.InvalidRequest {
+                message: "Server-Side Apply requires a non-empty field_manager",
+                hint: "pass marrow.core.ApplyOptions.new(\"my-controller\")",
+            }
+        }
+        let req = HttpRequest.new(.Patch, build_apply_url(gvr, ns, name, opts))
+            .with_header("Accept", "application/json")
+            .with_header("Content-Type", marrow.core.PatchType.ServerSideApply.content_type())
+            .with_body(body)
+        let resp = perform_request(req)?
+        resp.body
+    }
+
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, opts: DeleteOptions) -> () fails { Error } {
+        ensure_non_empty_name("delete", name)?
+        let body = build_delete_body(opts)
+        let req = HttpRequest.new(.Delete, build_delete_url(gvr, ns, name, opts))
+            .with_header("Accept", "application/json")
+        if !body.is_empty() {
+            req = req.with_header("Content-Type", "application/json").with_body(body)
+        }
+        let _ = perform_request(req)?
+    }
+
+    fn watch(gvr: marrow.core.Gvr, ns: str, opts: WatchOptions) -> WatchHandle fails { Error } {
+        let req = HttpRequest.new(.Get, build_watch_url(gvr, ns, opts))
+            .with_header("Accept", "application/json")
+        let opened = Transport.open_stream(req) catch {
+            err => fail Error.Transport(move err)
+        }
+        let status = opened.status()
+        if status >= 400 {
+            let retry_hdr: Option<str> = match opened.header_view("Retry-After") {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+            let stream = opened.into_stream()
+            let err_body = read_error_stream_body(move stream)
+            fail map_http_error(status, err_body, retry_hdr)
+        }
+        let stream = opened.into_stream()
+        let id = register_live_watch(table, move stream)
+        WatchHandle.from_raw_id(id)
+    }
+
+    fn watch_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        live_watch_next_impl(table, id)?
+    }
+
+    fn watch_try_next(id: u64) -> Option<RawWatchEvent> fails { Error } {
+        live_watch_try_next_impl(table, id)?
+    }
+
+    fn watch_close(id: u64) {
+        if remove_live_watch(table, id) is .Some(stream_id) {
+            Transport.close_stream(stream_id)
+        }
+    }
+}

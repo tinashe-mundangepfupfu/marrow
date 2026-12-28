@@ -1,0 +1,54 @@
+namespace marrow.kube.http
+
+/// Custom `std.sys.TlsRoots` layer supplying an inline Kubernetes cluster CA certificate bundle
+/// in PEM format.
+pub layer KubeCaRoots(ca_pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let bytes = std.bytes.Bytes.with_capacity(ca_pem.len())
+        bytes.push_str(ca_pem)
+        std.sys.RootSource.Pem { bytes: move bytes }
+    }
+}
+
+/// Validates that `config` is supported by the Blood `v0.0.23` `pkg/http` + `pkg/http/tls`
+/// transport.
+///
+/// Rejects malformed `server_url` values with `TransportError.InvalidUrl`, and rejects client
+/// certificate mTLS (`AuthConfig.ClientCert`) and `insecure_skip_tls_verify: true` with an
+/// actionable `TransportError.UnsupportedAuth` citing Blood `v0.0.23` `pkg/tls` limitation
+/// `DEBT-005`.
+pub fn validate_blood_http_config(config: marrow.kube.ClusterConfig) fails { marrow.kube.TransportError } {
+    if config.server_url.is_empty() {
+        fail marrow.kube.TransportError.InvalidUrl {
+            url: "",
+            detail: "cluster server_url must not be empty",
+        }
+    }
+    let is_http = config.server_url.starts_with("http://")
+    let is_https = config.server_url.starts_with("https://")
+    if !is_http && !is_https {
+        fail marrow.kube.TransportError.InvalidUrl {
+            url: config.server_url.clone(),
+            detail: "server_url must start with 'http://' or 'https://'",
+        }
+    }
+    let min_len: u64 = if is_https { 9 } else { 8 }
+    if config.server_url.len() < min_len {
+        fail marrow.kube.TransportError.InvalidUrl {
+            url: config.server_url.clone(),
+            detail: "server_url is missing host after scheme",
+        }
+    }
+    if config.auth is .ClientCert { .. } {
+        fail marrow.kube.TransportError.UnsupportedAuth {
+            detail: "client certificate mTLS is not supported by Blood v0.0.23 pkg/tls (DEBT-005)",
+            hint: "use Bearer/ServiceAccount token auth, route through `kubectl proxy`, or wait for Phase 6 Transport.FfiTls",
+        }
+    }
+    if config.insecure_skip_tls_verify {
+        fail marrow.kube.TransportError.UnsupportedAuth {
+            detail: "insecure-skip-tls-verify is not supported by Blood v0.0.23 pkg/tls (DEBT-005)",
+            hint: "supply the cluster CA PEM bundle via ca_pem / certificate-authority, route through `kubectl proxy`, or wait for Phase 6 Transport.FfiTls",
+        }
+    }
+}

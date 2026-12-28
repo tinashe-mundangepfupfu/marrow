@@ -1,0 +1,173 @@
+namespace marrow.core
+
+priv fn is_ascii_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_lower_alnum(b) || (b >= 'A' && b <= 'Z')
+}
+
+priv fn validate_dns1123_label_range(full: str, start: u64, end: u64, what: str) fails { ValidationError } {
+    let hint = "use 1-63 lowercase ASCII alphanumeric characters or '-', starting and ending with an alphanumeric character"
+    if end <= start {
+        fail ValidationError { field: "", value: full.clone(), reason: "$what must not be empty", hint: hint }
+    }
+    let seg_len = end - start
+    if seg_len > 63 {
+        fail ValidationError { field: "", value: full.clone(), reason: "$what must be at most 63 characters", hint: hint }
+    }
+    if !is_ascii_lower_alnum(full.byte(start)) {
+        fail ValidationError {
+            field: "",
+            value: full.clone(),
+            reason: "$what must start with a lowercase ASCII alphanumeric character",
+            hint: hint,
+        }
+    }
+    if !is_ascii_lower_alnum(full.byte(end - 1)) {
+        fail ValidationError {
+            field: "",
+            value: full.clone(),
+            reason: "$what must end with a lowercase ASCII alphanumeric character",
+            hint: hint,
+        }
+    }
+    for i in start..end {
+        let b = full.byte(i)
+        if !is_ascii_lower_alnum(b) && b != '-' {
+            fail ValidationError {
+                field: "",
+                value: full.clone(),
+                reason: "$what contains invalid character (only 'a'-'z', '0'-'9', and '-' are allowed)",
+                hint: hint,
+            }
+        }
+    }
+}
+
+/// Validates a Kubernetes DNS-1123 label (`1..=63` chars of `[a-z0-9-]`, starting and ending
+/// with an alphanumeric character).
+pub fn validate_dns1123_label(s: str) fails { ValidationError } {
+    validate_dns1123_label_range(s, 0, s.len(), "DNS-1123 label")?
+}
+
+priv fn validate_dns1123_subdomain_range(full: str, start: u64, end: u64, what: str) fails { ValidationError } {
+    let hint = "use 1-253 dot-separated lowercase DNS-1123 labels (for example 'apps.example.com')"
+    if end <= start {
+        fail ValidationError { field: "", value: full.clone(), reason: "$what must not be empty", hint: hint }
+    }
+    let total_len = end - start
+    if total_len > 253 {
+        fail ValidationError { field: "", value: full.clone(), reason: "$what must be at most 253 characters", hint: hint }
+    }
+    let seg_start: u64 = start
+    for i in start..end {
+        if full.byte(i) == '.' {
+            if i == seg_start {
+                fail ValidationError {
+                    field: "",
+                    value: full.clone(),
+                    reason: "$what must not contain empty dot-separated segments",
+                    hint: hint,
+                }
+            }
+            validate_dns1123_label_range(full, seg_start, i, "$what label")?
+            seg_start = i + 1
+        }
+    }
+    if seg_start == end {
+        fail ValidationError {
+            field: "",
+            value: full.clone(),
+            reason: "$what must not end with '.'",
+            hint: hint,
+        }
+    }
+    validate_dns1123_label_range(full, seg_start, end, "$what label")?
+}
+
+/// Validates a Kubernetes DNS-1123 subdomain (`1..=253` chars of dot-separated DNS-1123 labels).
+pub fn validate_dns1123_subdomain(s: str) fails { ValidationError } {
+    validate_dns1123_subdomain_range(s, 0, s.len(), "DNS-1123 subdomain")?
+}
+
+priv fn validate_qualified_name_part(full: str, start: u64, end: u64) fails { ValidationError } {
+    let hint = "use an optional DNS-1123 subdomain prefix + '/' + 1-63 chars of [A-Za-z0-9_.-] starting and ending alphanumeric"
+    if end <= start {
+        fail ValidationError { field: "", value: full.clone(), reason: "qualified name part must not be empty", hint: hint }
+    }
+    let name_len = end - start
+    if name_len > 63 {
+        fail ValidationError { field: "", value: full.clone(), reason: "qualified name part must be at most 63 characters", hint: hint }
+    }
+    if !is_ascii_alnum(full.byte(start)) {
+        fail ValidationError {
+            field: "",
+            value: full.clone(),
+            reason: "qualified name part must start with an ASCII alphanumeric character",
+            hint: hint,
+        }
+    }
+    if !is_ascii_alnum(full.byte(end - 1)) {
+        fail ValidationError {
+            field: "",
+            value: full.clone(),
+            reason: "qualified name part must end with an ASCII alphanumeric character",
+            hint: hint,
+        }
+    }
+    for i in start..end {
+        let b = full.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+            fail ValidationError {
+                field: "",
+                value: full.clone(),
+                reason: "qualified name part contains invalid character (only [A-Za-z0-9_.-] are allowed)",
+                hint: hint,
+            }
+        }
+    }
+}
+
+/// Validates a Kubernetes qualified name (optional DNS-1123 subdomain prefix + `'/'` + name part
+/// of `1..=63` `[A-Za-z0-9_.-]` characters starting and ending alphanumeric), as used for label
+/// keys, annotation keys, and finalizers.
+pub fn validate_qualified_name(s: str) fails { ValidationError } {
+    let hint = "use an optional DNS-1123 subdomain prefix + '/' + 1-63 chars of [A-Za-z0-9_.-] starting and ending alphanumeric"
+    if s.is_empty() {
+        fail ValidationError { field: "", value: s.clone(), reason: "qualified name must not be empty", hint: hint }
+    }
+    let slash_pos: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' {
+            if slash_pos is .Some(_) {
+                fail ValidationError {
+                    field: "",
+                    value: s.clone(),
+                    reason: "qualified name must contain at most one '/' separator",
+                    hint: hint,
+                }
+            }
+            slash_pos = .Some(i)
+        }
+    }
+    if slash_pos is .Some(idx) {
+        validate_dns1123_subdomain_range(s, 0, idx, "qualified name prefix")?
+        validate_qualified_name_part(s, idx + 1, s.len())?
+    } else {
+        validate_qualified_name_part(s, 0, s.len())?
+    }
+}
+
+/// Validates that `s` is a well-formed RFC 3339 timestamp string.
+pub fn validate_rfc3339(s: str) fails { ValidationError } {
+    let _ = std.time.parse_rfc3339(s) catch {
+        std.Malformed { .. } => fail ValidationError {
+            field: "",
+            value: s.clone(),
+            reason: "must be a valid RFC 3339 timestamp",
+            hint: "use RFC 3339 format such as 2026-01-15T12:30:00Z",
+        }
+    }
+}

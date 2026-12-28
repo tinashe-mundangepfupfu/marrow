@@ -1,0 +1,535 @@
+namespace marrow.ctrl
+
+/// Configuration for a list-then-watch `Informer<T>` reflector.
+@derive(std.Eq, std.Show)
+pub struct ReflectorConfig {
+    /// Namespace to list and watch (`""` watches all namespaces or cluster-scoped resources).
+    pub ns: str = "",
+    /// Optional Kubernetes label selector expression.
+    pub label_selector: str = "",
+    /// Optional Kubernetes field selector expression.
+    pub field_selector: str = "",
+    /// Optional pagination page size for initial and recovery `list` calls.
+    pub page_size: Option<u64> = .None,
+    /// Whether to request periodic `BOOKMARK` watch events from the API server.
+    pub allow_watch_bookmarks: bool = true,
+    /// Optional server-side watch timeout in seconds.
+    pub watch_timeout_seconds: Option<u64> = .None,
+    /// Exponential backoff used when reconnecting after transient watch or list failures.
+    pub reconnect_backoff: BackoffConfig = BackoffConfig {},
+}
+
+impl std.Default for ReflectorConfig {
+    fn default() -> ReflectorConfig {
+        ReflectorConfig {
+            ns: "",
+            label_selector: "",
+            field_selector: "",
+            page_size: .None,
+            allow_watch_bookmarks: true,
+            watch_timeout_seconds: .None,
+            reconnect_backoff: BackoffConfig {},
+        }
+    }
+}
+
+/// Constructs default `ReflectorConfig` watching all namespaces with bookmarks enabled.
+pub fn ReflectorConfig.new() -> ReflectorConfig {
+    std.Default.default()
+}
+
+/// Restricts the reflector to namespace `ns`.
+pub fn ReflectorConfig.with_ns(move config: ReflectorConfig, ns: str) -> ReflectorConfig {
+    config.ns = ns.clone()
+    config
+}
+
+/// Sets `label_selector` on `config`.
+pub fn ReflectorConfig.with_label_selector(
+    move config: ReflectorConfig,
+    selector: str,
+) -> ReflectorConfig {
+    config.label_selector = selector.clone()
+    config
+}
+
+/// Sets `field_selector` on `config`.
+pub fn ReflectorConfig.with_field_selector(
+    move config: ReflectorConfig,
+    selector: str,
+) -> ReflectorConfig {
+    config.field_selector = selector.clone()
+    config
+}
+
+/// Sets `page_size` for paginated `list` syncs.
+pub fn ReflectorConfig.with_page_size(move config: ReflectorConfig, limit: u64) -> ReflectorConfig {
+    config.page_size = .Some(limit)
+    config
+}
+
+/// Configures reconnect exponential backoff on `config`.
+pub fn ReflectorConfig.with_reconnect_backoff(
+    move config: ReflectorConfig,
+    backoff: BackoffConfig,
+) -> ReflectorConfig {
+    config.reconnect_backoff = backoff
+    config
+}
+
+/// Target key-mapping strategy attached to an `Informer<T>` workqueue binding.
+@derive(std.Eq, std.Show)
+pub enum EnqueueTarget {
+    /// Enqueue the changed object's own `NamespacedName`.
+    SelfKey,
+    /// Enqueue the owning resource's `NamespacedName` from `metadata.ownerReferences`.
+    Owner {
+        /// Expected owner Group, Version, and Kind.
+        owner_gvk: marrow.core.Gvk,
+        /// When `true`, only match owner references with `controller == Some(true)`.
+        only_controller: bool,
+    },
+}
+
+/// Enqueues the `NamespacedName` of every `metadata.ownerReferences` entry on `obj` matching
+/// `owner_gvk` (and `controller == Some(true)` when `only_controller` is set), returning the
+/// number of matching owner references enqueued.
+pub fn enqueue_owner_for<T: marrow.kube.Resource>(
+    obj: T,
+    owner_gvk: marrow.core.Gvk,
+    only_controller: bool,
+    queue: WorkQueue<marrow.core.NamespacedName>,
+) -> u64 {
+    let meta = marrow.kube.Resource.meta(obj)
+    let want_api_version = owner_gvk.api_version()
+    let count = 0u64
+    for i in 0..meta.owner_references.len() {
+        let owner_ref = meta.owner_references[i]
+        if owner_ref.api_version == want_api_version && owner_ref.kind == owner_gvk.kind {
+            if !only_controller || owner_ref.is_controller() {
+                let owner_key = marrow.core.NamespacedName.new(meta.ns, owner_ref.name)
+                queue.add(owner_key)
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv struct QueueBinding<T> {
+    queue: WorkQueue<marrow.core.NamespacedName>,
+    predicate: Predicate<T>,
+    target: EnqueueTarget,
+}
+
+priv fn dispatch_object_to_binding<T: marrow.kube.Resource>(
+    binding: QueueBinding<T>,
+    obj: T,
+) {
+    match binding.target {
+        .SelfKey => {
+            let key = marrow.kube.Resource.meta(obj).key()
+            binding.queue.add(key)
+        }
+        .Owner { owner_gvk, only_controller } => {
+            let _ = enqueue_owner_for(obj, owner_gvk, only_controller, binding.queue)
+        }
+    }
+}
+
+priv fn dispatch_diff_to_bindings<T: marrow.kube.Resource>(
+    bindings: Vec<QueueBinding<T>>,
+    diff: StoreDiff<T>,
+) {
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        match diff {
+            .Added(obj) => {
+                if b.predicate.eval_create(obj) {
+                    dispatch_object_to_binding(b, obj)
+                }
+            }
+            .Updated { old_obj, new_obj } => {
+                if b.predicate.eval_update(old_obj, new_obj) {
+                    dispatch_object_to_binding(b, new_obj)
+                }
+            }
+            .Deleted(obj) => {
+                if b.predicate.eval_delete(obj) {
+                    dispatch_object_to_binding(b, obj)
+                }
+            }
+        }
+    }
+}
+
+/// List-then-watch Kubernetes reflector maintaining a local `Store<T>` and enqueuing filtered
+/// primary or owner keys into attached `WorkQueue`s.
+///
+/// Holds linear `Store<T>` and `WorkQueue` handles and must be explicitly closed via
+/// `Informer.close(move inf)`.
+pub struct Informer<T> {
+    priv cfg: ReflectorConfig,
+    priv cache: Store<T>,
+    priv bindings: Vec<QueueBinding<T>>,
+    priv raw_cache: Option<RawCache>,
+}
+
+/// Constructs an `Informer<T>` backed by `store` and `config`.
+pub fn Informer.new<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    config: ReflectorConfig,
+    move store: Store<T>,
+) -> Informer<T> {
+    Informer {
+        cfg: config.clone(),
+        cache: move store,
+        bindings: Vec.new_linear<QueueBinding<T>>(),
+        raw_cache: .None,
+    }
+}
+
+/// Attaches a `RawCache` handle to `inf` so list syncs and watch events populate it for
+/// read-through `ApiCached` serving. Filtered informers release the supplied handle and
+/// keep their typed store only. Their partial view cannot represent the entire scope.
+pub fn Informer.with_raw_cache<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    move inf: Informer<T>,
+    move cache: RawCache,
+) -> Informer<T> {
+    if !inf.cfg.label_selector.is_empty() || !inf.cfg.field_selector.is_empty() {
+        RawCache.close(move cache)
+        return inf
+    }
+    let Informer { cfg, cache: store, bindings, raw_cache: old_rc } = move inf
+    match move old_rc {
+        .Some(rc) => RawCache.close(move rc)
+        .None => {}
+    }
+    Informer {
+        cfg: move cfg,
+        cache: move store,
+        bindings: move bindings,
+        raw_cache: .Some(move cache),
+    }
+}
+
+/// Attaches a primary-resource `WorkQueue` filtered by `predicate` to `inf`.
+pub fn Informer.with_queue<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    move inf: Informer<T>,
+    queue: WorkQueue<marrow.core.NamespacedName>,
+    move predicate: Predicate<T>,
+) -> Informer<T> {
+    let binding = QueueBinding {
+        queue: queue.share(),
+        predicate: move predicate,
+        target: EnqueueTarget.SelfKey,
+    }
+    inf.bindings.push_linear(move binding)
+    move inf
+}
+
+/// Attaches an owned-child handler enqueuing matching owners (`owner_gvk`) into `queue`.
+pub fn Informer.with_owner_target<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    move inf: Informer<T>,
+    queue: WorkQueue<marrow.core.NamespacedName>,
+    owner_gvk: marrow.core.Gvk,
+    only_controller: bool,
+    move predicate: Predicate<T>,
+) -> Informer<T> {
+    let binding = QueueBinding {
+        queue: queue.share(),
+        predicate: move predicate,
+        target: EnqueueTarget.Owner {
+            owner_gvk: owner_gvk.clone(),
+            only_controller: only_controller,
+        },
+    }
+    inf.bindings.push_linear(move binding)
+    move inf
+}
+
+/// Returns a shared handle to the informer's local `Store<T>`.
+pub fn Informer.store<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+) -> Store<T> {
+    inf.cache.share()
+}
+
+/// Returns `true` once the informer's initial `sync_once` has populated the store.
+pub fn Informer.has_synced<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+) -> bool {
+    inf.cache.has_synced()
+}
+
+/// Returns the most recent `resourceVersion` recorded in the informer's store.
+pub fn Informer.last_rv<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+) -> str {
+    inf.cache.last_rv()
+}
+
+/// Performs a full paginated `list` sync, atomically replaces the `Store<T>` (pruning deleted
+/// objects), dispatches resulting diffs to attached workqueues, and returns the synced item count.
+pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+) -> u64 needs { marrow.kube.Api } fails { Error } {
+    let all_items: Vec<T> = []
+    let continue_tok = ""
+    let list_rv = ""
+
+    while true {
+        let opts = marrow.kube.ListOptions {
+            label_selector: inf.cfg.label_selector.clone(),
+            field_selector: inf.cfg.field_selector.clone(),
+            resource_version: "",
+            // Explicit limit=0 preserves an unlimited LIST and bypasses ApiCached.
+            // A recovery LIST after 410 Gone must never reuse the expired snapshot.
+            limit: .Some(inf.cfg.page_size ?? 0u64),
+            continue_token: continue_tok.clone(),
+        }
+        let page = marrow.kube.list<T>(inf.cfg.ns, opts) catch {
+            err => fail Error.from_api(err)
+        }
+        if !page.metadata.resource_version.is_empty() {
+            list_rv = page.metadata.resource_version.clone()
+        }
+        for i in 0..page.items.len() {
+            all_items.push(page.items[i].clone())
+        }
+        if page.metadata.continue_token.is_empty() {
+            break
+        }
+        continue_tok = page.metadata.continue_token.clone()
+    }
+
+    let count = all_items.len()
+    if inf.raw_cache is .Some(rc) {
+        let raw_items: Vec<(marrow.core.NamespacedName, str)> = []
+        for i in 0..all_items.len() {
+            let key = marrow.kube.Resource.meta(all_items[i]).key()
+            let encoded = std.json.encode(all_items[i])
+            raw_items.push((move key, move encoded))
+        }
+        let eff_ns = if marrow.kube.Resource.is_namespaced<T>() {
+            inf.cfg.ns.clone()
+        } else {
+            ""
+        }
+        rc.replace_all(marrow.kube.Resource.gvr<T>(), eff_ns, move raw_items, list_rv)
+    }
+    let diffs = inf.cache.replace_all(all_items, list_rv)
+    for i in 0..diffs.len() {
+        dispatch_diff_to_bindings(inf.bindings, diffs[i])
+    }
+    count
+}
+
+/// Applies a single decoded `WatchEvent<T>` to the store and dispatches any resulting diff.
+/// Returns `true` for object mutations (`Added`, `Modified`, `Deleted`) and `false` for `Bookmark`.
+pub fn Informer.apply_watch_event<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    ev: marrow.kube.WatchEvent<T>,
+) -> bool {
+    match ev {
+        .Added(obj) => {
+            if inf.raw_cache is .Some(rc) {
+                let meta = marrow.kube.Resource.meta(obj)
+                rc.upsert(
+                    marrow.kube.Resource.gvr<T>(),
+                    meta.key(),
+                    std.json.encode(obj),
+                    meta.resource_version,
+                )
+            }
+            let diff = inf.cache.upsert(obj)
+            dispatch_diff_to_bindings(inf.bindings, diff)
+            true
+        }
+        .Modified(obj) => {
+            if inf.raw_cache is .Some(rc) {
+                let meta = marrow.kube.Resource.meta(obj)
+                rc.upsert(
+                    marrow.kube.Resource.gvr<T>(),
+                    meta.key(),
+                    std.json.encode(obj),
+                    meta.resource_version,
+                )
+            }
+            let diff = inf.cache.upsert(obj)
+            dispatch_diff_to_bindings(inf.bindings, diff)
+            true
+        }
+        .Deleted(obj) => {
+            let meta = marrow.kube.Resource.meta(obj)
+            let key = meta.key()
+            let rv = meta.resource_version.clone()
+            if inf.raw_cache is .Some(rc) {
+                rc.delete(marrow.kube.Resource.gvr<T>(), key, rv)
+            }
+            let _ = inf.cache.delete(key)
+            if !rv.is_empty() {
+                inf.cache.set_rv(rv)
+            }
+            dispatch_diff_to_bindings(inf.bindings, StoreDiff.Deleted(obj.clone()))
+            true
+        }
+        .Bookmark { resource_version } => {
+            if !resource_version.is_empty() {
+                if inf.raw_cache is .Some(rc) {
+                    raw_cache_set_rv(rc, marrow.kube.Resource.gvr<T>(), resource_version)
+                }
+                inf.cache.set_rv(resource_version)
+            }
+            false
+        }
+    }
+}
+
+/// Reads and applies one event from an open `WatchHandle`, returning `true` if an event was
+/// processed or `false` on clean stream EOF.
+pub fn Informer.watch_step<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    mut handle: marrow.kube.WatchHandle,
+) -> bool needs { marrow.kube.Api } fails { Error } {
+    let ev_opt = handle.next_typed<T>() catch {
+        err => fail Error.from_api(err)
+    }
+    let .Some(ev) = ev_opt else { return false }
+    let _ = inf.apply_watch_event(ev)
+    true
+}
+
+priv fn watch_loop_once<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { marrow.kube.Api, std.tasks.Tasks } fails { Error } {
+    let watch_opts = marrow.kube.WatchOptions {
+        label_selector: inf.cfg.label_selector.clone(),
+        field_selector: inf.cfg.field_selector.clone(),
+        resource_version: inf.cache.last_rv(),
+        allow_watch_bookmarks: inf.cfg.allow_watch_bookmarks,
+        timeout_seconds: inf.cfg.watch_timeout_seconds,
+    }
+    let handle = marrow.kube.watch<T>(inf.cfg.ns, watch_opts) catch {
+        err => fail Error.from_api(err)
+    }
+    defer marrow.kube.WatchHandle.close(move handle)
+
+    let saw_event = false
+    while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+        // An idle read yields without closing the connection or losing a partial frame.
+        let read_result = try marrow.kube.Api.watch_next(handle.raw_id())
+        let raw = match move read_result {
+            .Err(.Transport(.ReadPending)) => continue
+            .Err(err) => fail Error.from_api(err)
+            .Ok(.None) => return saw_event
+            .Ok(.Some(event)) => move event
+        }
+        let ev = marrow.kube.decode_watch_event<T>(raw) catch {
+            err => fail Error.from_api(err)
+        }
+        let _ = inf.apply_watch_event(ev)
+        saw_event = true
+    }
+    saw_event
+}
+
+/// Runs the list-then-watch reflector loop until `cancel` (or the enclosing scope) is cancelled.
+///
+/// Automatically tracks `BOOKMARK` resource versions, recovers from `410 Gone` by performing a
+/// full relist (pruning stale cached keys), and backs off exponentially via `std.tasks.sleep` on
+/// transient watch or list errors.
+pub fn Informer.run<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    cancel: std.tasks.CancelToken,
+) needs { marrow.kube.Api, std.tasks.Tasks } fails { Error } {
+    let attempt = 0u64
+    let nonce = 0u64
+
+    while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+        if !inf.cache.has_synced() {
+            let sync_res = try inf.sync_once()
+            match sync_res {
+                .Ok(_) => {
+                    attempt = 0
+                }
+                .Err(err) => {
+                    if !err.is_retryable() {
+                        fail err
+                    }
+                    attempt += 1
+                    nonce += 1
+                    let d = compute_backoff(inf.cfg.reconnect_backoff, attempt, nonce)
+                    std.tasks.sleep(d) catch { std.tasks.Cancelled {} => return }
+                    continue
+                }
+            }
+        }
+
+        if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+            return
+        }
+
+        let watch_res = try watch_loop_once(inf, cancel)
+        match watch_res {
+            .Ok(saw_event) => {
+                if saw_event {
+                    attempt = 0
+                }
+            }
+            .Err(err) => {
+                if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+                    return
+                }
+                if err.is_gone() {
+                    let prev_rv = inf.cache.last_rv()
+                    let relist_res = try inf.sync_once()
+                    match relist_res {
+                        .Ok(_) => {
+                            if inf.cache.last_rv() == prev_rv {
+                                attempt += 1
+                                nonce += 1
+                                let d = compute_backoff(inf.cfg.reconnect_backoff, attempt, nonce)
+                                std.tasks.sleep(d) catch { std.tasks.Cancelled {} => return }
+                            } else {
+                                attempt = 0
+                            }
+                        }
+                        .Err(rerr) => {
+                            if !rerr.is_retryable() {
+                                fail rerr
+                            }
+                            attempt += 1
+                            nonce += 1
+                            let d = compute_backoff(inf.cfg.reconnect_backoff, attempt, nonce)
+                            std.tasks.sleep(d) catch { std.tasks.Cancelled {} => return }
+                        }
+                    }
+                } else if err.is_retryable() {
+                    attempt += 1
+                    nonce += 1
+                    let d = compute_backoff(inf.cfg.reconnect_backoff, attempt, nonce)
+                    std.tasks.sleep(d) catch { std.tasks.Cancelled {} => return }
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+/// Closes `inf`, releasing its `Store<T>`, optional `RawCache`, and every attached `WorkQueue`.
+pub fn Informer.close<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    move inf: Informer<T>,
+) {
+    let Informer { cfg: _, cache, bindings, raw_cache } = move inf
+    Store.close(move cache)
+    match move raw_cache {
+        .Some(rc) => RawCache.close(move rc)
+        .None => {}
+    }
+    bindings.drain_with { move b =>
+        let QueueBinding { queue, predicate: _, target: _ } = move b
+        WorkQueue.close(move queue)
+    }
+}

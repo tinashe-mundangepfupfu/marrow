@@ -1,0 +1,4 @@
+namespace marrow.verify
+
+/// Returns the Marrow verification harness version.
+pub fn version() -> str { marrow.core.version() }

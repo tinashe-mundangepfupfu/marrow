@@ -1,0 +1,346 @@
+namespace marrow.cli
+
+@derive(std.Eq, std.Show, Copy)
+priv enum GenKind {
+    Manifests,
+    Crds,
+    Rbac,
+    Webhooks,
+}
+
+priv fn parse_gen_kind(raw: str) -> GenKind fails { CliError } {
+    let lower = ascii_lower(raw.trim())
+    if lower == "manifests" || lower == "all" {
+        return .Manifests
+    }
+    if lower == "crds" || lower == "crd" {
+        return .Crds
+    }
+    if lower == "rbac" {
+        return .Rbac
+    }
+    if lower == "webhooks" || lower == "webhook" {
+        return .Webhooks
+    }
+    fail cli_error(
+        "unknown manifest generation target '${raw}'",
+        "use one of: manifests, crds, rbac, webhooks",
+    )
+}
+
+priv fn gen_kind_includes_crds(k: GenKind) -> bool {
+    k == .Manifests || k == .Crds
+}
+
+priv fn gen_kind_includes_rbac(k: GenKind) -> bool {
+    k == .Manifests || k == .Rbac
+}
+
+priv fn gen_kind_includes_webhooks(k: GenKind) -> bool {
+    k == .Manifests || k == .Webhooks
+}
+
+@derive(std.Eq, std.Show)
+priv struct GeneratedFile {
+    priv rel_path: str,
+    priv content: str,
+}
+
+@derive(std.Eq, std.Show)
+priv struct GenReport {
+    priv written: Vec<str> = [],
+    priv unchanged: Vec<str> = [],
+    priv drifted: Vec<str> = [],
+    priv missing: Vec<str> = [],
+}
+
+priv fn gen_report_has_drift(r: GenReport) -> bool {
+    !r.drifted.is_empty() || !r.missing.is_empty()
+}
+
+priv fn gen_report_total_files(r: GenReport) -> u64 {
+    r.written.len() + r.unchanged.len() + r.drifted.len() + r.missing.len()
+}
+
+priv fn compare_str(a: str, b: str) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_api_entry(a: ApiEntry, b: ApiEntry) -> Ordering {
+    let g = compare_str(a.group, b.group)
+    if g != .Equal {
+        return g
+    }
+    let p = compare_str(a.plural, b.plural)
+    if p != .Equal {
+        return p
+    }
+    let v = compare_str(a.version, b.version)
+    if v != .Equal {
+        return v
+    }
+    compare_str(a.kind, b.kind)
+}
+
+priv fn compare_webhook_entry(a: WebhookEntry, b: WebhookEntry) -> Ordering {
+    let g = compare_str(a.group, b.group)
+    if g != .Equal {
+        return g
+    }
+    let p = compare_str(a.plural, b.plural)
+    if p != .Equal {
+        return p
+    }
+    let v = compare_str(a.version, b.version)
+    if v != .Equal {
+        return v
+    }
+    compare_str(a.kind, b.kind)
+}
+
+priv fn default_api_spec_schema() -> marrow.schema.Schema {
+    marrow.schema.Schema.object()
+        .req("replicas", marrow.schema.Schema.int32().min(0).max(1000).default_int(1).description("Desired replica count"))
+        .opt("suspend", marrow.schema.Schema.boolean().default_bool(false).description("Pause reconciliation when true"))
+}
+
+priv fn default_api_status_schema() -> marrow.schema.Schema {
+    marrow.schema.Schema.object()
+        .opt("observedGeneration", marrow.schema.Schema.int64().min(0))
+        .opt("conditions", marrow.schema.Schema.conditions_array())
+}
+
+priv fn build_crd_files(cfg: ProjectConfig) -> Vec<GeneratedFile> fails { CliError } {
+    let apis: Vec<ApiEntry> = cfg.apis.clone()
+    apis.sort_by { a, b => compare_api_entry(a, b) }
+
+    let files: Vec<GeneratedFile> = []
+    let i: u64 = 0
+    while i < apis.len() {
+        let first = apis[i]
+        let scope = if first.scope == "Cluster" {
+            marrow.schema.ResourceScope.Cluster
+        } else {
+            marrow.schema.ResourceScope.Namespaced
+        }
+        let crd = marrow.schema.CrdSpec.new(first.group, first.kind, first.plural)
+            .scope(scope)
+            .label("app.kubernetes.io/managed-by", "marrow")
+            .label("app.kubernetes.io/name", cfg.name)
+
+        let j: u64 = i
+        while j < apis.len() && apis[j].group == first.group && apis[j].plural == first.plural {
+            let entry = apis[j]
+            let is_storage = j == i
+            let ver = marrow.schema.CrdVersion.new(entry.version, default_api_spec_schema())
+                .storage(is_storage)
+                .status(default_api_status_schema())
+                .column("Ready", .String, ".status.conditions[?(@.type=='Ready')].status")
+                .column("Age", .Date, ".metadata.creationTimestamp")
+            crd = crd.version(move ver)
+            j += 1
+        }
+
+        let crd_name = crd.crd_name()
+        let yaml = crd.to_yaml() catch {
+            err => fail cli_error("failed to emit CRD '${crd_name}': ${err.message}", err.hint)
+        }
+        files.push(GeneratedFile {
+            rel_path: "crd/${crd_name}.yaml",
+            content: yaml,
+        })
+        i = j
+    }
+    files
+}
+
+priv fn build_rbac_files(cfg: ProjectConfig) -> Vec<GeneratedFile> fails { CliError } {
+    if cfg.apis.is_empty() {
+        return []
+    }
+    let apis: Vec<ApiEntry> = cfg.apis.clone()
+    apis.sort_by { a, b => compare_api_entry(a, b) }
+
+    let role = marrow.schema.ClusterRoleSpec.new("${cfg.name}-manager-role")
+        .label("app.kubernetes.io/managed-by", "marrow")
+        .label("app.kubernetes.io/name", cfg.name)
+
+    for i in 0..apis.len() {
+        let api = apis[i]
+        let gvr = marrow.core.Gvr.new(api.group, api.version, api.plural)
+        role = role
+            .rule(marrow.schema.PolicyRule.for_gvr(gvr, marrow.schema.Verb.read_write()))
+            .rule(marrow.schema.PolicyRule.for_status(gvr))
+            .rule(marrow.schema.PolicyRule.for_finalizers(gvr))
+    }
+
+    let yaml = role.to_yaml() catch {
+        err => fail cli_error("failed to emit RBAC ClusterRole: ${err.message}", err.hint)
+    }
+    [GeneratedFile {
+        rel_path: "rbac/role.yaml",
+        content: yaml,
+    }]
+}
+
+priv fn build_webhook_files(cfg: ProjectConfig) -> Vec<GeneratedFile> fails { CliError } {
+    if cfg.webhooks.is_empty() {
+        return []
+    }
+    let hooks: Vec<WebhookEntry> = cfg.webhooks.clone()
+    hooks.sort_by { a, b => compare_webhook_entry(a, b) }
+
+    let svc = marrow.core.NamespacedName.new("${cfg.name}-system", "${cfg.name}-webhook-service")
+    let vcfg = marrow.webhook.ValidatingConfigSpec.new("${cfg.name}-validating-webhook-configuration")
+        .label("app.kubernetes.io/managed-by", "marrow")
+        .label("app.kubernetes.io/name", cfg.name)
+    let mcfg = marrow.webhook.MutatingConfigSpec.new("${cfg.name}-mutating-webhook-configuration")
+        .label("app.kubernetes.io/managed-by", "marrow")
+        .label("app.kubernetes.io/name", cfg.name)
+
+    let has_validating: bool = false
+    let has_mutating: bool = false
+
+    for i in 0..hooks.len() {
+        let wh = hooks[i]
+        let lower_kind = ascii_lower(wh.kind)
+        let group_slug = dots_to_dashes(wh.group)
+        if wh.validating {
+            let rule = marrow.webhook.Rule.new([wh.group.clone()], [wh.version.clone()], [wh.plural.clone()], [.Create, .Update])
+            let ep = marrow.webhook.Endpoint.new(
+                "v${lower_kind}.${wh.group}",
+                "/validate-${group_slug}-${wh.version}-${lower_kind}",
+                svc,
+            ).rule(move rule)
+            vcfg = vcfg.webhook(move ep)
+            has_validating = true
+        }
+        if wh.defaulting {
+            let rule = marrow.webhook.Rule.new([wh.group.clone()], [wh.version.clone()], [wh.plural.clone()], [.Create, .Update])
+            let ep = marrow.webhook.Endpoint.new(
+                "m${lower_kind}.${wh.group}",
+                "/mutate-${group_slug}-${wh.version}-${lower_kind}",
+                svc,
+            ).rule(move rule)
+            mcfg = mcfg.webhook(move ep)
+            has_mutating = true
+        }
+    }
+
+    let files: Vec<GeneratedFile> = []
+    if has_validating {
+        let yaml = vcfg.to_yaml() catch {
+            err => fail cli_error("failed to emit ValidatingWebhookConfiguration: ${err}", "check webhook names and rules in marrow.json")
+        }
+        files.push(GeneratedFile {
+            rel_path: "webhook/validating.yaml",
+            content: yaml,
+        })
+    }
+    if has_mutating {
+        let yaml = mcfg.to_yaml() catch {
+            err => fail cli_error("failed to emit MutatingWebhookConfiguration: ${err}", "check webhook names and rules in marrow.json")
+        }
+        files.push(GeneratedFile {
+            rel_path: "webhook/mutating.yaml",
+            content: yaml,
+        })
+    }
+    files
+}
+
+priv fn render_manifests(cfg: ProjectConfig, kind: GenKind) -> Vec<GeneratedFile> fails { CliError } {
+    let files: Vec<GeneratedFile> = []
+    if gen_kind_includes_crds(kind) {
+        let crds = build_crd_files(cfg)?
+        for i in 0..crds.len() {
+            files.push(crds[i].clone())
+        }
+    }
+    if gen_kind_includes_rbac(kind) {
+        let rbac = build_rbac_files(cfg)?
+        for i in 0..rbac.len() {
+            files.push(rbac[i].clone())
+        }
+    }
+    if gen_kind_includes_webhooks(kind) {
+        let whs = build_webhook_files(cfg)?
+        for i in 0..whs.len() {
+            files.push(whs[i].clone())
+        }
+    }
+    files
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    (try std.path.parent(path)).ok()
+}
+
+priv fn generate_or_check_manifests(
+    dir: str,
+    out_dir: str,
+    kind: GenKind,
+    check_only: bool,
+) -> GenReport needs { std.sys.Fs } fails { CliError } {
+    let cfg = load_project(dir)?
+    let files = render_manifests(cfg, kind)?
+    let out_root = if out_dir.starts_with("/") {
+        out_dir.clone()
+    } else {
+        join_path(dir, out_dir)
+    }
+
+    let report = GenReport {}
+
+    for i in 0..files.len() {
+        let f = files[i]
+        let target = join_path(out_root, f.rel_path)
+        let exists = std.sys.Fs.exists(target) catch {
+            err => fail cli_error("cannot inspect '${target}': ${err.kind.message()}", "check directory permissions")
+        }
+        if check_only {
+            if !exists {
+                report.missing.push(target)
+                continue
+            }
+            let current = std.sys.Fs.read_text(target) catch {
+                std.sys.IoError { kind: io_kind, .. } => fail cli_error("failed to read '${target}': ${io_kind.message()}", "check file permissions")
+                std.Malformed { .. } => {
+                    report.drifted.push(target)
+                    continue
+                }
+            }
+            if current == f.content {
+                report.unchanged.push(target)
+            } else {
+                report.drifted.push(target)
+            }
+        } else {
+            if exists {
+                let current_same = try {
+                    let current = std.sys.Fs.read_text(target)?
+                    current == f.content
+                } catch {
+                    std.sys.IoError { .. } => false
+                    std.Malformed { .. } => false
+                }
+                if current_same {
+                    report.unchanged.push(target)
+                    continue
+                }
+            }
+            if parent_dir_of(target) is .Some(parent) {
+                ensure_dir(parent)?
+            }
+            write_scaffold_file(target, f.content)?
+            report.written.push(target)
+        }
+    }
+    report
+}

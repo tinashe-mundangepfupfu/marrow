@@ -1,0 +1,10 @@
+Package {
+    name: "marrow_verify"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_kube", caps: [] }
+        Dep { name: "marrow_ctrl", caps: [] }
+        Dep { name: "verify", source: .Blood }
+    ]
+}
