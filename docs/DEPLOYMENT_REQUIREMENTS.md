@@ -24,3 +24,10 @@ P0 items gate the release. Mark a row passed only with command results or a work
 ## Release boundary
 
 Use a disposable cluster and local images for development. Keep credentials, cluster state and personal paths out of version control. Publishing packages, creating tags and announcing releases are separate release actions. Keep the framework's pre-alpha and TLS limitations visible. Report blockers explicitly and avoid claims of production readiness.
+
+## Candidate evidence
+
+- DEP-01 through DEP-05 passed locally. A clean checkout ran `blood pkg fetch`, `make bundle helm IMG=marrow-cronjob:dev` and the manifest drift check. Kustomize 5.8.1 rendered the local overlay. Helm 4.3.3 linted, rendered and packaged the chart.
+- DEP-06 passed on Linux ARM64 with kind 0.33.0 and Kubernetes 1.37.0. Image ID `sha256:c6234c6d028640f190664ad0edac073a60c762eec471fc0b156ad8ff931d7371` ran as 65532. Installer Job `tick-1798484760` and Helm Job `tick-1798484820` completed with matching owner UIDs and success timestamps. Both tests checked probes, metrics, access, validation and retained resources. Helm revision 2 applied the CPU override.
+- DEP-07 and DEP-08 require a protected tag for registry and signing validation. The offline release rehearsal used simulated registry and signing commands with real Helm and Kustomize rendering. Verify anonymous pulls before publishing the release.
+- DEP-09 passed the fresh Widget project test. DEP-10 examples are provided for review pending the published OCI chart.

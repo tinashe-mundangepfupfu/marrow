@@ -4,7 +4,7 @@
 
 **Build Kubernetes operators in [Blood](https://github.com/anomalyco/blood). Test their behavior before they touch a cluster.**
 
-[Quickstart](#quickstart) · [Verification](#verify-a-reconciler) · [Live operator](#run-the-cronjob-manager) · [Benchmarks](#benchmarks) · [Packages](#packages) · [Docs](#documentation)
+[Quickstart](#quickstart) · [Verification](#verify-a-reconciler) · [Live operator](#run-the-cronjob-manager) · [Deploy](#deploy-to-kind) · [Benchmarks](#benchmarks) · [Packages](#packages) · [Docs](#documentation)
 
 </div>
 
@@ -116,6 +116,19 @@ blood build examples.cronjob.manager.main -o /tmp/marrow-cronjob-manager
 The manager defaults to `BloodHttp`. The `--ffi-tls` flag selects libcurl and requires HTTPS. Omit `--server` to retain kubeconfig credentials and CA settings. The manager requests 60-second watches. Idle reads yield every second so the informer can check cancellation without reopening a watch. The native driver times out after 90 seconds without data.
 
 Active CronJobs requeue at their next scheduled UTC tick. Suspended CronJobs wait for changes. Periodic resync is off by default. Use `--resync-secs 2` to opt into the previous two-second resync. The metrics endpoint exposes reconcile and API duration histograms, memory, threads, open descriptors and cumulative process CPU seconds.
+
+## Deploy to kind
+
+With the [build prerequisites](#prerequisites), Docker, kind, kubectl, Helm and GNU Make installed, run the reference operator in disposable clusters.
+
+```sh
+blood pkg fetch
+make test-e2e IMG=marrow-cronjob:dev
+```
+
+This builds the Linux image, loads it directly into kind and checks both the Kustomize installer and the Helm chart. Each test waits for a real scheduled Job, checks permissions and probes, then deletes its own cluster. No registry login is needed.
+
+[Deploy to an existing cluster](docs/DEPLOYMENT.md) · [Helm values](charts/marrow-cronjob) · [Package your own controller](docs/SCAFFOLD_DEPLOYMENT.md)
 
 ## Benchmarks
 
