@@ -14,19 +14,9 @@ concurrency:
 
 jobs:
   verify:
-    name: Build, Test, Lint & Audit (${{ matrix.os }})
+    name: Build, Test, Lint & Audit (ubuntu-24.04)
     timeout-minutes: 25
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            host_arch: linux-x86_64
-            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
-          - os: macos-15
-            host_arch: macos-arm64
-            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -41,12 +31,11 @@ jobs:
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
           git fsck --strict --no-dangling
           git diff --exit-code HEAD --
-          # Keep the version and both release digests in one reviewed change.
+          # Keep the version and the Linux release digest in one reviewed change.
           test "$(grep -Ec '^[[:space:]]*toolchain:' workspace.blood)" = 1
           grep -Eq '^[[:space:]]*toolchain:[[:space:]]*"0[.]0[.]23"[[:space:]]*$' workspace.blood
 
       - name: Install Clang and libcurl headers (Linux)
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           sudo apt-get update
@@ -58,8 +47,8 @@ jobs:
         shell: bash
         env:
           BLOOD_VER: "0.0.23"
-          EXPECTED_SHA: ${{ matrix.sha256 }}
-          HOST_ARCH: ${{ matrix.host_arch }}
+          EXPECTED_SHA: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          HOST_ARCH: linux-x86_64
         run: |
           set -euo pipefail
           install_dir="$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")"

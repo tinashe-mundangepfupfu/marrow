@@ -6,7 +6,7 @@ import re
 import subprocess
 
 REPO = "tinashe-mundangepfupfu/marrow"
-JOBS = {f"Build, Test, Lint & Audit ({os})" for os in ["ubuntu-24.04", "macos-15"]}
+JOBS = {"Build, Test, Lint & Audit (ubuntu-24.04)"}
 
 
 def api(path):

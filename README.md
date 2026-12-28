@@ -121,6 +121,10 @@ Active CronJobs requeue at their next scheduled UTC tick. Suspended CronJobs wai
 
 The [v0.2 benchmark](docs/benchmark-report-v0.2.html) ran 50 CronJobs on a local `kind` cluster. Marrow and Go passed all nine functional checks over direct mTLS. Marrow used less memory in steady state, while Go brought the 50 CronJobs to Ready sooner.
 
+![Animated benchmark comparing Marrow and Go memory and readiness, then Marrow v0.1 and v0.2 API requests and idle reconciles](docs/assets/marrow-benchmarks.gif)
+
+Individual charts · [Marrow vs Go](docs/assets/marrow-vs-go.gif) · [API requests and idle reconciles](docs/assets/marrow-api.gif)
+
 | Measurement | Marrow v0.2 | Go | Marrow v0.1 |
 |:--|--:|--:|--:|
 | Steady memory | **14.95 MiB** | 48.58 MiB | 8.25 MiB |
