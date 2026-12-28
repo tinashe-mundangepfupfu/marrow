@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Test the locally built, explicitly tagged Linux image without a registry.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "${GITHUB_WORKSPACE:-$(dirname "$0")/..}"
 export IMG=${IMG:-ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.3.0}
 case ${1:-both} in
     both) scripts/e2e-kind.sh installer; exec scripts/e2e-kind.sh helm ;;
@@ -121,9 +121,13 @@ if [[ $1 == installer ]]; then
 else
     echo 'Testing Helm in an alternate namespace'
     ns=marrow-helm
-    helm lint "$chart"
-    helm package "$chart" --destination "$tmp"
-    package=("$tmp"/*.tgz)
+    if [[ -n ${RELEASE_CHART:-} ]]; then
+        package=("$RELEASE_CHART")
+    else
+        helm lint "$chart"
+        helm package "$chart" --destination "$tmp"
+        package=("$tmp"/*.tgz)
+    fi
     opts=(--namespace "$ns" --set-string "image.repository=${IMG%:*}" --set-string "image.tag=${IMG##*:}" --set image.pullPolicy=IfNotPresent --wait --timeout 3m)
     helm template "$name" "${package[0]}" --namespace "$ns" > "$tmp/rendered.yaml"
     helm install "$name" "${package[0]}" "${opts[@]}" --create-namespace
