@@ -48,11 +48,11 @@ Remove custom resources while their manager can still process finalizers. Undepl
 
 The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main and passing CI. Follow [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. The CI job needs package write permission, a signing OIDC token and release write permission only for publication.
 
-The workflow publishes AMD64 and ARM64 images with provenance and SBOM, pushes an OCI Helm chart, signs both digests with Cosign and stages a draft release. Before announcing it, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
+The workflow publishes Linux AMD64 images with provenance and SBOM, pushes an OCI Helm chart, signs both digests with Cosign and stages a draft release. ARM64 is only for local builds. The release job pulls the signed chart and AMD64 image back from GHCR and tests them in kind before drafting. Before announcing it, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.3.0 \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
 sha256sum -c SHA256SUMS
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
@@ -60,3 +60,5 @@ helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/chart
 ```
 
 Choose one deployment owner. [Flux](../config/gitops/flux.yaml) uses an OCIRepository and HelmRelease. [Argo CD](../config/gitops/argocd.yaml) requires the GHCR chart repository configured for Helm OCI, an existing CRD installed separately with `make install`, and a manual sync. Both examples pin the chart version. Review CRD changes separately on upgrade.
+
+The v0.3.0 recovery run uses the protected main workflow identity above and checks out the original tagged source at `ce06ff6`. Normal tag pushes use `refs/tags/vX.Y.Z` in the identity. Manual dispatch is reserved for v0.3.0 recovery.
