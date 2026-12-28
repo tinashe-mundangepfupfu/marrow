@@ -4,7 +4,7 @@
 
 **Build Kubernetes operators in [Blood](https://github.com/anomalyco/blood). Test their behavior before they touch a cluster.**
 
-[Quickstart](#quickstart) · [Verification](#verify-a-reconciler) · [Live operator](#run-the-cronjob-manager) · [Deploy](#deploy-to-kind) · [Benchmarks](#benchmarks) · [Packages](#packages) · [Docs](#documentation)
+[Install](#install-the-cronjob-operator) · [Quickstart](#quickstart) · [Verification](#verify-a-reconciler) · [Live operator](#run-the-cronjob-manager) · [Deploy](#deploy-to-kind) · [Benchmarks](#benchmarks) · [Packages](#packages) · [Docs](#documentation)
 
 </div>
 
@@ -12,6 +12,36 @@ Marrow lets you run the same reconciler against an in-memory Kubernetes API and 
 
 > [!WARNING]
 > Marrow is pre-alpha and targets Blood `0.0.23`. Blood’s built-in TLS is unaudited. Keep `BloodHttp` for development. The optional libcurl driver supports outbound mTLS. It does not handle inbound webhook TLS. [Read the transport limitations](docs/REQUIREMENTS.md#63-blood-pre-10-debt-register).
+
+## Install the CronJob operator
+
+[Marrow v0.3.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.3.0) runs on **Linux AMD64** nodes. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
+
+Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
+
+### Helm
+
+```sh
+helm upgrade --install marrow-cronjob \
+  oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
+  --version 0.3.0 \
+  --namespace marrow-system --create-namespace \
+  --wait --timeout 3m
+```
+
+### kubectl
+
+```sh
+kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.3.0/install.yaml
+```
+
+### Verify the installation
+
+```sh
+kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
+```
+
+[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.3.0/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
 
 ## Quickstart
 
