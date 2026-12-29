@@ -138,15 +138,45 @@ pub struct Port {
 '''
 
 
+SCHEMAS = '''namespace marrow.k8s
+
+/// The schema of a type as OpenAPI text. `$ref` holds the name of another type.
+priv fn schema_text(name: str) -> str {
+    match name {
+        "Widget" => r##"{"type":"object","required":["spec"],"properties":{
+"apiVersion":{"type":"string"},
+"kind":{"type":"string"},
+"spec":{"$ref":"WidgetSpec"},
+"metadata":{"$ref":"ObjectMeta"}}}"##
+        "WidgetSpec" => r##"{"type":"object","required":["type"],"properties":{
+"type":{"type":"string"},
+"clusterIPs":{"type":"array","x-kubernetes-list-type":"set","items":{"type":"string"}},
+"ports":{"type":"array","x-kubernetes-list-type":"map","x-kubernetes-list-map-keys":["port","protocol"],"items":{"$ref":"Port"}},
+"data":{"type":"object","additionalProperties":{"type":"string","format":"byte"}}}}"##
+        "Port" => r##"{"type":"object","required":["port"],"properties":{
+"port":{"type":"integer","format":"int32"},
+"big":{"type":"integer","format":"int64"},
+"on":{"type":"boolean","default":true}}}"##
+        _ => ""
+    }
+}
+
+impl marrow.schema.TypeSchema for Widget { fn json_schema() -> std.json.Value { resolve_type("Widget") } }
+impl marrow.schema.TypeSchema for WidgetSpec { fn json_schema() -> std.json.Value { resolve_type("WidgetSpec") } }
+impl marrow.schema.TypeSchema for Port { fn json_schema() -> std.json.Value { resolve_type("Port") } }
+'''
+
+
 class K8sTypesTest(unittest.TestCase):
     def generate(self, source):
         return tool["generate"](*tool["merge"]([source]), ["apps.v1.Widget"])
 
     def test_generated_text(self):
         files = self.generate(document())
-        self.assertEqual({"apps_v1.blood", "core_v1.blood", "generated_tests.blood"}, set(files))
+        self.assertEqual({"apps_v1.blood", "core_v1.blood", "generated_tests.blood", "type_schemas.blood"}, set(files))
         self.assertEqual(tool["HEADER"] + APPS, files["apps_v1.blood"])
         self.assertEqual(tool["HEADER"] + CORE, files["core_v1.blood"])
+        self.assertEqual(tool["HEADER"] + SCHEMAS, files["type_schemas.blood"])
         self.assertIn('{"port":2147483647,"big":9223372036854775807,"on":true}', files["generated_tests.blood"])
 
     def test_refuses_what_it_cannot_translate(self):
@@ -160,6 +190,15 @@ class K8sTypesTest(unittest.TestCase):
             change(source["components"]["schemas"])
             with self.assertRaisesRegex(SystemExit, message):
                 self.generate(source)
+
+    def test_defaults_of_optional_fields_only(self):
+        source = document()
+        properties = source["components"]["schemas"][PORT]["properties"]
+        properties["port"]["default"] = 0
+        properties["big"]["default"] = 0
+        text = self.generate(source)["type_schemas.blood"]
+        self.assertIn('"port":{"type":"integer","format":"int32"}', text)
+        self.assertIn('"big":{"type":"integer","format":"int64","default":0}', text)
 
     def test_field_names(self):
         for wire, blood in (("clusterIPs", "cluster_ips"), ("imageID", "image_id"), ("runAsUser", "run_as_user"),
@@ -200,7 +239,7 @@ class K8sTypesTest(unittest.TestCase):
                 run("--check")
             run()
             run("--check")
-            self.assertEqual({"apps_v1.blood", "core_v1.blood", "generated_tests.blood", "ours.blood"},
+            self.assertEqual({"apps_v1.blood", "core_v1.blood", "generated_tests.blood", "ours.blood", "type_schemas.blood"},
                              {path.name for path in package.iterdir()})
 
 

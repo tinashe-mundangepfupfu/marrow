@@ -1,0 +1,257 @@
+namespace marrow.schema
+
+/// The rules of `apiextensions.k8s.io/v1` for one node of a schema, beyond bounds and names. They
+/// follow `ValidateStructural` and `ValidateCustomResourceDefinitionOpenAPISchema` of Kubernetes.
+priv fn check_structural(s: Schema, path: str, has_old: bool) fails { Error } {
+    let kind = s.schema_type
+    if kind == .Any && !s.int_or_string && !s.preserve_unknown_fields {
+        fail Error.new(path, "a CRD schema needs a type here", "set a type, or use Schema.any() for any JSON")
+    }
+    if s.int_or_string && (s.preserve_unknown_fields || s.embedded_resource) {
+        fail Error.new(
+            path,
+            "int-or-string cannot also keep unknown fields or embed a resource",
+            "use Schema.int_or_string() alone",
+        )
+    }
+    check_embedded(s, path)?
+    if !s.properties.is_empty() && s.additional_properties.is_some() {
+        fail Error.new(
+            path,
+            "an object has either properties or additionalProperties, not both",
+            "use .req() and .opt() for fixed fields, or Schema.map_values(..) for a map",
+        )
+    }
+    if s.unique_items {
+        fail Error.new("${path}.uniqueItems", "a CRD cannot contain uniqueItems", "use .list_type(.Set)")
+    }
+    check_keywords(s, path)?
+    check_list_type(s, path)?
+    check_cel_rules(s, path, has_old)?
+}
+
+priv fn check_embedded(s: Schema, path: str) fails { Error } {
+    if !s.embedded_resource { return }
+    if s.schema_type != .Object || s.additional_properties.is_some() {
+        fail Error.new(path, "an embedded resource must be an object with fixed fields", "use Schema.embedded_resource()")
+    }
+    if s.properties.is_empty() && !s.preserve_unknown_fields {
+        fail Error.new(
+            path,
+            "an embedded resource without properties loses all its fields",
+            "add .preserve_unknown_fields()",
+        )
+    }
+}
+
+/// The API server ignores a keyword on the wrong type, so a bound set by mistake would do nothing.
+priv fn check_keywords(s: Schema, path: str) fails { Error } {
+    let kind = s.schema_type
+    let numeric = s.minimum.is_some() || s.maximum.is_some() || s.exclusive_minimum || s.exclusive_maximum
+    let text = s.min_length.is_some() || s.max_length.is_some() || !s.pattern.is_empty()
+    let list = s.min_items.is_some() || s.max_items.is_some() || s.items.is_some() || s.list_type.is_some()
+        || !s.list_map_keys.is_empty()
+    let object = s.min_properties.is_some() || s.max_properties.is_some() || !s.properties.is_empty()
+        || s.additional_properties.is_some() || s.map_type.is_some()
+    let wrong = if numeric && kind != .Integer && kind != .Number {
+        "a minimum or maximum needs an integer or a number"
+    } else if text && kind != .String && !s.int_or_string {
+        "a length or pattern needs a string"
+    } else if list && kind != .Array {
+        "item bounds and list types need an array"
+    } else if object && kind != .Object {
+        "properties and map types need an object"
+    } else {
+        return
+    }
+    let found = if s.int_or_string { "int-or-string" } else if kind == .Any { "any type" } else { kind.as_str() }
+    fail Error.new(path, "${wrong}, but this is ${found}", "remove it, or set it on the node that it is meant for")
+}
+
+priv fn check_list_type(s: Schema, path: str) fails { Error } {
+    if !s.list_map_keys.is_empty() && s.list_type != .Some(.Map) {
+        fail Error.new("${path}.x-kubernetes-list-map-keys", "keys need the list type 'map'", "add .list_type(.Map)")
+    }
+    let .Some(list_type) = s.list_type else { return }
+    if list_type == .Atomic { return }
+    let .Some(items) = s.items else { return }
+    let item = items.view()
+    if item.nullable {
+        fail Error.new("${path}[]", "items of a ${list_type.as_str()} list cannot be nullable", "remove .nullable()")
+    }
+    if list_type == .Set {
+        let atomic = match item.schema_type {
+            .Object => item.map_type == .Some(.Atomic)
+            .Array => item.list_type.is_none() || item.list_type == .Some(.Atomic)
+            _ => true
+        }
+        if !atomic {
+            fail Error.new(
+                "${path}[]",
+                "items of a set list are compared as a whole, so they must be scalar or atomic",
+                "add .map_type(.Atomic) to an object, or use .list_type(.Map) with keys",
+            )
+        }
+        return
+    }
+    if item.schema_type != .Object {
+        fail Error.new("${path}[]", "items of a map list must be objects", "use .list_type(.Set) for scalar items")
+    }
+    let seen: Vec<str> = []
+    for i in 0..s.list_map_keys.len() {
+        let key = s.list_map_keys[i]
+        let at = "${path}.x-kubernetes-list-map-keys[${i}]"
+        if seen.contains(key) {
+            fail Error.new(at, "key '${key}' is there twice", "name each key once")
+        }
+        seen.push(key.clone())
+        let .Some(found) = property_index(item, key) else {
+            fail Error.new(at, "the items have no property '${key}'", "use a property name, as it is in the JSON")
+        }
+        let prop = item.properties[found]
+        if prop.schema.schema_type == .Object || prop.schema.schema_type == .Array || prop.schema.nullable {
+            fail Error.new(at, "the key '${key}' must be a scalar that is never null", "use another property as key")
+        }
+        if !prop.required && prop.schema.default_json.is_none() {
+            fail Error.new(
+                at,
+                "the key '${key}' is optional and has no default, so an item could be without it",
+                "make it required or give it a default",
+            )
+        }
+    }
+}
+
+priv fn property_index(s: Schema, name: str) -> Option<u64> {
+    s.properties.find_index { p => p.name == name }
+}
+
+priv fn check_cel_rules(s: Schema, path: str, has_old: bool) fails { Error } {
+    for i in 0..s.validations.len() {
+        let r = s.validations[i]
+        let at = "${path}.x-kubernetes-validations[${i}]"
+        if r.message.contains("\n") || (r.rule.contains("\n") && r.message.is_empty()) {
+            fail Error.new("${at}.message", "a rule needs a message of one line", "shorten the message to one line")
+        }
+        if !r.reason.is_empty() && !CEL_REASONS.contains(r.reason) {
+            fail Error.new("${at}.reason", "unknown reason '${r.reason}'", "use one of ${CEL_REASONS}")
+        }
+        let uses_old = r.rule.contains("oldSelf")
+        if r.optional_old_self.is_some() && !uses_old {
+            fail Error.new("${at}.optionalOldSelf", "the rule does not use oldSelf", "remove optional_old_self")
+        }
+        if uses_old && !has_old {
+            fail Error.new(
+                "${at}.rule",
+                "oldSelf is not available inside a list or an object that is replaced as a whole",
+                "move the rule to the list itself, or use .list_type(.Map) with keys on every list above it",
+            )
+        }
+    }
+}
+
+priv const CEL_REASONS: str = "FieldValueInvalid, FieldValueForbidden, FieldValueRequired, FieldValueDuplicate"
+
+/// Checks that the API server would accept `raw` as the default of `s`.
+priv fn check_default(s: Schema, raw: str, path: str) fails { Error } {
+    let value = std.json.Value.parse(raw) catch {
+        err => fail Error.new(path, "invalid JSON value: ${err.format()}", "use default_str, default_int or default_bool")
+    }
+    if misfit(s, value) is .Some(why) {
+        fail Error.new("${path}${why.path}", why.message, "change the default, or the rule that it breaks")
+    }
+}
+
+/// The first reason why `value` does not satisfy `s`, with the path below it. It knows no patterns
+/// and no CEL rules.
+priv fn misfit(s: Schema, value: std.json.Value) -> Option<Error> {
+    if value.is_null() {
+        return if s.nullable || s.schema_type == .Any && !s.int_or_string { .None } else { misfit_of("null is not allowed") }
+    }
+    if !s.enum_json.is_empty() {
+        let text = value.encode()
+        let allowed = false
+        for i in 0..s.enum_json.len() {
+            let option = std.json.Value.parse(s.enum_json[i]) ?? std.json.Value.Null
+            allowed = allowed || option.encode() == text
+        }
+        if !allowed { return misfit_of("${text} is not one of the enum values") }
+    }
+    if s.int_or_string {
+        return if value.is_str() || value.as_i64().is_some() { .None } else { misfit_of("it is no integer or string") }
+    }
+    match s.schema_type {
+        .Any => .None
+        .Boolean => if value.is_bool() { .None } else { misfit_of("it is no boolean") }
+        .Integer | .Number => misfit_number(s, value)
+        .String => {
+            let .Some(text) = value.as_str() else { return misfit_of("it is no string") }
+            misfit_count(std.text.char_count(text), s.min_length, s.max_length, "characters")
+        }
+        .Array => {
+            if !value.is_array() { return misfit_of("it is no array") }
+            if s.items is .Some(items) {
+                for i in 0..value.len() {
+                    if value.at_view(i) is .Some(entry) {
+                        if misfit(items.view(), entry) is .Some(why) { return misfit_below("[${i}]", why) }
+                    }
+                }
+            }
+            misfit_count(value.len(), s.min_items, s.max_items, "items")
+        }
+        .Object => misfit_object(s, value)
+    }
+}
+
+priv fn misfit_of(message: str) -> Option<Error> {
+    .Some(Error.new("", message, ""))
+}
+
+priv fn misfit_below(step: str, why: Error) -> Option<Error> {
+    .Some(Error.new("${step}${why.path}", why.message, ""))
+}
+
+priv fn misfit_count(count: u64, lo: Option<u64>, hi: Option<u64>, what: str) -> Option<Error> {
+    if count < (lo ?? 0) { return misfit_of("it has ${count} ${what}, and the minimum is ${lo ?? 0}") }
+    if hi is .Some(most) {
+        if count > most { return misfit_of("it has ${count} ${what}, and the maximum is ${most}") }
+    }
+    .None
+}
+
+priv fn misfit_number(s: Schema, value: std.json.Value) -> Option<Error> {
+    if s.schema_type == .Integer && value.as_i64().is_none() { return misfit_of("it is no integer") }
+    let .Some(number) = value.as_f64() else { return misfit_of("it is no number") }
+    if s.minimum is .Some(lo) {
+        if number < lo.to_f64() || (s.exclusive_minimum && number == lo.to_f64()) {
+            return misfit_of("${value.encode()} is below the minimum ${lo}")
+        }
+    }
+    if s.maximum is .Some(hi) {
+        if number > hi.to_f64() || (s.exclusive_maximum && number == hi.to_f64()) {
+            return misfit_of("${value.encode()} is above the maximum ${hi}")
+        }
+    }
+    .None
+}
+
+priv fn misfit_object(s: Schema, value: std.json.Value) -> Option<Error> {
+    let .Object { keys, values } = value else { return misfit_of("it is no object") }
+    for i in 0..s.properties.len() {
+        let p = s.properties[i]
+        // The API server fills in nested defaults before it validates.
+        if p.required && p.schema.default_json.is_none() && value.get_view(p.name).is_none() {
+            return misfit_of("the required field '${p.name}' is missing")
+        }
+    }
+    for i in 0..keys.len() {
+        if s.additional_properties is .Some(entry) {
+            if misfit(entry.view(), values[i]) is .Some(why) { return misfit_below(".${keys[i]}", why) }
+        } else if property_index(s, keys[i]) is .Some(at) {
+            if misfit(s.properties[at].schema, values[i]) is .Some(why) { return misfit_below(".${keys[i]}", why) }
+        } else if !s.preserve_unknown_fields {
+            return misfit_of("the schema has no property '${keys[i]}'")
+        }
+    }
+    misfit_count(keys.len(), s.min_properties, s.max_properties, "entries")
+}

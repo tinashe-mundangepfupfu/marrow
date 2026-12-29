@@ -74,10 +74,11 @@ pub fn handle_validating(review_json: str) -> str fails { marrow.webhook.Error }
                 "failed to decode CronJob: ${err.format()}",
             )
         }
-        let parsed = try marrow.cron.Schedule.parse(obj.spec.schedule)
+        let expression: str = obj.spec.schedule.clone()
+        let parsed = try marrow.cron.Schedule.parse(expression)
         if parsed is .Err(sched_err) {
             return marrow.webhook.ValidationDecision.invalid(
-                "$.spec.schedule: invalid cron expression '${obj.spec.schedule}' (${std.text.show(sched_err)})",
+                "$.spec.schedule: invalid cron expression '${expression}' (${std.text.show(sched_err)})",
             )
         }
 

@@ -1,0 +1,57 @@
+namespace marrow.k8s
+
+/// The schema of the generated type `name`, with the schemas of the types in it. Without
+/// descriptions a PodSpec has about 50 kB of JSON; with them it has more than 320 kB, and
+/// `kubectl apply` refuses more than 256 kB.
+priv fn resolve_type(name: str) -> std.json.Value {
+    match name {
+        "ObjectMeta" => marrow.schema.TypeSchema.json_schema<marrow.core.ObjectMeta>()
+        "IntOrString" => marrow.schema.TypeSchema.json_schema<IntOrString>()
+        "Quantity" => marrow.schema.TypeSchema.json_schema<Quantity>()
+        "Time" | "MicroTime" => marrow.schema.json_node(r#"{"type":"string","format":"date-time"}"#)
+        _ => resolve_references(marrow.schema.json_node(schema_text(name)))
+    }
+}
+
+/// Replaces every `$ref` with the schema that it names. What stands beside it, such as a list type,
+/// stays. None of these types contains itself.
+priv fn resolve_references(node: std.json.Value) -> std.json.Value {
+    match node {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if keys[i] == "$$ref" {
+                    if resolve_type(values[i].as_str() ?? "") is .Object { keys: inner, values: nodes } {
+                        for k in 0..inner.len() { out.push(inner[k], nodes[k]) }
+                    }
+                } else {
+                    out.push(keys[i], resolve_references(values[i]))
+                }
+            }
+            std.json.ObjectBuilder.finish(move out)
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() { out.push(resolve_references(items[i])) }
+            .List { items: move out }
+        }
+        _ => node.clone()
+    }
+}
+
+impl marrow.schema.TypeSchema for IntOrString {
+    fn json_schema() -> std.json.Value { marrow.schema.json_node(r#"{"x-kubernetes-int-or-string":true}"#) }
+}
+
+/// The pattern is the one that controller-gen writes for a `resource.Quantity`.
+impl marrow.schema.TypeSchema for Quantity {
+    fn json_schema() -> std.json.Value {
+        marrow.schema.json_node(r#"{"x-kubernetes-int-or-string":true,"pattern":"^(\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))))?$"}"#)
+    }
+}
+
+impl marrow.schema.TypeSchema for ResourceList {
+    fn json_schema() -> std.json.Value {
+        resolve_references(marrow.schema.json_node(r#"{"type":"object","additionalProperties":{"$ref":"Quantity"}}"#))
+    }
+}

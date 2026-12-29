@@ -1,210 +1,5 @@
 namespace marrow.schema
 
-/// Description text that carries a field's `@std.Json(alias: ..)` name to `check_type`.
-priv const ALIAS_NOTE: str = "alias:"
-
-/// The JSON that a type reads and writes, for [[marrow.schema.check_type]].
-///
-/// Derive it beside `std.Json` on the type and on every struct and enum it contains. It follows the
-/// `@std.Json(..)` attributes. A type with a handwritten `std.Json` needs a handwritten
-/// `json_schema` too.
-@deriver(
-    marrow.schema.derive_type_schema,
-    attr_owner: std.Json,
-    uses: [
-        std.json.Value,
-        std.json.Number,
-        std.json.Bad,
-        std.json.Value.parse,
-    ],
-)
-pub trait TypeSchema {
-    /// Returns the JSON Schema of `Self`.
-    fn json_schema() -> std.json.Value
-}
-
-/// Deriver for `@derive(marrow.schema.TypeSchema)`. It is Blood's own JSON Schema deriver, with each
-/// doc comment replaced by the field's alias, which that deriver leaves out.
-@budget(max_steps: 20_000_000)
-pub fn derive_type_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
-    let noted = s.clone()
-    for i in 0..noted.defs.len() {
-        noted.defs[i].doc = ""
-        match s.defs[i].shape {
-            .Struct { linear, fields } => {
-                noted.defs[i].shape = .Struct { linear: linear, fields: note_aliases(fields)? }
-            }
-            .Enum { linear, variants } => {
-                let next = variants.clone()
-                for v in 0..next.len() {
-                    next[v].doc = ""
-                    next[v].fields = note_aliases(variants[v].fields)?
-                }
-                noted.defs[i].shape = .Enum { linear: linear, variants: move next }
-            }
-            _ => {}
-        }
-    }
-    std.meta.derive_json_schema(noted)?
-}
-
-priv fn note_aliases(fields: Vec<std.meta.Field>) -> Vec<std.meta.Field> fails { std.meta.Refused } {
-    let out = fields.clone()
-    for i in 0..out.len() {
-        let alias = std.meta.attr_str(out[i].attrs, "alias", "")?
-        out[i].doc = if alias.is_empty() { "" } else { "${ALIAS_NOTE}${alias}" }
-    }
-    out
-}
-
-impl TypeSchema for bool { fn json_schema() -> std.json.Value { kind_node("boolean") } }
-impl TypeSchema for str { fn json_schema() -> std.json.Value { kind_node("string") } }
-impl TypeSchema for f32 { fn json_schema() -> std.json.Value { kind_node("number") } }
-impl TypeSchema for f64 { fn json_schema() -> std.json.Value { kind_node("number") } }
-impl TypeSchema for u8 { fn json_schema() -> std.json.Value { kind_node("integer") } }
-impl TypeSchema for u16 { fn json_schema() -> std.json.Value { kind_node("integer") } }
-impl TypeSchema for u32 { fn json_schema() -> std.json.Value { kind_node("integer") } }
-impl TypeSchema for u64 { fn json_schema() -> std.json.Value { kind_node("integer") } }
-impl TypeSchema for i8 { fn json_schema() -> std.json.Value { kind_node("integer") } }
-impl TypeSchema for i16 { fn json_schema() -> std.json.Value { kind_node("integer") } }
-impl TypeSchema for i32 { fn json_schema() -> std.json.Value { kind_node("integer") } }
-impl TypeSchema for i64 { fn json_schema() -> std.json.Value { kind_node("integer") } }
-impl TypeSchema for std.json.Number { fn json_schema() -> std.json.Value { kind_node("number") } }
-impl TypeSchema for std.json.Value { fn json_schema() -> std.json.Value { object_node([], []) } }
-
-/// `null` is left out, because whether a schema is nullable is not compared.
-impl<T: TypeSchema> TypeSchema for Option<T> {
-    fn json_schema() -> std.json.Value { TypeSchema.json_schema<T>() }
-}
-
-impl<T: TypeSchema> TypeSchema for Vec<T> {
-    fn json_schema() -> std.json.Value {
-        object_node(["type", "items"], [text_node("array"), TypeSchema.json_schema<T>()])
-    }
-}
-
-impl<T: TypeSchema> TypeSchema for Map<str, T> {
-    fn json_schema() -> std.json.Value { map_node(TypeSchema.json_schema<T>()) }
-}
-
-// These types belong to another package, so an operator cannot write the impls itself.
-
-impl TypeSchema for marrow.core.StringMap {
-    fn json_schema() -> std.json.Value { map_node(kind_node("string")) }
-}
-
-impl TypeSchema for marrow.core.ConditionStatus {
-    fn json_schema() -> std.json.Value {
-        let values: buf<std.json.Value> = std.buf.new()
-        for name in ["True", "False", "Unknown"] {
-            values.push(text_node(name))
-        }
-        object_node(["type", "enum"], [text_node("string"), .List { items: move values }])
-    }
-}
-
-impl TypeSchema for marrow.core.Condition {
-    fn json_schema() -> std.json.Value {
-        struct_node(
-            ["type", "status", "observedGeneration", "lastTransitionTime", "reason", "message"],
-            [
-                kind_node("string"),
-                TypeSchema.json_schema<marrow.core.ConditionStatus>(),
-                kind_node("integer"),
-                kind_node("string"),
-                kind_node("string"),
-                kind_node("string"),
-            ],
-        )
-    }
-}
-
-impl TypeSchema for marrow.core.Gvk {
-    fn json_schema() -> std.json.Value { strings_node(["group", "version", "kind"]) }
-}
-
-impl TypeSchema for marrow.core.Gvr {
-    fn json_schema() -> std.json.Value { strings_node(["group", "version", "resource"]) }
-}
-
-impl TypeSchema for marrow.core.NamespacedName {
-    fn json_schema() -> std.json.Value { strings_node(["namespace", "name"]) }
-}
-
-impl TypeSchema for marrow.core.TypeMeta {
-    fn json_schema() -> std.json.Value { strings_node(["apiVersion", "kind"]) }
-}
-
-impl TypeSchema for marrow.core.OwnerReference {
-    fn json_schema() -> std.json.Value {
-        struct_node(
-            ["apiVersion", "kind", "name", "uid", "controller", "blockOwnerDeletion"],
-            [
-                kind_node("string"),
-                kind_node("string"),
-                kind_node("string"),
-                kind_node("string"),
-                kind_node("boolean"),
-                kind_node("boolean"),
-            ],
-        )
-    }
-}
-
-impl TypeSchema for marrow.core.ObjectMeta {
-    fn json_schema() -> std.json.Value {
-        struct_node(
-            [
-                "name", "namespace", "uid", "resourceVersion", "generation", "creationTimestamp",
-                "deletionTimestamp", "labels", "annotations", "finalizers", "ownerReferences",
-            ],
-            [
-                kind_node("string"),
-                kind_node("string"),
-                kind_node("string"),
-                kind_node("string"),
-                kind_node("integer"),
-                kind_node("string"),
-                kind_node("string"),
-                TypeSchema.json_schema<marrow.core.StringMap>(),
-                TypeSchema.json_schema<marrow.core.StringMap>(),
-                TypeSchema.json_schema<Vec<str>>(),
-                TypeSchema.json_schema<Vec<marrow.core.OwnerReference>>(),
-            ],
-        )
-    }
-}
-
-priv fn text_node(text: str) -> std.json.Value { .Str { value: text.clone() } }
-
-priv fn kind_node(kind: str) -> std.json.Value { object_node(["type"], [text_node(kind)]) }
-
-priv fn map_node(move item: std.json.Value) -> std.json.Value {
-    object_node(["type", "additionalProperties"], [text_node("object"), move item])
-}
-
-priv fn strings_node(names: Vec<str>) -> std.json.Value {
-    let props: Vec<std.json.Value> = []
-    for _ in 0..names.len() {
-        props.push(kind_node("string"))
-    }
-    struct_node(names, move props)
-}
-
-priv fn struct_node(names: Vec<str>, move props: Vec<std.json.Value>) -> std.json.Value {
-    object_node(["type", "properties"], [text_node("object"), object_node(names, move props)])
-}
-
-priv fn object_node(names: Vec<str>, move nodes: Vec<std.json.Value>) -> std.json.Value {
-    let keys: buf<str> = std.buf.new()
-    let values: buf<std.json.Value> = std.buf.new()
-    for i in 0..names.len() {
-        keys.push(names[i].clone())
-        values.push(nodes[i].clone())
-    }
-    .Object { keys: move keys, values: move values }
-}
-
 /// Fails when `schema` and the JSON of `T` differ, with the first differing field in `path`.
 /// Call it in a test, once for the spec and once for the status, and report the error with
 /// `std.test.fail_msg("${err}")`, because `?` in a test hides the text.
@@ -212,8 +7,8 @@ priv fn object_node(names: Vec<str>, move nodes: Vec<std.json.Value>) -> std.jso
 /// It compares property names, types and enum values, in nested objects, lists and maps too. A
 /// property missing from the schema is one that the API server drops without an error.
 ///
-/// It does not compare what the type cannot say or what `TypeSchema` leaves out: bounds, formats,
-/// patterns, defaults, `required`, `nullable`, and an enum on a `str` field. It accepts any type
+/// It does not compare bounds, formats, patterns, defaults, `required`, `nullable`, or an enum on a
+/// `str` field. [[marrow.schema.Schema.of]] takes all of these from the type instead. It accepts any type
 /// where the schema is `Schema.any()`, and any schema where the type is `std.json.Value`. Fields that
 /// only the type has are accepted under `preserve_unknown_fields()`.
 pub fn check_type<T: TypeSchema>(schema: Schema) fails { Error } {
@@ -239,8 +34,6 @@ priv fn check_nodes(nodes: Vec<std.json.Value>, schema: Schema, path: str) fails
     let type_kind = std.text.join(kinds, " or ")
     let schema_kind = if schema.int_or_string {
         "integer or string"
-    } else if schema.schema_type == .Any {
-        "no type"
     } else {
         schema.schema_type.as_str()
     }
@@ -286,7 +79,10 @@ priv fn push_alternatives(mut out: Vec<std.json.Value>, node: std.json.Value) {
 /// Adds the JSON types that `node` allows, except `null`.
 priv fn push_kinds(mut out: Vec<str>, node: std.json.Value) {
     let found: Vec<str> = []
-    if node.get_view("type") is .Some(kind) {
+    if node.get_view("x-kubernetes-int-or-string").is_some() {
+        found.push("integer")
+        found.push("string")
+    } else if node.get_view("type") is .Some(kind) {
         if kind.as_str() is .Some(name) {
             found.push(name)
         }
@@ -391,14 +187,7 @@ priv fn type_properties(alts: Vec<std.json.Value>) -> Vec<TypeProperty> {
 }
 
 priv fn alias_of(node: std.json.Value) -> str {
-    if node.get_view("description") is .Some(text) {
-        if text.as_str() is .Some(note) {
-            if note.starts_with(ALIAS_NOTE) {
-                return note[ALIAS_NOTE.len()..note.len()].clone()
-            }
-        }
-    }
-    ""
+    if node.get_view(ALIAS_KEY) is .Some(name) { name.as_str() ?? "" } else { "" }
 }
 
 priv fn check_object(alts: Vec<std.json.Value>, schema: Schema, path: str) fails { Error } {

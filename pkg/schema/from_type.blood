@@ -1,0 +1,352 @@
+namespace marrow.schema
+
+/// Makes the schema of `T`, so that a field is written once, in the type.
+///
+/// It takes names, types, enums, nested types and descriptions from `T`, and also:
+///
+/// - **Bounds** from refined types: `type Replicas = u32 where self >= 1 && self <= 50` becomes
+///   `minimum` and `maximum`, and decoding refuses the same values. Lengths of text are written
+///   `std.text.char_count(self) <= 63`. `validate` fails for a rule that cannot be translated.
+/// - **Required:** every field without a default that is not an `Option`.
+/// - **Nullable:** an `Option` without `@std.Json(omit_empty)`, because it is written as `null`.
+/// - **Defaults:** the default of the field, unless the field is empty and has `omit_empty`. The API
+///   server writes a default into the stored object. A default that you change later does not reach
+///   objects stored before. Call `without_defaults()` for a status, which only the operator writes.
+///
+/// Add what a type cannot say with [[marrow.schema.Schema.at]]. Mistakes do not stop the chain;
+/// `validate` and `CrdSpec.to_yaml` report them.
+pub fn Schema.of<T: TypeSchema>() -> Schema {
+    schema_of_node(TypeSchema.json_schema<T>())
+}
+
+/// Like `of`, for a type whose defaults Marrow cannot read by itself, because a required field has
+/// a rule that it does not understand. Set only the required fields in `example`: every other field
+/// shows its default.
+pub fn Schema.from_example<T: TypeSchema + std.Json>(example: T) -> Schema {
+    let written = std.json.Value.parse(std.json.encode(example)) ?? std.json.Value.Null
+    schema_of_node(fill_defaults(TypeSchema.json_schema<T>(), written))
+}
+
+/// Adds the defaults that `finish_type` could not find, wherever `written` has an object.
+priv fn fill_defaults(node: std.json.Value, written: std.json.Value) -> std.json.Value {
+    let .Some(props) = node.get_view("properties") else { return node.clone() }
+    let .Object { keys, values } = props else { return node.clone() }
+    let filled = std.json.object()
+    for i in 0..keys.len() {
+        filled.push(keys[i], if written.get_view(keys[i]) is .Some(value) { fill_defaults(values[i], value) } else { values[i].clone() })
+    }
+    let out = with_key(node, "properties", std.json.ObjectBuilder.finish(move filled))
+    if node.get_view(NO_DEFAULTS_KEY).is_none() { return out }
+    without_key(with_defaults(out, written), NO_DEFAULTS_KEY)
+}
+
+/// Changes the schema at `path`, for what a type cannot say:
+///
+/// ```
+/// Schema.of<AppSpec>()
+///     .at("host") { move f => f.pattern("^[a-z.]+$") }
+///     .at("ports") { move f => f.list_type(.Map).list_map_keys(["name"]) }
+///     .at("ports[].name") { move f => f.max_len(15) }
+/// ```
+///
+/// Names are those in the JSON. `[]` stands for the items of a list and `.*` for the values of a
+/// map. A path that does not exist, or a bound that is wider than that of the type, makes `validate`
+/// fail.
+pub fn Schema.at(move s: Schema, path: str, edit: (move Schema) -> Schema) -> Schema {
+    match split_path(path) {
+        .Here => {
+            let before = s.clone()
+            let after = edit(move s)
+            if after.problem.is_none() && widens(before, after) is .Some(why) {
+                after.problem = .Some(Error.new("", why, "the operator cannot read such a value; change the type instead"))
+            }
+            after
+        }
+        .Items { rest } => {
+            let .Some(items) = s.items else { return no_such_path(move s, "[]") }
+            s.items = .Some(Box.new(items.get().at(rest, edit)))
+            s
+        }
+        .Values { rest } => {
+            let .Some(values) = s.additional_properties else { return no_such_path(move s, ".*") }
+            s.additional_properties = .Some(Box.new(values.get().at(rest, edit)))
+            s
+        }
+        .Property { name, rest } => {
+            let .Some(i) = property_index(s, name) else { return no_such_path(move s, name) }
+            s.properties[i].schema = s.properties[i].schema.clone().at(rest, edit)
+            s
+        }
+    }
+}
+
+/// Makes the property at `path` required although the type has a default for it. The default leaves
+/// the CRD, because the API server would fill it in before it looks for the field.
+pub fn Schema.require(move s: Schema, path: str) -> Schema {
+    match split_path(path) {
+        .Property { name, rest } if rest.is_empty() => {
+            let .Some(i) = property_index(s, name) else { return no_such_path(move s, name) }
+            s.properties[i].required = true
+            s.properties[i].schema.default_json = .None
+            s
+        }
+        .Property { name, rest } => {
+            let .Some(i) = property_index(s, name) else { return no_such_path(move s, name) }
+            s.properties[i].schema = s.properties[i].schema.clone().require(rest)
+            s
+        }
+        .Items { rest } => {
+            let .Some(items) = s.items else { return no_such_path(move s, "[]") }
+            s.items = .Some(Box.new(items.get().require(rest)))
+            s
+        }
+        _ => no_such_path(move s, path)
+    }
+}
+
+/// Removes every default from `s` and from everything in it.
+pub fn Schema.without_defaults(move s: Schema) -> Schema {
+    s.default_json = .None
+    for i in 0..s.properties.len() {
+        s.properties[i].schema = s.properties[i].schema.clone().without_defaults()
+    }
+    if s.items is .Some(items) { s.items = .Some(Box.new(items.get().without_defaults())) }
+    if s.additional_properties is .Some(values) {
+        s.additional_properties = .Some(Box.new(values.get().without_defaults()))
+    }
+    s
+}
+
+/// Says that the pattern or CEL rule on `s` covers the rule of its refined type, which Marrow could
+/// not translate. Nothing checks that the two agree.
+pub fn Schema.covers_rule(move s: Schema) -> Schema {
+    s.problem = .None
+    s
+}
+
+/// The first step of a path such as `ports[].name`, and what follows it.
+priv enum PathStep {
+    Here,
+    Items { rest: str },
+    Values { rest: str },
+    Property { name: str, rest: str },
+}
+
+priv fn split_path(path: str) -> PathStep {
+    let text = if path.starts_with(".") { path[1..path.len()].clone() } else { path.clone() }
+    if text.is_empty() { return .Here }
+    if text.starts_with("[]") { return .Items { rest: text[2..text.len()].clone() } }
+    if text == "*" || text.starts_with("*.") || text.starts_with("*[") {
+        return .Values { rest: text[1..text.len()].clone() }
+    }
+    let end = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == '.' || text.byte(i) == '[' {
+            end = i
+            break
+        }
+    }
+    .Property { name: text[0..end].clone(), rest: text[end..text.len()].clone() }
+}
+
+priv fn no_such_path(move s: Schema, step: str) -> Schema {
+    if s.problem.is_some() { return s }
+    let names: Vec<str> = []
+    for i in 0..s.properties.len() { names.push(s.properties[i].name.clone()) }
+    let hint = if !names.is_empty() {
+        "it has ${std.text.join(names, ", ")}"
+    } else if s.items.is_some() {
+        "this is a list; write [] for its items"
+    } else if s.additional_properties.is_some() {
+        "this is a map; write .* for its values"
+    } else {
+        "nothing is below it"
+    }
+    s.problem = .Some(Error.new("", "the path given to .at() or .require() names '${step}', which is not here", hint))
+    s
+}
+
+/// Why the operator could not read a value that `after` allows and `before`, made from the type,
+/// does not.
+priv fn widens(before: Schema, after: Schema) -> Option<str> {
+    if before.problem.is_some() || before.schema_type == .Any { return .None }
+    if after.schema_type != before.schema_type {
+        let now = if after.int_or_string { "integer or string" } else if after.schema_type == .Any { "any type" } else { after.schema_type.as_str() }
+        return .Some("the type has ${before.schema_type.as_str()}, but .at() makes it ${now}")
+    }
+    let lower = below(after.minimum, before.minimum) || below_u64(after.min_length, before.min_length)
+    let higher = above(after.maximum, before.maximum) || above_u64(after.max_length, before.max_length)
+    if lower { return .Some("the minimum set with .at() is lower than that of the type") }
+    if higher { return .Some("the maximum set with .at() is higher than that of the type") }
+    for i in 0..after.enum_json.len() {
+        if !before.enum_json.is_empty() && !before.enum_json.contains(after.enum_json[i]) {
+            return .Some("the type has no enum value ${after.enum_json[i]}")
+        }
+    }
+    .None
+}
+
+priv fn below(now: Option<i64>, was: Option<i64>) -> bool {
+    let .Some(limit) = was else { return false }
+    (now ?? std.i64.MIN) < limit
+}
+
+priv fn above(now: Option<i64>, was: Option<i64>) -> bool {
+    let .Some(limit) = was else { return false }
+    (now ?? std.i64.MAX) > limit
+}
+
+priv fn below_u64(now: Option<u64>, was: Option<u64>) -> bool {
+    let .Some(limit) = was else { return false }
+    (now ?? 0) < limit
+}
+
+priv fn above_u64(now: Option<u64>, was: Option<u64>) -> bool {
+    let .Some(limit) = was else { return false }
+    (now ?? std.u64.MAX) > limit
+}
+
+/// Turns a node of [[marrow.schema.TypeSchema]] into a schema. What a CRD cannot say becomes the
+/// `problem` of the node.
+priv fn schema_of_node(node: std.json.Value) -> Schema {
+    let s = Schema { schema_type: .Any }
+    let .Object { keys, values } = node else {
+        s.problem = .Some(Error.new("", "the schema of the type is not a JSON object", "correct its json_schema()"))
+        return s
+    }
+    let hint = "write this part by hand: .at(..) { move _f => Schema.object() }"
+    if node.get_view("oneOf") is .Some(alternatives) {
+        match union_of(alternatives) {
+            .Some(union) => { s = move union }
+            .None => {
+                s.problem = .Some(Error.new("", "the variants of this enum have different JSON shapes, and a CRD schema cannot choose between them", hint))
+            }
+        }
+    }
+    for i in 0..keys.len() {
+        let value = values[i]
+        match keys[i] {
+            "type" => match schema_type_of(value.as_str() ?? "") {
+                .Some(kind) => { s.schema_type = kind }
+                .None => { s.problem = .Some(Error.new("", "a CRD schema cannot have the type ${value.encode()}", hint)) }
+            }
+            "description" => { s.description = value.as_str() ?? "" }
+            "format" => { s.format = value.as_str() ?? "" }
+            "nullable" => { s.nullable = value.as_bool() ?? false }
+            "default" => { s.default_json = .Some(value.encode()) }
+            "enum" => { s.enum_json = encoded_items(value) }
+            "minimum" => { s.minimum = value.as_i64() }
+            "maximum" => { s.maximum = value.as_i64() }
+            "exclusiveMinimum" => { s.exclusive_minimum = value.as_bool() ?? false }
+            "exclusiveMaximum" => { s.exclusive_maximum = value.as_bool() ?? false }
+            "minLength" => { s.min_length = value.as_u64() }
+            "maxLength" => { s.max_length = value.as_u64() }
+            "pattern" => { s.pattern = value.as_str() ?? "" }
+            "minItems" => { s.min_items = value.as_u64() }
+            "maxItems" => { s.max_items = value.as_u64() }
+            "minProperties" => { s.min_properties = value.as_u64() }
+            "maxProperties" => { s.max_properties = value.as_u64() }
+            "items" => { s.items = .Some(Box.new(schema_of_node(value))) }
+            "properties" => { s.properties = properties_of_node(node, value) }
+            "additionalProperties" => {
+                // `false` comes from `deny_unknown_fields`. The API server drops unknown fields before
+                // the operator could see them, so there is nothing to say.
+                if value.is_object() { s.additional_properties = .Some(Box.new(schema_of_node(value))) }
+            }
+            "x-kubernetes-int-or-string" => { s.int_or_string = value.as_bool() ?? false }
+            "x-kubernetes-preserve-unknown-fields" => { s.preserve_unknown_fields = value.as_bool() ?? false }
+            "x-kubernetes-embedded-resource" => { s.embedded_resource = value.as_bool() ?? false }
+            "x-kubernetes-list-type" => {
+                s.list_type = match value.as_str() ?? "" { "map" => .Some(.Map), "set" => .Some(.Set), _ => .Some(.Atomic) }
+            }
+            "x-kubernetes-list-map-keys" => {
+                s.list_map_keys = strings_of(value)
+            }
+            "x-kubernetes-map-type" => {
+                s.map_type = if (value.as_str() ?? "") == "atomic" { .Some(.Atomic) } else { .Some(.Granular) }
+            }
+            // Read together with the keys that they belong to.
+            "oneOf" | "required" | "x-marrow-list-keys" | "x-marrow-hint" => {}
+            "x-marrow-alias" => {
+                s.problem = .Some(Error.new("",
+                    "the type also reads this field as '${value.as_str() ?? ""}', and the API server drops that name",
+                    "remove the alias, or write the schema by hand and compare it with check_type",
+                ))
+            }
+            "x-marrow-problem" => {
+                let help = if node.get_view(HINT_KEY) is .Some(found) { found.as_str() ?? "" } else { "" }
+                s.problem = .Some(Error.new("", value.as_str() ?? "", help))
+            }
+            "x-marrow-no-defaults" => {
+                s.problem = .Some(Error.new("",
+                    "the defaults of this type are unknown: ${value.as_str() ?? ""}",
+                    "use Schema.from_example(..) with a value in which only the required fields are set",
+                ))
+            }
+            other => {
+                s.problem = .Some(Error.new("", "the schema of the type uses '${other}', which Marrow does not write into a CRD", hint))
+            }
+        }
+    }
+    if s.schema_type == .Integer && s.format.is_empty() { s.format = integer_format(s) }
+    // Kubernetes wants `null` among the values of a nullable enum.
+    if s.nullable && !s.enum_json.is_empty() { s.enum_json.push("null") }
+    s
+}
+
+/// `int32` when every allowed value fits, because the API server enforces the format.
+priv fn integer_format(s: Schema) -> str {
+    let fits = (s.minimum ?? std.i64.MIN) >= -2_147_483_648 && (s.maximum ?? std.i64.MAX) <= 2_147_483_647
+    if fits { "int32" } else { "int64" }
+}
+
+priv fn schema_type_of(name: str) -> Option<Type> {
+    for kind in [Type.Object, Type.Array, Type.String, Type.Integer, Type.Number, Type.Boolean] {
+        if kind.as_str() == name { return .Some(kind) }
+    }
+    .None
+}
+
+priv fn properties_of_node(node: std.json.Value, props: std.json.Value) -> Vec<Property> {
+    let required = required_names(node)
+    let out: Vec<Property> = []
+    if props is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push(Property.new(keys[i], schema_of_node(values[i]), required.contains(keys[i])))
+        }
+    }
+    out
+}
+
+/// An enum in which every variant has fields is written as `{"Variant":{..}}`. That is an object
+/// with one property per variant, of which exactly one is set.
+priv fn union_of(alternatives: std.json.Value) -> Option<Schema> {
+    let out = Schema.object().min_properties(1).max_properties(1)
+    for i in 0..alternatives.len() {
+        let .Some(alternative) = alternatives.at_view(i) else { return .None }
+        let .Some(props) = alternative.get_view("properties") else { return .None }
+        if props.len() != 1 { return .None }
+        for p in properties_of_node(alternative, props) {
+            // A tagged enum repeats the property of its tag.
+            if property_index(out, p.name).is_some() { return .None }
+            out.properties.push(Property.new(p.name, p.schema.clone(), false))
+        }
+    }
+    .Some(out)
+}
+
+priv fn encoded_items(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) { out.push(item.encode()) }
+    }
+    out
+}
+
+priv fn strings_of(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) { out.push(item.as_str() ?? "") }
+    }
+    out
+}

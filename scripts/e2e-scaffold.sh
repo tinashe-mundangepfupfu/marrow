@@ -104,7 +104,6 @@ path = sys.argv[1]
 text = open(path).read()
 for old, new in (
     ('    pub message: str = "",\n', '    pub message: str = "",\n    /// Color of the widget.\n    pub color: str = "",\n'),
-    ('        .opt("message"', '        .opt("color", marrow.schema.Schema.string())\n        .opt("message"'),
 ):
     assert text.count(old) == 1, old
     text = text.replace(old, new)

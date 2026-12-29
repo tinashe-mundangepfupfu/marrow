@@ -79,17 +79,16 @@ impl marrow.ctrl.HasConditions for @KIND@Status {
     }
 }
 
-/// Schema of `@KIND@.spec`. The CRD and the validating webhook both use it.
+/// Schema of `@KIND@.spec`, made from the type. Add here only what the type cannot say, such as a
+/// pattern or a CEL rule. The CRD and the validating webhook both use it.
 pub fn @SNAKE@_spec_schema() -> marrow.schema.Schema {
-    marrow.schema.Schema.object()
-        .opt("message", marrow.schema.Schema.string().max_len(1024).description("Text that the operator keeps in a ConfigMap"))
+    marrow.schema.Schema.of<@KIND@Spec>()
+        .at("message") { move f => f.max_len(1024) }
 }
 
-/// Schema of `@KIND@.status`.
+/// Schema of `@KIND@.status`. Only the operator writes a status, so the API server fills in nothing.
 pub fn @SNAKE@_status_schema() -> marrow.schema.Schema {
-    marrow.schema.Schema.object()
-        .opt("observedGeneration", marrow.schema.Schema.int64().min(0))
-        .opt("conditions", marrow.schema.Schema.conditions_array())
+    marrow.schema.Schema.of<@KIND@Status>().without_defaults()
 }
 
 /// CRD of `@KIND@`.

@@ -1,0 +1,360 @@
+namespace marrow.schema
+
+priv type Replicas = u32 where self >= 1 && self <= 50
+priv type Offset = i64 where -5 < self && self < 10
+priv type Exactly = u16 where self == 7
+priv type Share = f64 where self > 0.0 && self <= 1.0
+priv type HostName = str where std.text.char_count(self) >= 1 && std.text.char_count(self) <= 5
+priv type Repeated = u8 where self >= 5 && self >= 1 && self <= 200
+priv type Even = u32 where self % 2 == 0
+priv type Prefixed = str where self.starts_with("a")
+priv const MOST: u32 = 9
+priv type Named = u32 where self <= MOST
+
+@derive(Copy, std.Json, TypeSchema)
+priv enum Policy { Allow, Forbid }
+
+/// A port of the pod.
+@derive(std.Json, TypeSchema)
+@std.Json(rename_all: "camelCase")
+priv struct AppPort {
+    priv port_name: str,
+    priv number: u16,
+    /// Transport protocol.
+    priv protocol: str = "TCP",
+}
+
+/// Where the code comes from.
+@derive(std.Json, TypeSchema)
+priv enum CodeSource {
+    Git { url: str },
+    Image { name: str },
+}
+
+/// What an application needs.
+///
+/// A second paragraph that is
+/// broken over two lines:
+/// - one
+/// - two
+@derive(std.Json, TypeSchema)
+@std.Json(rename_all: "camelCase")
+priv struct AppSpec {
+    /// Number of pods.
+    priv replicas: Replicas = 2,
+    priv host: HostName,
+    priv policy: Policy = .Forbid,
+    priv ports: Vec<AppPort> = [],
+    @std.Json(omit_empty)
+    priv main_port: Option<AppPort> = .None,
+    priv note: Option<str> = .None,
+    priv mode: Option<Policy> = .None,
+    @std.Json(omit_empty)
+    priv args: Vec<str> = [],
+    @std.Json(omit_empty)
+    priv image: str = "busybox",
+    priv limits: Map<str, u32> = Map.new<str, u32>(),
+    priv code: CodeSource,
+    priv extra: std.json.Value,
+    @std.Json(omit_empty)
+    priv conditions: Vec<marrow.core.Condition> = [],
+}
+
+/// The schema at `path`, read the way that an author changes it.
+priv fn part(s: Schema, path: str) -> Schema needs { std.test.Asserts } {
+    let found = Schema.any()
+    let after = s.clone().at(path) { move f =>
+        found = f.clone()
+        f
+    }
+    after.validate() catch { err => std.test.fail_msg("${path}: ${err}") }
+    found
+}
+
+priv fn assert_refused(s: Schema, path: str, message: str) needs { std.test.Asserts } {
+    match try s.validate() {
+        .Ok(_) => std.test.fail_msg("accepted; wanted ${path}: ${message}")
+        .Err(err) => {
+            std.test.assert_msg(err.path == path, "wanted the path '${path}', got '${err}'")
+            std.test.assert_msg(err.message.contains(message), "wanted '${message}', got '${err}'")
+            assert !err.hint.is_empty()
+        }
+    }
+}
+
+test "names, shapes and descriptions come from the type" {
+    let s = Schema.of<AppSpec>()
+    let required = s.properties.filter { p => p.required }
+    assert required.map { p => p.name.clone() } == ["host", "code", "extra"]
+    std.test.assert_eq("description", s.description, "What an application needs.\n\nA second paragraph that is broken over two lines:\n- one\n- two")
+    assert part(s, "replicas").description == "Number of pods."
+    // A field without a comment has the one of its type, but not of types from Blood or Marrow.
+    assert part(s, "mainPort").description == "A port of the pod."
+    assert part(s, "limits").description.is_empty() && part(s, "extra").description.is_empty()
+    assert part(s, "ports[]").description == "A port of the pod."
+    assert part(s, "ports[].protocol").description == "Transport protocol."
+    assert part(s, "policy").enum_json == ["\"Allow\"", "\"Forbid\""]
+    assert part(s, "limits.*").format == "int64"
+    assert part(s, "extra") == Schema.any()
+    let conditions = part(s, "conditions")
+    conditions.description = ""
+    assert conditions == Schema.conditions_array()
+}
+
+test "an enum whose variants all have fields becomes a union" {
+    let code = part(Schema.of<AppSpec>(), "code")
+    assert code.description == "Where the code comes from."
+    assert code.min_properties == .Some(1) && code.max_properties == .Some(1)
+    assert code.properties.map { p => p.name.clone() } == ["Git", "Image"]
+    assert misfit(code, json_node("{\"Git\":{\"url\":\"x\"}}")).is_none()
+    assert misfit(code, json_node("{}")).is_some()
+    assert misfit(code, json_node("{\"Git\":{\"url\":\"x\"},\"Image\":{\"name\":\"y\"}}")).is_some()
+    assert misfit(code, json_node("{\"Git\":{}}")).is_some()
+}
+
+test "null is allowed exactly where the type writes it" {
+    let s = Schema.of<AppSpec>()
+    assert part(s, "note").nullable
+    assert part(s, "mode").enum_json == ["\"Allow\"", "\"Forbid\"", "null"]
+    assert !part(s, "mainPort").nullable && !part(s, "replicas").nullable
+}
+
+test "a default is in the schema when the type would write it" {
+    let s = Schema.of<AppSpec>()
+    for (path, value) in [
+        ("replicas", "2"), ("policy", "\"Forbid\""), ("ports", "[]"), ("limits", "{}"),
+        ("image", "\"busybox\""), ("ports[].protocol", "\"TCP\""),
+    ] {
+        std.test.assert_msg(part(s, path).default_json == .Some(value.clone()), "default of ${path}")
+    }
+    for path in ["host", "args", "note", "mainPort", "conditions", "extra"] {
+        std.test.assert_msg(part(s, path).default_json.is_none(), "${path} must have no default")
+    }
+    let bare = s.without_defaults()
+    for path in ["replicas", "ports", "ports[].protocol", "limits"] {
+        std.test.assert_msg(part(bare, path).default_json.is_none(), "${path} still has a default")
+    }
+}
+
+/// One field of each number type.
+@derive(Copy, std.Json, TypeSchema)
+priv struct Numbers {
+    priv a: u8,
+    priv b: u16,
+    priv c: u32,
+    priv d: u64,
+    priv e: i8,
+    priv f: i16,
+    priv g: i32,
+    priv h: i64,
+    priv i: Replicas,
+    priv j: Offset,
+    priv k: Exactly,
+    priv l: Share,
+    priv m: Repeated,
+}
+
+test "integers have the range and the format of their type" {
+    let s = Schema.of<Numbers>()
+    let cases: Vec<(str, str, Option<i64>, Option<i64>)> = [
+        ("a", "int32", .Some(0), .Some(255)),
+        ("b", "int32", .Some(0), .Some(65535)),
+        ("c", "int64", .Some(0), .Some(4294967295)),
+        ("d", "int64", .Some(0), .None),
+        ("e", "int32", .Some(-128), .Some(127)),
+        ("f", "int32", .Some(-32768), .Some(32767)),
+        ("g", "int32", .None, .None),
+        ("h", "int64", .None, .None),
+        ("i", "int32", .Some(1), .Some(50)),
+        ("j", "int64", .Some(-4), .Some(9)),
+        ("k", "int32", .Some(7), .Some(7)),
+        // The strictest of several bounds counts.
+        ("m", "int32", .Some(5), .Some(200)),
+    ]
+    for (name, format, lo, hi) in cases {
+        let field = part(s, name)
+        std.test.assert_msg(field.format == format && field.minimum == lo && field.maximum == hi, "wrong range of ${name}")
+    }
+    let share = part(s, "l")
+    assert share.schema_type == .Number && share.minimum == .Some(0) && share.exclusive_minimum
+    assert share.maximum == .Some(1) && !share.exclusive_maximum
+}
+
+@derive(Copy, std.Json, TypeSchema)
+priv struct RuledNumbers { priv replicas: Replicas, priv offset: Offset, priv exactly: Exactly }
+
+@derive(Copy, std.Json, TypeSchema)
+priv struct RuledShare { priv share: Share }
+
+@derive(std.Json, TypeSchema)
+priv struct RuledText { priv host: HostName }
+
+/// Whether the schema of `T` and decoding a `T` agree about `text`.
+priv fn agree<T: TypeSchema + std.Json>(text: str, accepted: bool) needs { std.test.Asserts } {
+    std.test.assert_msg(misfit(Schema.of<T>(), json_node(text)).is_none() == accepted, "schema: ${text}")
+    std.test.assert_msg((try std.json.decode<T>(text)).is_ok() == accepted, "decoding: ${text}")
+}
+
+test "the schema and decoding accept the same values" {
+    for i in 0..68 {
+        let n = i.to_i64() - 8
+        agree<RuledNumbers>("{\"replicas\":${n},\"offset\":0,\"exactly\":7}", n >= 1 && n <= 50)
+        agree<RuledNumbers>("{\"replicas\":1,\"offset\":${n},\"exactly\":7}", n > -5 && n < 10)
+        agree<RuledNumbers>("{\"replicas\":1,\"offset\":0,\"exactly\":${n}}", n == 7)
+    }
+    for (value, accepted) in [("0.0", false), ("0.001", true), ("1.0", true), ("1.001", false)] {
+        agree<RuledShare>("{\"share\":${value}}", accepted)
+    }
+    // Five characters, but ten bytes.
+    for (value, accepted) in [("", false), ("a", true), ("ééééé", true), ("éééééé", false)] {
+        agree<RuledText>("{\"host\":\"${value}\"}", accepted)
+    }
+}
+
+test "only rules with an exact counterpart are translated" {
+    for (rule, kind) in [
+        ("self % 2 == 0", "integer"),
+        ("self != 4", "integer"),
+        ("self <= 3 || self >= 10", "integer"),
+        ("!(self > 3)", "integer"),
+        ("self <= MOST", "integer"),
+        ("self + 1 <= 3", "integer"),
+        ("self <= 0x10", "integer"),
+        ("self <= 9223372036854775807", "integer"),
+        ("self <= 0.5", "number"),
+        ("self <= 5 && fits(self)", "integer"),
+        ("self == \"a\"", "string"),
+        ("std.text.char_count(self) < 0", "string"),
+        ("std.text.char_count(self) <= 5", "integer"),
+        ("self <= 5", "string"),
+        ("", "string"),
+    ] {
+        std.test.assert_msg(translate_rule(rule, kind).is_none(), "translated: ${rule}")
+    }
+}
+
+@derive(Copy, std.Json, TypeSchema)
+priv struct Untranslated { priv even: Even, priv size: u32 = 3 }
+
+@derive(std.Json, TypeSchema)
+priv struct UntranslatedText { priv name: Prefixed, priv size: u32 = 3, priv note: Option<str> = .None }
+
+@derive(Copy, std.Json, TypeSchema)
+priv struct NamedLimit { priv limit: Named }
+
+test "a rule that cannot be translated is an error until the author covers it" {
+    let s = Schema.of<Untranslated>()
+    assert_refused(s, "schema.even", "the rule of Even (self % 2 == 0) cannot be written in a CRD")
+    assert_refused(Schema.of<NamedLimit>(), "schema.limit", "(self <= MOST)")
+    // Adding a rule is not enough: it could be about something else.
+    let ruled = s.at("even") { move f => f.cel("self % 2 == 0", "must be even") }
+    assert_refused(ruled, "schema.even", "the rule of Even")
+    let covered = ruled.at("even") { move f => f.covers_rule() }
+    covered.validate()?
+    assert part(covered, "even").validations.len() == 1
+}
+
+test "defaults come from an example when Marrow cannot make one" {
+    let hidden = Schema.of<UntranslatedText>()
+    assert_refused(hidden, "schema", "the defaults of this type are unknown")
+    let s = Schema.from_example<UntranslatedText>(UntranslatedText { name: Prefixed("abc") })
+    assert_refused(s, "schema.name", "the rule of Prefixed cannot")
+    let covered = s.at("name") { move f => f.pattern("^a").covers_rule() }
+    covered.validate()?
+    assert part(covered, "size").default_json == .Some("3")
+    assert part(covered, "note").default_json.is_none() && part(covered, "name").default_json.is_none()
+}
+
+/// Port from 1 on.
+@derive(Copy, std.Json, TypeSchema)
+@std.Json(transparent)
+priv struct PortNumber { priv value: PortRule }
+priv type PortRule = u16 where self >= 1
+
+@derive(std.Json, TypeSchema)
+priv struct Listeners {
+    priv first: PortNumber,
+    priv others: Vec<PortNumber> = [],
+    @std.Json(omit_empty)
+    priv admin: Option<PortNumber> = .None,
+    priv by_name: Map<str, PortNumber> = Map.new<str, PortNumber>(),
+}
+
+test "a transparent struct carries a rule into lists, maps and options" {
+    let s = Schema.of<Listeners>()
+    for path in ["first", "others[]", "admin", "by_name.*"] {
+        let port = part(s, path)
+        std.test.assert_msg(port.minimum == .Some(1) && port.maximum == .Some(65535), "bounds of ${path}")
+        std.test.assert_msg(port.description == "Port from 1 on.", "description of ${path}")
+    }
+}
+
+@derive(Copy, std.Json, TypeSchema)
+priv enum Mixed { Off, On { level: u32 } }
+
+@derive(Copy, std.Json, TypeSchema)
+priv struct Unwritable { priv mixed: Mixed }
+
+@derive(std.Json, TypeSchema)
+priv struct Aliased {
+    @std.Json(alias: "oldName")
+    priv name: str,
+}
+
+test "a type that a CRD cannot express is an error" {
+    assert_refused(Schema.of<Unwritable>(), "schema.mixed", "the variants of this enum have different JSON shapes")
+    assert_refused(Schema.of<Aliased>(), "schema.name", "also reads this field as 'oldName'")
+    assert_refused(schema_of_node(json_node("{oops")), "schema", "invalid JSON")
+    assert_refused(schema_of_node(json_node("{\"type\":\"object\",\"not\":{}}")), "schema", "uses 'not'")
+    // A part written by hand replaces what the type could not say.
+    let s = Schema.of<Unwritable>().at("mixed") { move _f => Schema.any() }
+    s.validate()?
+}
+
+test "at and require change one place and name wrong paths" {
+    let s = Schema.of<AppSpec>()
+        .at("ports") { move f => f.list_type(.Map).list_map_keys(["portName"]) }
+        .at("ports[].portName") { move f => f.pattern("^[a-z]+$").max_len(15) }
+        .at("host") { move f => f.immutable() }
+        .require("image")
+        .require("ports[].protocol")
+    s.validate()?
+    assert part(s, "ports[].portName").max_length == .Some(15)
+    assert part(s, "image").default_json.is_none()
+    let before = Schema.of<AppSpec>()
+    for i in 0..s.properties.len() {
+        let changed = "ports host image".contains(s.properties[i].name)
+        std.test.assert_msg((s.properties[i] != before.properties[i]) == changed, "change in ${s.properties[i].name}")
+    }
+
+    let same = Schema.of<AppSpec>()
+    assert_refused(same.clone().at("hots") { move f => f }, "schema", "names 'hots', which is not here")
+    assert_refused(same.clone().at("ports.portName") { move f => f }, "schema.ports", "names 'portName'")
+    assert_refused(same.clone().at("limits[]") { move f => f }, "schema.limits", "names '[]'")
+    assert_refused(same.clone().at("host.*") { move f => f }, "schema.host", "names '.*'")
+    assert_refused(same.clone().require("nope"), "schema", "names 'nope'")
+    assert_refused(same.require("ports[]"), "schema.ports[]", "names ''")
+}
+
+test "at cannot allow what the type cannot read" {
+    let s = Schema.of<AppSpec>()
+    assert_refused(s.clone().at("replicas") { move f => f.max(51) }, "schema.replicas", "higher than that of the type")
+    assert_refused(s.clone().at("replicas") { move f => f.min(0) }, "schema.replicas", "lower than that of the type")
+    assert_refused(s.clone().at("host") { move f => f.max_len(6) }, "schema.host", "higher than that of the type")
+    assert_refused(s.clone().at("policy") { move f => f.enum_values(["Allow", "Never"]) }, "schema.policy", "no enum value \"Never\"")
+    assert_refused(s.clone().at("replicas") { move _f => Schema.int_or_string() }, "schema.replicas", "makes it integer or string")
+    let narrower = s.at("replicas") { move f => f.min(2).max(10) }.at("policy") { move f => f.enum_values(["Forbid"]) }
+    narrower.validate()?
+}
+
+test "a default must satisfy its own schema" {
+    let s = Schema.of<AppSpec>()
+    assert_refused(s.clone().at("replicas") { move f => f.min(3) }, "schema.replicas.default", "2 is below the minimum 3")
+    assert_refused(s.clone().at("ports") { move f => f.min_items(1) }, "schema.ports.default", "it has 0 items")
+    assert_refused(s.at("image") { move f => f.max_len(3) }, "schema.image.default", "it has 7 characters")
+    let nested = Schema.object().req("a", Schema.integer()).opt("b", Schema.boolean())
+    assert_refused(nested.clone().default_json("{\"b\":true}"), "schema.default", "the required field 'a' is missing")
+    assert_refused(nested.clone().default_json("{\"a\":1,\"c\":true}"), "schema.default", "no property 'c'")
+    assert_refused(nested.clone().default_json("{\"a\":\"1\"}"), "schema.default.a", "it is no integer")
+    nested.default_json("{\"a\":1}").validate()?
+}

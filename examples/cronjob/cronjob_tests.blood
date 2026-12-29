@@ -328,8 +328,8 @@ test "AC-604: History limits prune oldest succeeded and failed Jobs while keepin
     defer marrow.ctrl.MemoryEvents.close(move events)
 
     let cj = CronJob.new("default", "hist", "@hourly")
-    cj.spec.successful_jobs_history_limit = 2u32
-    cj.spec.failed_jobs_history_limit = 1u32
+    cj.spec.successful_jobs_history_limit = HistoryLimit(2)
+    cj.spec.failed_jobs_history_limit = HistoryLimit(1)
     cj.spec.suspend = true
     let seeded_cj = cluster.seed<CronJob>("default", cj)?
     let owner_uid = seeded_cj.metadata.uid.clone()
