@@ -582,3 +582,37 @@ test "A failed renewal is logged and does not end leadership before the deadline
         assert warnings[0] == "lease not renewed, retrying"
     }
 }
+
+/// Denies reads of widgets, as a Role that does not cover them would.
+priv layer DeniedWidgets: marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.get(gvr, ns, name)? }
+    fn list(_gvr: marrow.core.Gvr, _ns: str, _options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(403, "denied"))
+    }
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.create(gvr, ns, body)? }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update(gvr, ns, name, body)? }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch_status(gvr, ns, name, kind, body)? }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update_status(gvr, ns, name, body)? }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.apply(gvr, ns, name, options, body)? }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } { marrow.kube.Api.delete(gvr, ns, name, options)? }
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } { marrow.kube.Api.watch(gvr, ns, options)? }
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_next(id)? }
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_try_next(id)? }
+    fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
+}
+
+test "run_controller does not seek the lease before its informer has synced" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lease = LeaseConfig.new("default", "unsynced", "pod-a").with_timings(10, 6, 2)
+        provide { marrow.kube.Api.Memory(cluster), DeniedWidgets } {
+            let started_ns = std.sys.Clock.now()
+            let (outcome, _) = run_stuck_controller(lease, std.time.seconds(20), std.time.seconds(12))?
+            assert outcome == .Stopped
+            assert std.sys.Clock.now() - started_ns < 13_000_000_000u64
+            assert marrow.kube.get_opt<Lease>("default", "unsynced")? is .None
+        }
+    }
+}

@@ -653,3 +653,108 @@ test "Cancelling the token stops an informer that is waiting to retry" {
         assert run.stop_ns <= 1_000_000_000u64
     }
 }
+
+test "A held informer queues nothing until its start, then every object that still exists" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "old", "img", 1))?
+        let queue = WorkQueue.new<marrow.core.NamespacedName>(RateLimiterConfig.default())
+        defer WorkQueue.close(move queue)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let cancel_tok = cancel_src.token()
+        let start_src = std.tasks.CancelSource.new()
+        defer start_src.close()
+        let start_tok = start_src.token()
+        let (held, started, later) = (99u64, 0u64, 0u64)
+        let (ended_ok, churn_ok) = (false, true)
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null } {
+            scope {
+                let runner = fork {
+                    let inf = Informer.new<TestWidget>(ReflectorConfig.new(), Store.new<TestWidget>())
+                        .with_queue(queue, Predicate.always<TestWidget>())
+                    defer Informer.close(move inf)
+                    (try inf.run_held(cancel_tok, start_tok)).is_ok()
+                }
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                // Names never repeat, so queued keys would add up for as long as the standby waits.
+                for i in 0..40 {
+                    let made = try marrow.kube.create<TestWidget>("default", make_widget("default", "tmp-${i}", "img", 1))
+                    let gone = try marrow.kube.delete<TestWidget>("default", "tmp-${i}", marrow.kube.DeleteOptions.new())
+                    if made is .Err(_) || gone is .Err(_) { churn_ok = false }
+                }
+                let kept = try marrow.kube.create<TestWidget>("default", make_widget("default", "kept", "img", 1))
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                held = queue.len()
+                start_src.cancel()
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                started = queue.len()
+                let late = try marrow.kube.create<TestWidget>("default", make_widget("default", "late", "img", 1))
+                if kept is .Err(_) || late is .Err(_) { churn_ok = false }
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                later = queue.len()
+                cancel_src.cancel()
+                std.tasks.scope_token().cancel()
+                ended_ok = runner.join_ok()
+            }
+        }
+        assert churn_ok
+        assert held == 0
+        assert started == 2
+        assert later == 3
+        assert ended_ok
+    }
+}
+
+/// Runs an informer against scripted watches and returns its contact age after `secs`.
+priv fn contact_age_after(watches: Vec<Scripted>, secs: i64) -> str needs { std.tasks.Tasks } {
+    let cluster = make_lease_cluster()
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let script = api_script_new([], watches)
+    defer api_script_close(move script)
+    let metrics = MetricsRegistry.new()
+    defer MetricsRegistry.close(move metrics)
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let cancel_tok = cancel_src.token()
+    let text = ""
+    provide { marrow.kube.Api.Memory(cluster), ScriptedReads(script), std.Log.Null } {
+        scope {
+            let runner = fork {
+                let inf = Informer.new<TestWidget>(ReflectorConfig.new(), Store.new<TestWidget>())
+                    .with_metrics(metrics)
+                defer Informer.close(move inf)
+                (try inf.run(cancel_tok)).is_ok()
+            }
+            let _ = try std.tasks.sleep(std.time.seconds(secs))
+            text = metrics.render_prometheus()
+            cancel_src.cancel()
+            std.tasks.scope_token().cancel()
+            let _ = runner.join_ok()
+        }
+    }
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let prefix = "marrow_informer_last_contact_age_seconds{group=\"demo.marrow.io\",resource=\"widgets\"} "
+        let found: Option<str> = try std.text.strip_prefix(lines[i], prefix)
+        if found is .Some(age) { return age.clone() }
+    }
+    "absent"
+}
+
+test "The contact age restarts with each accepted watch and grows while watches are refused" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // An idle but healthy resource: the server ends each watch after 60 s and accepts the next.
+        let idle: Vec<Scripted> = []
+        for _ in 0..12 { idle.push(.DropAfter(60_000_000_000u64)) }
+        let healthy = std.num.parse_f64(contact_age_after(idle, 600))?
+        assert healthy < 62.0
+
+        let refused: Vec<Scripted> = []
+        for _ in 0..60 { refused.push(scripted_status(403)) }
+        let stale = std.num.parse_f64(contact_age_after(refused, 600))?
+        assert stale >= 599.0
+    }
+}

@@ -6,6 +6,9 @@ priv const SHORT_WATCH_NS: u64 = 1_000_000_000u64
 /// Longest wait between two checks for scope cancellation while waiting to retry.
 priv const RETRY_POLL_NS: u64 = 500_000_000u64
 
+/// How often a held informer checks for its start signal.
+priv const START_POLL_NS: u64 = 50_000_000u64
+
 /// Work-queue backoff runs from 5 ms to 1,000 s, which would hammer a failing API server and then
 /// ignore a recovered one for minutes.
 priv fn default_reconnect_backoff() -> BackoffConfig {
@@ -185,6 +188,9 @@ pub struct Informer<T> {
     priv cache: Store<T>,
     priv bindings: Vec<QueueBinding<T>>,
     priv raw_cache: Option<RawCache>,
+    priv metrics: Option<MetricsRegistry>,
+    /// While set, changes reach the store but no queue.
+    priv held: std.sync.Atomic<bool>,
 }
 
 /// Constructs an `Informer<T>` backed by `store` and `config`.
@@ -197,6 +203,8 @@ pub fn Informer.new<T: marrow.kube.Resource + std.Json + std.Clone + std.Storabl
         cache: move store,
         bindings: Vec.new_linear<QueueBinding<T>>(),
         raw_cache: .None,
+        metrics: .None,
+        held: std.sync.Atomic.new<bool>(false),
     }
 }
 
@@ -211,7 +219,7 @@ pub fn Informer.with_raw_cache<T: marrow.kube.Resource + std.Json + std.Clone + 
         RawCache.close(move cache)
         return inf
     }
-    let Informer { cfg, cache: store, bindings, raw_cache: old_rc } = move inf
+    let Informer { cfg, cache: store, bindings, raw_cache: old_rc, metrics, held } = move inf
     match move old_rc {
         .Some(rc) => RawCache.close(move rc)
         .None => {}
@@ -221,6 +229,47 @@ pub fn Informer.with_raw_cache<T: marrow.kube.Resource + std.Json + std.Clone + 
         cache: move store,
         bindings: move bindings,
         raw_cache: .Some(move cache),
+        metrics: move metrics,
+        held: move held,
+    }
+}
+
+/// Reports the last successful contact with the API server for this resource to `metrics`, as
+/// `marrow_informer_last_contact_age_seconds`.
+pub fn Informer.with_metrics<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    move inf: Informer<T>,
+    metrics: MetricsRegistry,
+) -> Informer<T> {
+    let Informer { cfg, cache, bindings, raw_cache, metrics: old, held } = move inf
+    match move old {
+        .Some(m) => MetricsRegistry.close(move m)
+        .None => {}
+    }
+    Informer {
+        cfg: move cfg,
+        cache: move cache,
+        bindings: move bindings,
+        raw_cache: move raw_cache,
+        metrics: .Some(metrics.share()),
+        held: move held,
+    }
+}
+
+priv fn note_contact<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+) {
+    if inf.metrics is .Some(metrics) {
+        let gvr = marrow.kube.Resource.gvr<T>()
+        touch_informer_contact(metrics, gvr.group, gvr.resource, true)
+    }
+}
+
+priv fn dispatch_diff<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    diff: StoreDiff<T>,
+) {
+    if !inf.held.load(std.sync.Ordering.SeqCst) {
+        dispatch_diff_to_bindings(inf.bindings, diff)
     }
 }
 
@@ -369,7 +418,7 @@ pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.S
     }
     let diffs = inf.cache.replace_all(all_items, list_rv)
     for i in 0..diffs.len() {
-        dispatch_diff_to_bindings(inf.bindings, diffs[i])
+        dispatch_diff(inf, diffs[i])
     }
     count
 }
@@ -392,7 +441,7 @@ pub fn Informer.apply_watch_event<T: marrow.kube.Resource + std.Json + std.Clone
                 )
             }
             let diff = inf.cache.upsert(obj)
-            dispatch_diff_to_bindings(inf.bindings, diff)
+            dispatch_diff(inf, diff)
             true
         }
         .Modified(obj) => {
@@ -406,7 +455,7 @@ pub fn Informer.apply_watch_event<T: marrow.kube.Resource + std.Json + std.Clone
                 )
             }
             let diff = inf.cache.upsert(obj)
-            dispatch_diff_to_bindings(inf.bindings, diff)
+            dispatch_diff(inf, diff)
             true
         }
         .Deleted(obj) => {
@@ -420,7 +469,7 @@ pub fn Informer.apply_watch_event<T: marrow.kube.Resource + std.Json + std.Clone
             if !rv.is_empty() {
                 inf.cache.set_rv(rv)
             }
-            dispatch_diff_to_bindings(inf.bindings, StoreDiff.Deleted(obj.clone()))
+            dispatch_diff(inf, StoreDiff.Deleted(obj.clone()))
             true
         }
         .Bookmark { resource_version } => {
@@ -478,6 +527,7 @@ priv fn watch_until_end<T: marrow.kube.Resource + std.Json + std.Clone + std.Sto
         err => fail Error.from_api(err)
     }
     defer marrow.kube.WatchHandle.close(move handle)
+    note_contact(inf)
 
     while !informer_stopping(cancel) {
         // An idle read yields without closing the connection or losing a partial frame.
@@ -488,6 +538,7 @@ priv fn watch_until_end<T: marrow.kube.Resource + std.Json + std.Clone + std.Sto
             .Ok(.None) => return
             .Ok(.Some(event)) => move event
         }
+        note_contact(inf)
         let ev = marrow.kube.decode_watch_event<T>(raw) catch {
             err => fail name_undecodable(err, object_key_of_json(raw.object_json))
         }
@@ -563,6 +614,11 @@ pub fn Informer.run<T: marrow.kube.Resource + std.Json + std.Clone + std.Storabl
     let forced_relists = 0u64
     let nonce = 0u64
     let must_list = !inf.cache.has_synced()
+    if inf.metrics is .Some(metrics) {
+        // Counts from here until the first contact, so a replica that never gets through goes stale.
+        let gvr = marrow.kube.Resource.gvr<T>()
+        touch_informer_contact(metrics, gvr.group, gvr.resource, false)
+    }
     let longest_delay_ns = duration_to_u64_ns(inf.cfg.reconnect_backoff.max_delay)
 
     while !informer_stopping(cancel) {
@@ -577,6 +633,7 @@ pub fn Informer.run<T: marrow.kube.Resource + std.Json + std.Clone + std.Storabl
             }
             must_list = false
             failures = 0
+            note_contact(inf)
             if informer_stopping(cancel) { return }
         }
 
@@ -613,12 +670,71 @@ pub fn Informer.run<T: marrow.kube.Resource + std.Json + std.Clone + std.Storabl
     }
 }
 
+/// Like `run`, but until `start` fires changes reach only the store. Then every stored object is
+/// dispatched to the attached queues as if it had just been added, and later changes follow.
+///
+/// A standby uses this to keep its data current without a queue that grows with every object ever
+/// seen. Objects deleted before `start` are not dispatched: there is nothing left to reconcile.
+pub fn Informer.run_held<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    cancel: std.tasks.CancelToken,
+    start: std.tasks.CancelToken,
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } fails { Error } {
+    if !start.is_cancelled() {
+        inf.held.store(true, std.sync.Ordering.SeqCst)
+        run_until_start(inf, cancel, start)?
+        if informer_stopping(cancel) { return }
+        inf.held.store(false, std.sync.Ordering.SeqCst)
+        let items = inf.cache.list()
+        for i in 0..items.len() {
+            dispatch_diff_to_bindings(inf.bindings, StoreDiff.Added(items[i].clone()))
+        }
+    }
+    inf.run(cancel)?
+}
+
+/// Runs `inf` until `cancel` or `start` fires. An idle watch can block for a long time, so it is
+/// interrupted by cancelling its scope; the next watch resumes from the same `resourceVersion`.
+priv fn run_until_start<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    cancel: std.tasks.CancelToken,
+    start: std.tasks.CancelToken,
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } fails { Error } {
+    let phase_src = std.tasks.CancelSource.new()
+    defer phase_src.close()
+    let phase = phase_src.token()
+    scope {
+        let watch_tok = std.tasks.scope_token()
+        scope {
+            let waker = fork {
+                let s = phase_src.share()
+                defer s.close()
+                while !phase.is_cancelled() {
+                    if start.wait_timeout(START_POLL_NS) || cancel.is_cancelled() { s.cancel() }
+                }
+                watch_tok.cancel()
+            }
+            errdefer {
+                phase_src.cancel()
+                waker.join_ok()
+            }
+            inf.run(phase)?
+            phase_src.cancel()
+            waker.join_ok()
+        }
+    }
+}
+
 /// Closes `inf`, releasing its `Store<T>`, optional `RawCache`, and every attached `WorkQueue`.
 pub fn Informer.close<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     move inf: Informer<T>,
 ) {
-    let Informer { cfg: _, cache, bindings, raw_cache } = move inf
+    let Informer { cfg: _, cache, bindings, raw_cache, metrics, held: _ } = move inf
     Store.close(move cache)
+    match move metrics {
+        .Some(m) => MetricsRegistry.close(move m)
+        .None => {}
+    }
     match move raw_cache {
         .Some(rc) => RawCache.close(move rc)
         .None => {}

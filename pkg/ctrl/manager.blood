@@ -381,6 +381,7 @@ pub fn run_managed(
 priv fn run_informer<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     informer: Informer<T>,
     cancel: std.tasks.CancelToken,
+    start: std.tasks.CancelToken,
 ) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } fails { Error } {
     let done_src = std.tasks.CancelSource.new()
     defer done_src.close()
@@ -395,7 +396,7 @@ priv fn run_informer<T: marrow.kube.Resource + std.Json + std.Clone + std.Storab
                 done_src.cancel()
                 stopper.join_ok()
             }
-            informer.run(cancel) catch {
+            informer.run_held(cancel, start) catch {
                 err => {
                     std.Log.error("informer stopped", [std.log.Field.Str("error", std.text.show(err))])
                     fail err
@@ -407,12 +408,13 @@ priv fn run_informer<T: marrow.kube.Resource + std.Json + std.Clone + std.Storab
     }
 }
 
-/// Convenience runner coordinating an `Informer<T>` and `Controller<T>` worker pool inside
-/// `run_managed`. Workers start once the informer has synced, and are drained and joined on
-/// cancellation or lease loss.
+/// Convenience runner coordinating an `Informer<T>` and `Controller<T>` worker pool.
 ///
-/// The `"informer"` readiness check waits for the first sync only without leader election. With
-/// it, a standby is ready while it waits, and taking over does not make it unready.
+/// The informer runs from the start, outside `run_managed`, so a standby already has its data when
+/// it takes over. The lease is sought only after the first sync: a replica that cannot read the API
+/// must not lead. Workers start once the lease is held and first reconcile every object.
+///
+/// The `"informer"` readiness check turns true at the first sync and false when this ends.
 pub fn run_controller<
     T: marrow.kube.Resource + StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
 >(
@@ -422,46 +424,60 @@ pub fn run_controller<
     informer: Informer<T>,
     controller: Controller<T>,
 ) -> ManagerOutcome needs { marrow.kube.Api, ReconcileHandler, std.tasks.Tasks, std.sys.Clock, std.Log } fails { Error } {
-    probes.register_readiness("informer", config.leader_election.is_some() || informer.has_synced())
+    // Otherwise a mistake here would show only after the first sync.
+    if config.leader_election is .Some(lease) { lease.validate()? }
+    probes.register_readiness("informer", informer.has_synced())
     defer probes.set_ready("informer", false)
 
-    let inf_err: Option<Error> = .None
-    let outcome = run_managed(config, probes, cancel) { workload_cancel =>
-        let inner_src = std.tasks.CancelSource.new()
-        defer inner_src.close()
-        let inner_tok = inner_src.token()
-        let store = informer.store()
-        let reader = store.reader()
-        Store.close(move store)
-        defer StoreReader.close(move reader)
+    let stop_src = std.tasks.CancelSource.new()
+    defer stop_src.close()
+    let stop_tok = stop_src.token()
+    let start_src = std.tasks.CancelSource.new()
+    defer start_src.close()
+    let start_tok = start_src.token()
+    if config.leader_election is .None { start_src.cancel() }
+    let store = informer.store()
+    let reader = store.reader()
+    Store.close(move store)
+    defer StoreReader.close(move reader)
 
-        scope {
-            let fwd = fork {
-                let s = inner_src.share()
-                defer s.close()
-                if cancelled_before(workload_cancel, inner_tok) { s.cancel() }
-            }
-            let workers = fork {
-                while !reader.has_synced() && !inner_tok.wait_timeout(CANCEL_POLL_NS) {}
-                if !inner_tok.is_cancelled() {
-                    probes.set_ready("informer", true)
-                    controller.run_workers(inner_tok)
+    let inf_err: Option<Error> = .None
+    let led: Result<ManagerOutcome, Error> = .Ok(.Stopped)
+    scope {
+        let fwd = fork {
+            let s = stop_src.share()
+            defer s.close()
+            if cancelled_before(cancel, stop_tok) { s.cancel() }
+        }
+        let leader = fork {
+            let stop = stop_src.share()
+            defer stop.close()
+            let start = start_src.share()
+            defer start.close()
+            while !reader.has_synced() && !stop_tok.wait_timeout(CANCEL_POLL_NS) {}
+            let res: Result<ManagerOutcome, Error> = .Ok(.Stopped)
+            if !stop_tok.is_cancelled() {
+                probes.set_ready("informer", true)
+                res = try run_managed(config, probes, stop_tok) { workload_cancel =>
+                    start.cancel()
+                    controller.run_workers(workload_cancel)
                 }
             }
-
-            let inf_res = try run_informer(informer, inner_tok)
-            if inf_res is .Err(e) {
-                inf_err = .Some(move e)
-            }
-            probes.set_ready("informer", false)
-            inner_src.cancel()
-            workers.join_ok()
-            fwd.join_ok()
+            stop.cancel()
+            move res
         }
-    }?
+
+        let inf_res = try run_informer(informer, stop_tok, start_tok)
+        if inf_res is .Err(e) {
+            inf_err = .Some(move e)
+        }
+        stop_src.cancel()
+        led = leader.join_ok()
+        fwd.join_ok()
+    }
 
     if inf_err is .Some(e) {
         fail e
     }
-    outcome
+    led?
 }
