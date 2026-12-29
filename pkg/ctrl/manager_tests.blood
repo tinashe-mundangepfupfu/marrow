@@ -122,18 +122,15 @@ test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflic
             assert guard_a2.holder() == "pod-a"
         }
 
-        // 8. Injected 409 Conflict on update makes renew return false and invalidates guard
-        let conflict_on_update = marrow.kube.FaultPlan.new().on_op(.Update, 1, .Conflict409)
+        // 8. A real takeover makes renew return false and invalidates the guard
         let cfg_c = LeaseConfig.new("default", "conflict-lock", "pod-c").with_timings(10, 6, 2)
-        provide {
-            marrow.kube.Api.Memory(cluster),
-            marrow.kube.Api.Faults(conflict_on_update),
-        } {
+        provide { marrow.kube.Api.Memory(cluster) } {
             let seen_c = LeaseObservation.new()
             let opt_c = LeaseGuard.try_acquire(cfg_c, mut seen_c, 200u64, 200u64)?
             let .Some(guard_c) = move opt_c else { assert false; return }
             defer LeaseGuard.release(move guard_c)
             assert guard_c.is_valid()
+            take_over_lease("conflict-lock", "pod-d")?
             let ok_renew = guard_c.renew(202u64)?
             assert !ok_renew
             assert !guard_c.is_valid()
@@ -164,9 +161,6 @@ test "AC-310 run_managed lease-loss fencing joins inner worker BEFORE returning 
             .with_timings(6, 4, 1)
         let mgr_cfg = ManagerConfig.new("fenced-mgr").with_leader_election(lease_cfg)
 
-        // Inject 409 Conflict on the 1st lease renew (Update) so leader loses lease cleanly!
-        let faults = marrow.kube.FaultPlan.new().on_op(.Update, 1, .Conflict409)
-
         let heartbeats = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move heartbeats)
         let worker_joined = std.sync.Shared.new_atomic<bool>(false)
@@ -174,11 +168,10 @@ test "AC-310 run_managed lease-loss fencing joins inner worker BEFORE returning 
         let leader_ready_during_work = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic(move leader_ready_during_work)
 
-        provide {
-            marrow.kube.Api.Memory(cluster),
-            marrow.kube.Api.Faults(faults),
-        } {
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let taken: Option<()> = .None
             let outcome = run_managed(mgr_cfg, probes, cancel_tok) { w_cancel =>
+                taken = try take_over_lease("fenced-lock", "rival")
                 leader_ready_during_work.with { a =>
                     a.store(probes.check_ready().healthy, std.sync.Ordering.SeqCst)
                 }
@@ -199,6 +192,8 @@ test "AC-310 run_managed lease-loss fencing joins inner worker BEFORE returning 
                     worker.join_ok()
                 }
             }?
+
+            assert taken is .Some(_)
 
             // CRITICAL FENCING ASSERTIONS:
             assert outcome == ManagerOutcome.LeaseLost

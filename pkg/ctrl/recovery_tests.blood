@@ -255,3 +255,192 @@ test "A renewal that hangs stops the workload before another candidate can take 
         }
     }
 }
+
+priv fn take_one(left: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    let n = left.with { a => a.load(std.sync.Ordering.SeqCst) }
+    if n == 0 { return false }
+    left.with { a => a.store(n - 1, std.sync.Ordering.SeqCst) }
+    true
+}
+
+/// Applies the first `lost` updates and then reports a dropped connection instead of the reply.
+priv layer LostUpdateReplies(lost: std.sync.Shared<std.sync.Atomic<u64>>): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.get(gvr, ns, name)? }
+    fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } { marrow.kube.Api.list(gvr, ns, options)? }
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.create(gvr, ns, body)? }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
+        let saved = marrow.kube.Api.update(gvr, ns, name, body)?
+        if take_one(lost) {
+            fail marrow.kube.Error.Transport(.StreamClosed { detail: "reply lost" })
+        }
+        saved
+    }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch_status(gvr, ns, name, kind, body)? }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update_status(gvr, ns, name, body)? }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.apply(gvr, ns, name, options, body)? }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } { marrow.kube.Api.delete(gvr, ns, name, options)? }
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } { marrow.kube.Api.watch(gvr, ns, options)? }
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_next(id)? }
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_try_next(id)? }
+    fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
+}
+
+/// Makes `holder` the holder of an existing Lease, as a real takeover does.
+priv fn take_over_lease(name: str, holder: str) needs { marrow.kube.Api } fails { marrow.kube.Error } {
+    let lease = marrow.kube.get<Lease>("default", name)?
+    lease.spec.holder_identity = .Some(holder.clone())
+    lease.spec.lease_transitions = .Some((lease.spec.lease_transitions ?? 0u64) + 1)
+    let _ = marrow.kube.update<Lease>(lease)?
+}
+
+test "A renewal whose reply was lost keeps leadership" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lost = std.sync.Shared.new_atomic<u64>(1)
+        defer std.sync.Shared.release_atomic(move lost)
+        let cfg_a = LeaseConfig.new("default", "lossy", "pod-a").with_timings(10, 6, 2)
+        let cfg_b = LeaseConfig.new("default", "lossy", "pod-b").with_timings(10, 6, 2)
+        provide { marrow.kube.Api.Memory(cluster), LostUpdateReplies(lost) } {
+            let seen_a = LeaseObservation.new()
+            let seen_b = LeaseObservation.new()
+            {
+                let opt = LeaseGuard.try_acquire(cfg_a, mut seen_a, 1000u64, 0u64)?
+                let .Some(guard) = move opt else { assert false; return }
+                defer LeaseGuard.release(move guard)
+                assert (try guard.renew(1002u64)).is_err()
+                assert guard.renew(1004u64)?
+                assert guard.is_valid()
+
+                let other = LeaseGuard.try_acquire(cfg_b, mut seen_b, 1005u64, 5u64)?
+                let blocked = other is .None
+                release_opt_guard(move other)
+                assert blocked
+                let lease = marrow.kube.get<Lease>("default", "lossy")?
+                assert lease.spec.holder_identity == .Some("pod-a")
+                assert lease.spec.lease_transitions == .Some(0u64)
+
+                // The last reply before shutdown can be lost as well.
+                lost.with { a => a.store(1, std.sync.Ordering.SeqCst) }
+                assert (try guard.renew(1006u64)).is_err()
+            }
+            assert marrow.kube.get<Lease>("default", "lossy")?.spec.holder_identity is .None
+        }
+    }
+}
+
+test "A conflicting Lease write is retried while the holder is unchanged" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let faults = marrow.kube.FaultPlan.new()
+            .on_op(.Update, 1, .Conflict409)
+            .on_op(.Update, 3, .Conflict409)
+            .on_op(.Update, 4, .Conflict409)
+            .on_op(.Update, 5, .Conflict409)
+        let cfg = LeaseConfig.new("default", "busy", "pod-a").with_timings(10, 6, 2)
+        provide { marrow.kube.Api.Memory(cluster), marrow.kube.Api.Faults(faults) } {
+            let seen = LeaseObservation.new()
+            let opt = LeaseGuard.try_acquire(cfg, mut seen, 1000u64, 0u64)?
+            let .Some(guard) = move opt else { assert false; return }
+            defer LeaseGuard.release(move guard)
+            assert guard.renew(1002u64)?
+            // Endless conflicts are reported as an error, so the renew deadline still applies.
+            assert (try guard.renew(1004u64)).is_err()
+            assert guard.is_valid()
+            assert guard.renew(1006u64)?
+        }
+    }
+}
+
+test "A takeover or a deleted Lease ends leadership" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        provide { marrow.kube.Api.Memory(cluster) } {
+            for deleted in [false, true] {
+                let name = if deleted { "deleted" } else { "taken" }
+                let seen = LeaseObservation.new()
+                let cfg = LeaseConfig.new("default", name, "pod-a").with_timings(10, 6, 2)
+                let opt = LeaseGuard.try_acquire(cfg, mut seen, 1000u64, 0u64)?
+                let .Some(guard) = move opt else { assert false; return }
+                defer LeaseGuard.release(move guard)
+                if deleted {
+                    marrow.kube.delete<Lease>("default", name, marrow.kube.DeleteOptions.new())?
+                } else {
+                    take_over_lease(name, "pod-b")?
+                }
+                assert !guard.renew(1002u64)?
+                assert !guard.is_valid()
+            }
+            assert marrow.kube.get<Lease>("default", "taken")?.spec.holder_identity == .Some("pod-b")
+        }
+    }
+}
+
+test "A manager keeps working when a Lease reply is lost" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let probes = ProbeRegistry.new()
+        defer ProbeRegistry.close(move probes)
+        let lost = std.sync.Shared.new_atomic<u64>(1)
+        defer std.sync.Shared.release_atomic(move lost)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let mgr = ManagerConfig.new("lossy").with_leader_election(
+            LeaseConfig.new("default", "lossy-mgr", "pod-a").with_timings(10, 6, 2),
+        )
+        provide { marrow.kube.Api.Memory(cluster), LostUpdateReplies(lost) } {
+            let fenced = true
+            let outcome = run_managed(mgr, probes, cancel_src.token()) { workload =>
+                fenced = workload.wait_timeout(30_000_000_000u64)
+            }?
+            assert !fenced
+            assert outcome == .Stopped
+        }
+    }
+}
+
+test "Attaching a finalizer clears the failures counted before it" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = marrow.kube.MemoryCluster.new().with_resource(
+            marrow.kube.Resource.gvr<TestWidget>(),
+            marrow.kube.ResourceOptions.namespaced_with_status(),
+        )
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "app", "v1", 1))?
+        let events = MemoryEvents.new()
+        defer MemoryEvents.close(move events)
+        let state = widget_handler_state_new(.Some("demo.marrow.io/finalizer"), false, false)
+        defer widget_handler_state_close(move state)
+        let cfg = ControllerConfig.new("finalizer").with_queue_config(RateLimiterConfig.fast_for_tests())
+        let ctrl = Controller.new<TestWidget>(cfg)
+        defer Controller.close(move ctrl)
+        let queue = ctrl.queue()
+        defer WorkQueue.close(move queue)
+        let key = marrow.core.NamespacedName.new("default", "app")
+        ctrl.enqueue(key)
+        provide {
+            std.sys.Clock.Test,
+            marrow.kube.Api.Memory(cluster),
+            marrow.kube.Api.Faults(marrow.kube.FaultPlan.new().on_op(.Patch, 1, .Conflict409)),
+            EventRecorder.Memory(events),
+            WidgetReconcileHandler(state),
+        } {
+            assert (try ctrl.step_once()).is_err()
+            assert queue.num_requeues(key) == 1
+            std.sys.Clock.TestControl.advance(std.time.seconds(1))
+            let report = ctrl.step_once()?
+            assert report is .Some(r) && r.action == .FinalizerAdded
+            assert queue.num_requeues(key) == 0
+            assert queue.ready_len() == 1
+        }
+    }
+}
