@@ -389,3 +389,20 @@ test "json_semantic_eq and apply_if_changed skip no-op writes" {
         }
     }
 }
+
+priv fn apply_without_message(raw: str) -> RawApplyResult fails { Error } {
+    handle_apply_json<TestWidget, TestWidgetStatus>(raw) { _obj, mut status =>
+        let _ = status.set_ready(true, "Synced", "", "2026-01-15T12:30:00Z")
+        .Done
+    }?
+}
+
+test "a stored condition without a message is no reason to write the status again" {
+    let object = std.json.encode(make_widget("default", "app", "v1", 1))
+    let first = apply_without_message(object)?
+    let .Some(written) = first.updated_status_json else { assert false; return }
+    assert written.contains("\"message\":\"\"")
+    assert apply_without_message(written)?.updated_status_json is .None
+    // Written by another client, or by an older Marrow.
+    assert apply_without_message(written.replace(",\"message\":\"\"", ""))?.updated_status_json is .None
+}

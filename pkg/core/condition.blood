@@ -154,10 +154,9 @@ impl std.Json for Condition {
             std.json.put(mut out, mut at, ",\"reason\":")
             std.json.put_str(mut out, mut at, x.reason)
         }
-        if !x.message.is_empty() {
-            std.json.put(mut out, mut at, ",\"message\":")
-            std.json.put_str(mut out, mut at, x.message)
-        }
+        // The conditions schema requires this field, even when it is empty.
+        std.json.put(mut out, mut at, ",\"message\":")
+        std.json.put_str(mut out, mut at, x.message)
         std.json.put(mut out, mut at, "}")
     }
 
