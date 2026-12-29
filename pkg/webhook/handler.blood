@@ -184,12 +184,18 @@ pub fn handle_validate_with_schema(
 ///
 /// When the mutated object is semantically identical to `request.object`, `patch` and `patchType`
 /// are omitted from the response (zero-op mutation).
+///
+/// A DELETE has no `request.object`, so there is nothing to default: it is allowed without calling
+/// `mutate`.
 pub fn handle_mutate<T: std.Json>(
     req_json: str,
     mutate: (T, Operation) -> T fails E,
 ) -> str fails { Error, E } {
     let req = require_admission_request(req_json)?
     let uid = req.uid.clone()
+    if req.operation == .Delete && req.object_json.is_none() {
+        return encode_admission_review(AdmissionReview.for_response(AdmissionResponse.allow(uid)))
+    }
     let .Some(obj_raw) = req.object_json else {
         fail Error.invalid_review("AdmissionRequest '${uid}' is missing 'object' payload")
     }
