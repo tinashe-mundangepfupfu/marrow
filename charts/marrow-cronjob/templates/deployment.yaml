@@ -5,9 +5,14 @@ metadata:
   namespace: {{ .Release.Namespace | quote }}
   name: marrow-cronjob
 spec:
-  replicas: 1
+  replicas: {{ include "marrow.replicas" (list "replicaCount" .Values.replicaCount) }}
+  # A version that cannot read the API never becomes ready, so its rollout stalls and the replicas
+  # that work stay.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: marrow-cronjob
@@ -17,6 +22,16 @@ spec:
         app.kubernetes.io/name: marrow-cronjob
     spec:
       serviceAccountName: marrow-cronjob
+      # A stopping leader drains for up to 25 seconds before it releases the lease.
+      terminationGracePeriodSeconds: 30
+      # Preferred only, so that a cluster with one node still runs every replica.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: marrow-cronjob
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -31,6 +46,7 @@ spec:
             - $(WATCH_NAMESPACE)
             - --probe-addr
             - 0.0.0.0:8081
+            - --leader-elect
           env:
             - name: WATCH_NAMESPACE
               valueFrom:
