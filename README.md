@@ -28,7 +28,7 @@ Not ready:
 
 - Blood is pre-1.0, so a compiler upgrade can break your code.
 - The C code for webhook HTTPS is new. Nobody outside the project has audited it.
-- Tested up to 5,000 CronJobs with 10,000 Jobs, against a fake API server. The longest soak test ran 5 minutes, so slow leaks and behavior over days are unknown.
+- Tested up to 5,000 CronJobs with 10,000 Jobs, against a fake API server. The longest soak test ran 15 minutes, so slow leaks and behavior over days are unknown.
 - One primary and one owned resource type per process.
 - Release images are Linux AMD64 only.
 

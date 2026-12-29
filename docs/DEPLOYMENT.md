@@ -37,7 +37,7 @@ Remove custom resources while their manager can still process finalizers. Undepl
 
 ## Failures
 
-Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `marrow_reconcile_total{result="error"}` counts them. A cleared quota, permission or conflict needs no restart.
+Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `marrow_reconcile_total{result="error"}` counts them. A cleared quota, permission or conflict needs no restart. After a burst of 100, all retries together run at 10 per second (`RateLimiterConfig`), so when an outage fails thousands of reconciles, the backlog takes minutes to clear.
 
 One reconcile may take 30 seconds (`--reconcile-timeout-secs`) and two run at the same time (`--concurrency`).
 
