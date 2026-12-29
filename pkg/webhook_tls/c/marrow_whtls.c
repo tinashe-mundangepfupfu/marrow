@@ -90,6 +90,8 @@
 #define EVICT_WAIT_MS 100
 /* Fixed sizes keep the kernel from growing buffers to megabytes per connection. */
 #define SOCKET_BUFFER_BYTES (64 * 1024)
+/* Sorts before every accept time: a connection that only waits for its client to close goes first. */
+#define FINISHED 1
 /* Key updates and the like. Real clients send next to none in the life of a connection. */
 #define MAX_POST_HANDSHAKE_MESSAGES 32
 
@@ -121,7 +123,7 @@ typedef struct conn {
     struct conn *next; /* link in free_list or done_list; guarded by server->mu */
     /* Guarded by server->mu, because the acceptor and other connections read them to evict. */
     bool open;          /* fd is a live socket of a running thread */
-    int64_t idle_since; /* accept time, 0 once a request has begun */
+    int64_t idle_since; /* accept time, 0 during a request, FINISHED after its answer */
     int64_t busy_since; /* when it began, 0 before */
     size_t charged;     /* bytes of the budget this connection holds */
     int64_t large_since; /* when it reserved room for a large request, or 0 */
@@ -440,6 +442,14 @@ static void set_busy(conn_t *c) {
 }
 
 enum charge_result { CHARGED, NO_ROOM, NO_LARGE_TURN };
+
+/* The answer is out, so nothing is lost when the connection has to make room. */
+static void set_finished(conn_t *c) {
+    server_t *s = c->server;
+    pthread_mutex_lock(&s->mu);
+    c->idle_since = FINISHED;
+    pthread_mutex_unlock(&s->mu);
+}
 
 /* Charges `c` for `forwarded` request bytes, or says what it has to wait for. */
 static enum charge_result try_charge(conn_t *c, size_t forwarded) {
@@ -797,7 +807,10 @@ static void serve_connection(conn_t *c, SSL *ssl, int fd) {
             SSL_shutdown(ssl);
         }
         close_upstream(c, up, in);
-        if (complete) linger(c, fd, in);
+        if (complete) {
+            set_finished(c);
+            linger(c, fd, in);
+        }
     }
     /* Reviews can contain Secrets. */
     OPENSSL_cleanse(buffers, 2 * CHUNK);
@@ -855,8 +868,8 @@ static void deadline_after(int64_t ms, struct timespec *out) {
 }
 
 /*
- * Closes the connection that has been without a request the longest, and failing that the oldest
- * request that the API server has given up on. Waits briefly for its slot. Without this, clients
+ * Closes a connection that has had its answer, or the one that has waited longest without sending a
+ * request, or failing that the oldest request that the API server has given up on. Waits briefly for its slot. Without this, clients
  * that only hold connections open would lock everyone else out.
  */
 static void make_room(server_t *s) {

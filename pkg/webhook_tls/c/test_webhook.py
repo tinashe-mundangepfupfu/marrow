@@ -526,6 +526,15 @@ def idle_clients_make_room():
         assert 1 <= server.log().count("oldest inactive connections closed") <= 2, server.log()
         for sock in idle:
             sock.close()
+    # Clients that have had their answer but do not close must not hold their places either.
+    with Server() as server:
+        served = [connect(server) for _ in range(512)]
+        for sock in served:
+            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+        for i in range(30):
+            check_review(server, f"after-{i}")
+        for sock in served:
+            sock.close()
 
 
 def handshake_failures_are_logged():
