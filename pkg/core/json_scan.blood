@@ -1,0 +1,223 @@
+namespace marrow.core
+
+/// Walks the outline of a JSON document and steps over values without decoding them.
+///
+/// `std.json` refuses more than 128 levels, but a custom resource may legally nest deeper, and one such
+/// object must not make a whole LIST or watch event unreadable. `skip` has no such limit: it does not
+/// recurse, and takes time and memory in proportion to the value. Everything it passes over is
+/// checked, so malformed JSON fails.
+///
+/// Call `enter_object` and then `next_key` until it returns `.None`, or `enter_array` and `next_item`.
+/// After each key or item, consume the value with `skip` or by entering it and reading to its end.
+@derive(Copy)
+pub struct JsonScan {
+    priv at: u64,
+    /// The scan has just entered an object or array, so no comma is due.
+    priv fresh: bool,
+}
+
+/// Starts a scan at the beginning of a document.
+pub fn JsonScan.new() -> JsonScan { JsonScan { at: 0, fresh: false } }
+
+/// Starts a scan at a value inside a larger document, such as one that `skip` returned.
+pub fn JsonScan.inside(span: ByteSpan) -> JsonScan { JsonScan { at: span.start, fresh: false } }
+
+priv fn scan_error(at: u64, message: str) -> MetaParseError {
+    MetaParseError {
+        path: "byte ${at}",
+        message: message.clone(),
+        hint: "provide a complete and valid JSON document",
+    }
+}
+
+/// Fails unless the next byte that is not white space is `want`, and passes it.
+priv fn expect_byte(raw: [u8], mut at: u64, want: u8, message: str) fails { MetaParseError } {
+    let start = std.json.skip_ws(raw, at)
+    if start >= raw.len || raw[start] != want { fail scan_error(start, message) }
+    at = start + 1
+}
+
+/// Returns the first byte of the next value: `{`, `[`, `"`, or that of a number or literal. Returns
+/// `0` at the end of the input.
+pub fn JsonScan.peek(s: JsonScan, raw: [u8]) -> u8 {
+    let at = std.json.skip_ws(raw, s.at)
+    if at < raw.len { raw[at] } else { 0u8 }
+}
+
+/// Returns where the current value begins, or where the last one ended once it has been consumed.
+pub fn JsonScan.position(s: JsonScan) -> u64 { s.at }
+
+/// Enters an object.
+pub fn JsonScan.enter_object(mut s: JsonScan, raw: [u8]) fails { MetaParseError } {
+    expect_byte(raw, mut s.at, '{', "expected a JSON object")?
+    s.fresh = true
+}
+
+/// Enters an array.
+pub fn JsonScan.enter_array(mut s: JsonScan, raw: [u8]) fails { MetaParseError } {
+    expect_byte(raw, mut s.at, '[', "expected a JSON array")?
+    s.fresh = true
+}
+
+/// Passes the comma before the next member or item, or the end of the container. Returns `false` at
+/// the end.
+priv fn next_in(mut s: JsonScan, raw: [u8], close: u8) -> bool fails { MetaParseError } {
+    let at = std.json.skip_ws(raw, s.at)
+    if at < raw.len && raw[at] == close {
+        s.at = at + 1
+        s.fresh = false
+        return false
+    }
+    if !s.fresh { expect_byte(raw, mut at, ',', "expected a comma or the end of the object or array")? }
+    s.at = std.json.skip_ws(raw, at)
+    s.fresh = false
+    true
+}
+
+/// Moves to the value of the next member and returns the span of its key without the quotes. Compare
+/// it with `std.json.key_eq`. Returns `.None` once the object has ended.
+pub fn JsonScan.next_key(mut s: JsonScan, raw: [u8]) -> Option<ByteSpan> fails { MetaParseError } {
+    if !next_in(mut s, raw, '}')? { return .None }
+    if s.peek(raw) != '"' { fail scan_error(s.at, "expected an object key") }
+    let key = s.skip(raw)?
+    expect_byte(raw, mut s.at, ':', "expected a colon after an object key")?
+    s.at = std.json.skip_ws(raw, s.at)
+    .Some(ByteSpan { start: key.start + 1, end: key.end - 1 })
+}
+
+/// Moves to the next item of an array. Returns `false` once the array has ended.
+pub fn JsonScan.next_item(mut s: JsonScan, raw: [u8]) -> bool fails { MetaParseError } {
+    next_in(mut s, raw, ']')?
+}
+
+/// Steps over one value, however deep it nests, and returns its span.
+pub fn JsonScan.skip(mut s: JsonScan, raw: [u8]) -> ByteSpan fails { MetaParseError } {
+    let start = std.json.skip_ws(raw, s.at)
+    let end = start
+    // Much faster than `skip_deep`, and refuses only the depth of valid input.
+    let shallow = try std.json.skip_value_at(raw, mut end, 0u64)
+    if shallow is .Err(bad) {
+        if start >= raw.len || (raw[start] != '{' && raw[start] != '[') {
+            fail scan_error(start, bad.format())
+        }
+        end = skip_deep(raw, start)?
+    }
+    s.at = end
+    s.fresh = false
+    ByteSpan { start: start, end: end }
+}
+
+/// Fails when anything but white space follows.
+pub fn JsonScan.finish(s: JsonScan, raw: [u8]) fails { MetaParseError } {
+    let at = std.json.skip_ws(raw, s.at)
+    if at < raw.len { fail scan_error(at, "unexpected data after the JSON document") }
+}
+
+/// Returns the end of the object or array at `start`. Keeps one byte for each open container.
+priv fn skip_deep(raw: [u8], start: u64) -> u64 fails { MetaParseError } {
+    let open = std.bytes.Bytes.new()
+    let s = JsonScan { at: start, fresh: false }
+    while true {
+        // A value begins here.
+        let first = s.peek(raw)
+        if first == '{' {
+            s.enter_object(raw)?
+            open.push_byte('{')
+        } else if first == '[' {
+            s.enter_array(raw)?
+            open.push_byte('[')
+        } else {
+            let _ = skip_scalar(mut s, raw)?
+        }
+        // Close every container that ends here, up to the next value.
+        while true {
+            let depth = open.len()
+            if depth == 0 { return s.at }
+            let more = if open.view_of()[depth - 1] == '{' { next_scalar_key(mut s, raw)? } else { s.next_item(raw)? }
+            if more { break }
+            open.truncate(depth - 1)
+        }
+    }
+    start
+}
+
+priv fn skip_scalar(mut s: JsonScan, raw: [u8]) fails { MetaParseError } {
+    let at = std.json.skip_ws(raw, s.at)
+    std.json.skip_value_at(raw, mut at, 0u64) catch { bad => fail scan_error(at, bad.format()) }
+    s.at = at
+    s.fresh = false
+}
+
+priv fn next_scalar_key(mut s: JsonScan, raw: [u8]) -> bool fails { MetaParseError } {
+    s.next_key(raw)? is .Some(_)
+}
+
+/// Finds the member `name` of `metadata` in a Kubernetes object, reading no further than needed.
+/// Returns `.None` when the object has no such member.
+pub fn find_metadata_member(raw: [u8], name: str) -> Option<ByteSpan> fails { MetaParseError } {
+    let s = JsonScan.new()
+    s.enter_object(raw)?
+    while s.next_key(raw)? is .Some(key) {
+        if !std.json.key_eq(key.as_bytes(raw), "metadata") {
+            let _ = s.skip(raw)?
+            continue
+        }
+        if s.peek(raw) != '{' { return .None }
+        s.enter_object(raw)?
+        while s.next_key(raw)? is .Some(member) {
+            let value = s.skip(raw)?
+            if std.json.key_eq(member.as_bytes(raw), name) { return .Some(value) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Returns the spans of the items of a Kubernetes LIST response.
+pub fn list_item_spans(raw: [u8]) -> Vec<ByteSpan> fails { MetaParseError } {
+    let out: Vec<ByteSpan> = []
+    let s = JsonScan.new()
+    s.enter_object(raw)?
+    while s.next_key(raw)? is .Some(key) {
+        if !std.json.key_eq(key.as_bytes(raw), "items") || s.peek(raw) != '[' {
+            let _ = s.skip(raw)?
+            continue
+        }
+        s.enter_array(raw)?
+        while s.next_item(raw)? { out.push(s.skip(raw)?) }
+    }
+    s.finish(raw)?
+    out
+}
+
+/// Decodes the JSON string at `span`. Returns `.None` for a value of another type.
+pub fn json_string_at(raw: [u8], span: ByteSpan) -> Option<str> {
+    if span.is_empty() || raw[span.start] != '"' { return .None }
+    let at = span.start
+    try std.json.get_str(raw, mut at)
+}
+
+/// UIDs of the owners of a Kubernetes object, whatever the rest of it looks like. Ignores a reference
+/// without a readable UID.
+pub fn owner_uids(raw: [u8]) -> Vec<str> fails { MetaParseError } {
+    let out: Vec<str> = []
+    let .Some(refs) = find_metadata_member(raw, "ownerReferences")? else { return out }
+    let s = JsonScan.inside(refs)
+    if s.peek(raw) != '[' { return out }
+    s.enter_array(raw)?
+    while s.next_item(raw)? {
+        if s.peek(raw) != '{' {
+            let _ = s.skip(raw)?
+            continue
+        }
+        s.enter_object(raw)?
+        while s.next_key(raw)? is .Some(key) {
+            let value = s.skip(raw)?
+            if !std.json.key_eq(key.as_bytes(raw), "uid") { continue }
+            if json_string_at(raw, value) is .Some(uid) {
+                if !uid.is_empty() { out.push(move uid) }
+            }
+        }
+    }
+    out
+}

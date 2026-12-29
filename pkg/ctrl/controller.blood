@@ -182,19 +182,27 @@ priv fn primary_keys<T: marrow.kube.Resource>(
     out
 }
 
-/// Keys of the controller owners of kind `T` in an object's JSON.
-priv fn owner_keys<T: marrow.kube.Resource>(json: str) -> Vec<marrow.core.NamespacedName> fails { Error } {
-    let obj = std.json.decode<OwnedObject>(json) catch {
-        err => fail Error.decode("owned object", err.format())
+/// Keys of the controller owners of kind `T` of an object in `ns`. Reads only the owner references, so
+/// the owner also hears of a child that it cannot decode. If its reconciler reads its children, it
+/// then fails visibly instead of taking that one for missing and creating another.
+priv fn owner_keys<T: marrow.kube.Resource>(
+    ns: str,
+    json: str,
+) -> Vec<marrow.core.NamespacedName> fails { Error } {
+    let span = marrow.core.find_metadata_member(json, "ownerReferences") catch {
+        err => fail Error.decode("owned object", std.text.show(err))
     }
+    let .Some(refs) = span else { return [] }
+    let owners = std.json.decode_bytes<Option<Vec<marrow.core.OwnerReference>>>(refs.as_bytes(json)) catch {
+        err => fail Error.decode("metadata.ownerReferences", err.format())
+    } ?? []
     let gvk = marrow.kube.Resource.gvk<T>()
     let api_version = gvk.api_version()
     let out: Vec<marrow.core.NamespacedName> = []
-    for i in 0..obj.metadata.owner_references.len() {
-        let owner = obj.metadata.owner_references[i]
-        if owner.is_controller() && owner.kind == gvk.kind && owner.api_version == api_version {
+    for i in 0..owners.len() {
+        if owners[i].is_controller() && owners[i].kind == gvk.kind && owners[i].api_version == api_version {
             // A cluster-scoped owner has no namespace, whatever its child has.
-            out.push(marrow.core.NamespacedName.new(effective_ns_for<T>(obj.metadata.ns), owner.name))
+            out.push(marrow.core.NamespacedName.new(effective_ns_for<T>(ns), owners[i].name))
         }
     }
     out
@@ -324,7 +332,7 @@ priv fn keys_to_reconcile<T: marrow.kube.Resource + std.Json + std.Clone>(
                 []
             }
         }
-        .Owner => if json.is_empty() { [] } else { owner_keys<T>(json)? }
+        .Owner => if json.is_empty() { [] } else { owner_keys<T>(event.key.ns, json)? }
         .Mapped(keys_of) => if json.is_empty() { [] } else { primary_keys<T>(keys_of(json).clone()?) }
     }
     let due = seen.concerns[event.rule].primaries_of.remove(event.key) ?? Set.new<marrow.core.NamespacedName>()
@@ -337,4 +345,18 @@ priv fn keys_to_reconcile<T: marrow.kube.Resource + std.Json + std.Clone>(
         seen.concerns[event.rule].primaries_of.insert(event.key.clone(), move concerned)
     }
     due.items_view().to_vec()
+}
+
+/// The keys to reconcile for an `event` whose object does not decode: the object itself if it is a
+/// primary, and otherwise the primaries that it concerned when it last did.
+priv fn keys_for_undecodable<T>(
+    seen: ControllerView<T>,
+    event: FeedEvent,
+) -> Vec<marrow.core.NamespacedName> {
+    if event.rule == 0 { return [event.key.clone()] }
+    if seen.concerns[event.rule].primaries_of.lookup(event.key) is .Some(users) {
+        users.items_view().to_vec()
+    } else {
+        []
+    }
 }

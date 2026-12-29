@@ -199,6 +199,9 @@ priv fn perform_request(req: HttpRequest) -> HttpResponse needs { Transport } fa
 priv struct LiveWatchSlot {
     stream: ByteStream,
     buf: std.bytes.Bytes,
+    /// Bytes at the start of `buf` that are known to hold no line end. A large object arrives in many
+    /// chunks, and looking at all of them again for each would take quadratic time.
+    searched: u64,
     eof: bool,
 }
 
@@ -215,7 +218,7 @@ priv fn new_live_watch_table() -> std.sync.Shared<std.sync.Mutex<LiveWatchTable>
 priv fn drop_live_watch_slot(move slot_opt: Option<LiveWatchSlot>) {
     match move slot_opt {
         .Some(slot) => {
-            let LiveWatchSlot { stream, buf: _, eof: _ } = move slot
+            let LiveWatchSlot { stream, buf: _, searched: _, eof: _ } = move slot
             let _ = stream.into_raw_id()
         }
         .None => {}
@@ -239,6 +242,7 @@ priv fn register_live_watch(
         let slot = LiveWatchSlot {
             stream: move stream,
             buf: std.bytes.Bytes.with_capacity(4096),
+            searched: 0,
             eof: false,
         }
         for i in 0..inner.slots.len() {
@@ -259,10 +263,15 @@ priv enum PollLineResult {
     Eof,
 }
 
-priv fn extract_line_from_bytes(mut buf: std.bytes.Bytes, eof: bool) -> Option<Vec<u8>> {
+/// Takes the first line out of `buf`. Without a whole line it moves `searched` to the end.
+priv fn extract_line_from_bytes(
+    mut buf: std.bytes.Bytes,
+    mut searched: u64,
+    eof: bool,
+) -> Option<Vec<u8>> {
     let view = buf.view_of()
     let nl_pos: Option<u64> = .None
-    for i in 0..view.len {
+    for i in searched..view.len {
         if view[i] == '\n' {
             nl_pos = .Some(i)
             break
@@ -281,6 +290,7 @@ priv fn extract_line_from_bytes(mut buf: std.bytes.Bytes, eof: bool) -> Option<V
             rem.push_bytes(view[rem_start..view.len])
         }
         buf = move rem
+        searched = 0
         return .Some(move line)
     }
     if eof && view.len > 0 {
@@ -290,8 +300,10 @@ priv fn extract_line_from_bytes(mut buf: std.bytes.Bytes, eof: bool) -> Option<V
             line.push(view[i])
         }
         buf.clear()
+        searched = 0
         return .Some(move line)
     }
+    searched = view.len
     .None
 }
 
@@ -316,8 +328,8 @@ priv fn poll_watch_table_line(
         let idx = id - 1
         let taken = std.mem.replace(mut inner.slots[idx], .None)
         let .Some(slot) = move taken else { return PollLineResult.Eof }
-        let LiveWatchSlot { stream, buf, eof } = move slot
-        let line_opt = extract_line_from_bytes(mut buf, eof)
+        let LiveWatchSlot { stream, buf, searched, eof } = move slot
+        let line_opt = extract_line_from_bytes(mut buf, mut searched, eof)
         let res = if line_opt is .Some(line) {
             PollLineResult.Line(move line)
         } else if eof {
@@ -327,7 +339,7 @@ priv fn poll_watch_table_line(
         }
         let put_back = std.mem.replace(
             mut inner.slots[idx],
-            Option.Some(LiveWatchSlot { stream: move stream, buf: move buf, eof: eof }),
+            Option.Some(LiveWatchSlot { stream: move stream, buf: move buf, searched: searched, eof: eof }),
         )
         drop_live_watch_slot(move put_back)
         res
@@ -346,14 +358,14 @@ priv fn append_watch_chunk(
         let idx = id - 1
         let taken = std.mem.replace(mut inner.slots[idx], .None)
         let .Some(slot) = move taken else { return false }
-        let LiveWatchSlot { stream, buf, eof } = move slot
+        let LiveWatchSlot { stream, buf, searched, eof } = move slot
         match chunk {
             .Data(bytes) => buf.push_bytes(bytes.view_of())
             .Eof => eof = true
         }
         let put_back = std.mem.replace(
             mut inner.slots[idx],
-            Option.Some(LiveWatchSlot { stream: move stream, buf: move buf, eof: eof }),
+            Option.Some(LiveWatchSlot { stream: move stream, buf: move buf, searched: searched, eof: eof }),
         )
         drop_live_watch_slot(move put_back)
         true
@@ -372,7 +384,7 @@ priv fn remove_live_watch(
         let taken = std.mem.replace(mut inner.slots[idx], .None)
         match move taken {
             .Some(slot) => {
-                let LiveWatchSlot { stream, buf: _, eof: _ } = move slot
+                let LiveWatchSlot { stream, buf: _, searched: _, eof: _ } = move slot
                 .Some(stream.into_raw_id())
             }
             .None => .None

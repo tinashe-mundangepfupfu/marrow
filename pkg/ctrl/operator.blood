@@ -264,7 +264,8 @@ priv fn queue_change<T: marrow.kube.Resource + std.Json + std.Clone>(
             ])
             // The reconcile fails on it as well, which counts it and retries it. A reconciler that
             // lists other undecodable objects fails too, so it never takes one for missing.
-            if event.rule == 0 { ctrl.enqueue(event.key) }
+            let keys = keys_for_undecodable(seen, event)
+            for i in 0..keys.len() { ctrl.enqueue(keys[i]) }
         }
     }
 }
