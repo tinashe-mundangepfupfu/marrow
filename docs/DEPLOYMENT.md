@@ -37,7 +37,7 @@ Remove custom resources while their manager can still process finalizers. Undepl
 
 ## Failures
 
-Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `marrow_reconcile_total{result="error"}` counts them. A cleared quota, permission or conflict needs no restart. After a burst of 100, all retries together run at 10 per second (`RateLimiterConfig`), so when an outage fails thousands of reconciles, the backlog takes minutes to clear.
+Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `controller_runtime_reconcile_errors_total` counts them. A cleared quota, permission or conflict needs no restart. After a burst of 100, all retries together run at 10 per second (`RateLimiterConfig`), so when an outage fails thousands of reconciles, the backlog takes minutes to clear.
 
 One reconcile may take 30 seconds (`--reconcile-timeout-secs`) and two run at the same time (`--concurrency`).
 
@@ -45,7 +45,7 @@ One reconcile may take 30 seconds (`--reconcile-timeout-secs`) and two run at th
 
 The manifests run two replicas with `--leader-elect`. One leads and does the work. The other has its data loaded and stands by.
 
-- **Ready** means that a replica has loaded its data and can take over. It does not mean that it leads. Readiness stays true through a later API outage. Look at `marrow_leader` to find the leader.
+- **Ready** means that a replica has loaded its data and can take over. It does not mean that it leads. Readiness stays true through a later API outage. Look at `leader_election_master_status` to find the leader.
 - **Handover.** A leader that is stopped finishes its work, for at most 25 seconds, and releases the lease. The next one takes over within a few seconds. After a crash it takes about 15 seconds, the lease duration.
 - **API outage.** A leader that cannot renew its lease for 10 seconds ends its process, and Kubernetes restarts the container. The standby keeps running. Expect one restart of the leader for each longer outage.
 - **Rolling update.** New replicas start before old ones stop. A version that cannot read the API never becomes ready, so its rollout stalls while the old replicas keep working.
@@ -53,13 +53,19 @@ The manifests run two replicas with `--leader-elect`. One leads and does the wor
 
 The lease is in the namespace given with `--ns`. An operator that watches several namespaces (`--ns a,b`) or all of them keeps it in the namespace of its own pod. Set `--leader-elect-namespace` for another one. To change it on a running operator, scale to zero first: replicas that use different namespaces do not see each other's lease, so two could lead.
 
-Scrape each pod, not the Service, which answers for a random replica.
+## Metrics
 
-| Metric | Meaning |
+`/metrics` on port 8081 has the metrics of controller-runtime under the same names, so dashboards and alerts for Kubebuilder operators work. [METRICS.md](METRICS.md) lists them all, with the differences and example alerts. Scrape each pod, not the Service, which answers for a random replica.
+
+| Metric | Watch for |
 |---|---|
-| `marrow_leader` | 1 on the leader, 0 on a standby. Alert when no pod, or more than one, reports 1 |
+| `leader_election_master_status` | 1 on the leader, 0 on a standby. Alert when no pod, or more than one, reports 1 |
 | `marrow_informer_last_contact_age_seconds` | Time since the API server last answered. Alert above 180 |
-| `marrow_reconcile_total` | Finished reconciles by result. An active CronJob ends with `requeue_after`, not `ok` |
+| `controller_runtime_reconcile_errors_total` | Failed reconciles. Alert when it keeps rising |
+| `controller_runtime_terminal_reconcile_errors_total` | Failures that are not retried. Someone has to act |
+| `workqueue_depth` | Objects that wait. Alert when it does not come down |
+
+An active CronJob ends its reconciles with the result `requeue_after`, not `success`.
 
 ## Memory
 

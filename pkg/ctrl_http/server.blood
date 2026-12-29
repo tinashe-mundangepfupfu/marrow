@@ -16,7 +16,7 @@ pub struct ProbeServerConfig {
     pub readyz_path: str = "/readyz",
     /// HTTP path serving Prometheus text exposition metrics.
     pub metrics_path: str = "/metrics",
-    /// Whether `/metrics` appends built-in Prometheus `process_*` runtime gauges.
+    /// Whether `/metrics` appends the metrics of the process.
     pub include_process_metrics: bool = true,
 }
 
@@ -61,7 +61,7 @@ pub fn ProbeServerConfig.with_paths(
     config
 }
 
-/// Configures whether `/metrics` appends built-in `process_*` Prometheus gauges.
+/// Configures whether `/metrics` appends the metrics of the process.
 pub fn ProbeServerConfig.with_process_metrics(
     move config: ProbeServerConfig,
     enabled: bool,
@@ -330,7 +330,7 @@ priv layer ProbeApp(
     }
 }
 
-/// Private `http.App` layer appending `ProcessCollector` gauges onto `/metrics` scrapes when
+/// Private `http.App` layer appending the `ProcessCollector` metrics to `/metrics` scrapes when
 /// `cfg.include_process_metrics` is `true`.
 priv layer ProbeAppWithCollector(
     cfg: ProbeServerConfig,
@@ -434,7 +434,7 @@ pub fn serve_probes(
 }
 
 /// Serves `/healthz`, `/readyz`, and `/metrics` over HTTP on `config.bind_addr` until `cancel`
-/// fires, collecting `process_*` Prometheus gauges via the ambient `ProcessCollector` whenever
+/// fires, collecting the metrics of the process via the ambient `ProcessCollector` whenever
 /// `config.include_process_metrics` is `true`.
 pub fn serve_probes_with_collector(
     config: ProbeServerConfig,
@@ -448,7 +448,7 @@ pub fn serve_probes_with_collector(
 }
 
 /// Serves `/healthz`, `/readyz`, and `/metrics` over HTTP on `config.bind_addr` until `cancel`
-/// fires, automatically collecting live OS `process_*` Prometheus gauges via
+/// fires, automatically collecting the metrics of the process via
 /// `ProcessCollector.Live` (`std.sys.Fs`, `std.sys.Process`) whenever
 /// `config.include_process_metrics` is `true`.
 pub fn serve_probes_with_process_metrics(

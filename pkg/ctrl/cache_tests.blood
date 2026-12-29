@@ -448,8 +448,8 @@ test "IMP-01 Controller.run_workers honors per-CR RequeueAfter delays without dr
             }
         }
 
-        assert metrics.reconcile_count("requeue-ctrl", "requeue_after") == 2
-        assert metrics.reconcile_count("requeue-ctrl", "ok") == 2
+        assert reconciles(metrics, "requeue-ctrl", "requeue_after") == 2
+        assert reconciles(metrics, "requeue-ctrl", "success") == 2
         tracker.state.with_mutex { mut st =>
             assert st.completed_order.len() == 2
             // fast-cr (5ms RequeueAfter) must finish its 2nd pass before slow-cr (40ms RequeueAfter)!

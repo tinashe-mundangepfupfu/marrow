@@ -82,7 +82,7 @@ pod_metrics() {
 leader_pods() {
     local pod
     for pod in $(pods); do
-        if pod_metrics "$pod" | grep -Eq '^marrow_leader\{.*\} 1$'; then echo "$pod"; fi
+        if pod_metrics "$pod" | grep -Eq '^leader_election_master_status\{.*\} 1$'; then echo "$pod"; fi
     done
 }
 lease_holder() { k get lease "$name-leader" -o jsonpath='{.spec.holderIdentity}' 2>/dev/null; }
@@ -211,14 +211,14 @@ YAML
     eventually 30 one_leader_holds_lease
     leader=$(lease_holder)
     pod_metrics "$leader" > "$tmp/metrics"
-    grep -E '^process_resident_memory_bytes |^marrow_reconcile_total|^marrow_leader' "$tmp/metrics"
+    grep -E '^process_resident_memory_bytes |^controller_runtime_reconcile_total|^leader_election_master_status' "$tmp/metrics"
     grep -q '^process_resident_memory_bytes ' "$tmp/metrics"
-    grep -q '^marrow_reconcile_duration_seconds_count' "$tmp/metrics"
-    # An active CronJob ends each reconcile by asking for the next tick, so "ok" alone misses it.
-    grep -Eq '^marrow_reconcile_total\{.*result="(ok|requeue_after)".*\} [1-9]' "$tmp/metrics"
+    grep -q '^controller_runtime_reconcile_time_seconds_count' "$tmp/metrics"
+    # An active CronJob ends each reconcile by asking for the next tick, so "success" alone misses it.
+    grep -Eq '^controller_runtime_reconcile_total\{.*result="(success|requeue_after)".*\} [1-9]' "$tmp/metrics"
     grep -q '^marrow_informer_last_contact_age_seconds' "$tmp/metrics"
     for pod in $(other_pod "$leader"); do
-        pod_metrics "$pod" | grep -E '^marrow_leader\{.*\} 0$'
+        pod_metrics "$pod" | grep -E '^leader_election_master_status\{.*\} 0$'
     done
 }
 

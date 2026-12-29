@@ -164,3 +164,22 @@ impl marrow.kube.Resource for FakeItem {
     fn is_namespaced() -> bool { true }
     fn meta(obj: FakeItem) -> view marrow.core.ObjectMeta { obj.metadata }
 }
+
+test "The runtime labels API requests with the server that it talks to" {
+    provide { std.sys.Env.Empty, std.sys.Fs.Empty } {
+        let rt = OperatorRuntime.new(OperatorConfig.new("op").with_server(.Some("https://10.0.0.1:6443/")))?
+        defer OperatorRuntime.close(move rt)
+        let metrics = rt.metrics()
+        defer marrow.ctrl.MetricsRegistry.close(move metrics)
+        let script = marrow.kube.ScriptedTransport.new()
+        defer marrow.kube.ScriptedTransport.close(move script)
+        script.push_response(marrow.kube.HttpResponse.new(404, ""))
+        provide { marrow.kube.Transport.Scripted(script) } {
+            provide { marrow.kube.Api.Live, marrow.ctrl.ApiMetrics(metrics) } {
+                assert (try marrow.kube.get<marrow.ctrl.Lease>("default", "a")).is_err()
+            }
+        }
+        let read = marrow.core.MetricSamples.parse(metrics.render_prometheus())?
+        assert read.value("rest_client_requests_total{code=\"404\",method=\"GET\",host=\"10.0.0.1:6443\"}") == .Some(1.0)
+    }
+}

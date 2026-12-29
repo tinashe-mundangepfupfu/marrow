@@ -382,7 +382,7 @@ test "Two controllers share one lease, taken once and only after every cache has
         assert events_of(lab, "lease released").len() == 1
         assert second_of(lab, "begin site") == .Some(7u64)
         assert events_of(lab, "begin") .len() == 2
-        assert run.prometheus.contains("marrow_leader{controller=\"op\"} 0\n")
+        assert run.prometheus.contains("leader_election_master_status{name=\"op-leader\"} 0\n")
     }
 }
 
@@ -527,7 +527,7 @@ test "A stuck controller does not hold up the others" {
         assert events_of(lab, "end database").len() == 5
         assert second_of(lab, "end database") == .Some(0u64)
         assert events_of(lab, "begin site").len() == 1
-        assert run.prometheus.contains("marrow_reconcile_total{controller=\"database\",result=\"ok\"} 5\n")
+        assert run.prometheus.contains("controller_runtime_reconcile_total{controller=\"database\",result=\"success\"} 5\n")
     }
 }
 
@@ -822,7 +822,7 @@ test "An object that does not decode fails its own reconcile and nothing else" {
         assert run.result is .Ok(_)
         assert run.ready.healthy
         assert events_of(lab, "end") == ["end site default/good"]
-        assert run.prometheus.contains("marrow_reconcile_total{controller=\"site\",result=\"error\"}")
+        assert sample(run.prometheus, "controller_runtime_reconcile_total{controller=\"site\",result=\"error\"}") >= 1.0
     }
 }
 

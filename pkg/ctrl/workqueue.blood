@@ -30,12 +30,23 @@ priv enum RequeueMode {
     After(std.time.Duration),
 }
 
+priv fn has_delay(mode: RequeueMode) -> bool {
+    match mode {
+        .None => false
+        .RateLimited => true
+        .After(delay) => delay.ns > 0
+    }
+}
+
 priv struct QueueState<K> {
     cfg: RateLimiterConfig,
     ready_in: Vec<K>,
     ready_out: Vec<K>,
-    dirty: Set<K>,
-    processing: Set<K>,
+    /// Keys that still have to be processed, with the time each became ready. A key that changes
+    /// while it is processed is here and in `processing`.
+    dirty: Map<K, u64>,
+    /// Keys being processed, with the time each was taken.
+    processing: Map<K, u64>,
     /// Current deadline of every delayed key. This map decides; the heap only orders.
     delayed: Map<K, DelayedAt>,
     /// Key of every entry in `delayed`, by `seq`.
@@ -47,6 +58,17 @@ priv struct QueueState<K> {
     nonce: u64,
     shut_down: bool,
     wake: std.sync.Shared<std.sync.WaitFlag>,
+    metrics: Option<QueueMetrics>,
+}
+
+priv fn release_queue_metrics(move metrics: Option<QueueMetrics>) {
+    match move metrics {
+        .Some(q) => {
+            let QueueMetrics { registry, controller: _ } = move q
+            MetricsRegistry.close(move registry)
+        }
+        .None => {}
+    }
 }
 
 priv fn release_wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
@@ -70,8 +92,10 @@ priv fn release_queue_state<K>(move st: QueueState<K>) {
         nonce: _,
         shut_down: _,
         wake,
+        metrics,
     } = move st
     release_wait_flag(move wake)
+    release_queue_metrics(move metrics)
 }
 
 priv fn notify_locked<K>(mut st: QueueState<K>) {
@@ -116,7 +140,8 @@ priv fn compact_delayed_locked<K: std.Eq + std.Hash>(mut st: QueueState<K>) {
     st.delayed_heap = std.BinaryHeap.from_vec(move live)
 }
 
-priv fn add_locked<K: std.Eq + std.Hash + std.Clone>(mut st: QueueState<K>, key: K) {
+/// `added_ns` is when `key` became due, on the clock of `ratelimit_now_ns`.
+priv fn add_locked<K: std.Eq + std.Hash + std.Clone>(mut st: QueueState<K>, key: K, added_ns: u64) {
     if st.shut_down {
         return
     }
@@ -124,7 +149,8 @@ priv fn add_locked<K: std.Eq + std.Hash + std.Clone>(mut st: QueueState<K>, key:
     if st.dirty.contains(key) {
         return
     }
-    let _ = st.dirty.insert(key.clone())
+    st.dirty.insert(key.clone(), added_ns)
+    if st.metrics is .Some(q) { queue_added(q, st.dirty.len()) }
     if st.processing.contains(key) {
         return
     }
@@ -147,9 +173,10 @@ priv fn add_after_locked<K: std.Eq + std.Hash + std.Clone>(
         return
     }
     if delay.ns <= 0 {
-        add_locked(mut st, key)
+        add_locked(mut st, key, ratelimit_now_ns())
         return
     }
+    if st.metrics is .Some(q) { queue_retried(q) }
     if st.dirty.contains(key) && !st.processing.contains(key) {
         return
     }
@@ -196,7 +223,9 @@ priv fn promote_delayed_locked<K: std.Eq + std.Hash + std.Clone>(
     }
     while earliest_delayed_locked(mut st) is .Some(at) && at.ready_at_ns <= now_ns {
         let .Some(key) = st.delayed_keys.get_cloned(at.seq) else { return }
-        add_locked(mut st, key)
+        // Both clocks run at the same speed, but do not start at the same time.
+        let current_ns = ratelimit_now_ns()
+        add_locked(mut st, key, current_ns - std.num.min<u64>(now_ns - at.ready_at_ns, current_ns))
     }
 }
 
@@ -225,8 +254,10 @@ priv fn try_pop_locked<K: std.Eq + std.Hash + std.Clone + std.Storable>(
         out = .None
         return
     }
-    let _ = st.dirty.remove(key)
-    let _ = st.processing.insert(key.clone())
+    let taken_ns = ratelimit_now_ns()
+    let added_ns = st.dirty.remove(key) ?? taken_ns
+    st.processing.insert(key.clone(), taken_ns)
+    if st.metrics is .Some(q) { queue_taken(q, st.dirty.len(), added_ns, taken_ns) }
     let attempts = st.failures.lookup(key) ?? 0u64
     out = .Some((move key, attempts))
 }
@@ -238,13 +269,20 @@ priv fn finish_ticket_locked<K: std.Eq + std.Hash + std.Clone>(
     mode: RequeueMode,
     now_ns: u64,
 ) {
-    let _ = st.processing.remove(key)
+    let taken_ns = st.processing.remove(key)
     if reset_failures {
         let _ = st.failures.remove(key)
     }
     let was_dirty = st.dirty.contains(key)
+    if was_dirty && st.shut_down { let _ = st.dirty.remove(key) }
+    if st.metrics is .Some(q) {
+        let ended_ns = ratelimit_now_ns()
+        queue_done(q, st.dirty.len(), taken_ns ?? ended_ns, ended_ns)
+    }
     if was_dirty {
         if !st.shut_down {
+            // The delay is dropped because the key is due at once. It counts as a retry all the same.
+            if st.metrics is .Some(q) && has_delay(mode) { queue_retried(q) }
             remove_delayed_locked(mut st, key)
             if mode is .RateLimited {
                 let attempts = (st.failures.lookup(key) ?? 0u64) + 1u64
@@ -252,8 +290,6 @@ priv fn finish_ticket_locked<K: std.Eq + std.Hash + std.Clone>(
             }
             st.ready_in.push(key.clone())
             notify_locked(mut st)
-        } else {
-            let _ = st.dirty.remove(key)
         }
         return
     }
@@ -295,8 +331,8 @@ pub fn WorkQueue.new<K: std.Eq + std.Hash + std.Clone + std.Portable>(
         cfg: config,
         ready_in: [],
         ready_out: [],
-        dirty: Set.new<K>(),
-        processing: Set.new<K>(),
+        dirty: Map.new<K, u64>(),
+        processing: Map.new<K, u64>(),
         delayed: Map.new<K, DelayedAt>(),
         delayed_keys: Map.new<u64, K>(),
         delayed_heap: std.BinaryHeap.new<DelayedAt>(),
@@ -305,8 +341,21 @@ pub fn WorkQueue.new<K: std.Eq + std.Hash + std.Clone + std.Portable>(
         nonce: 0,
         shut_down: false,
         wake: std.sync.Shared.new(std.sync.WaitFlag.new()),
+        metrics: .None,
     }
     WorkQueue { state: std.sync.Shared.new_mutex<QueueState<K>>(move st) }
+}
+
+/// Reports what `q` does from now on as the queue of `controller` in `registry`.
+priv fn report_queue_to<K: std.Eq + std.Hash + std.Clone + std.Portable>(
+    q: WorkQueue<K>,
+    registry: MetricsRegistry,
+    controller: u64,
+) {
+    q.state.with_mutex { mut st =>
+        let next = Option.Some(QueueMetrics { registry: registry.share(), controller: controller })
+        release_queue_metrics(std.mem.replace(mut st.metrics, move next))
+    }
 }
 
 /// Clones a shared handle to the same underlying `WorkQueue<K>`.
@@ -325,7 +374,7 @@ pub fn WorkQueue.add<K: std.Eq + std.Hash + std.Clone + std.Portable>(
     key: K,
 ) {
     q.state.with_mutex { mut st =>
-        add_locked(mut st, key)
+        add_locked(mut st, key, ratelimit_now_ns())
     }
 }
 
@@ -350,6 +399,17 @@ pub fn WorkQueue.add_rate_limited<K: std.Eq + std.Hash + std.Clone + std.Portabl
     let now_ns = std.sys.Clock.now()
     q.state.with_mutex { mut st =>
         add_rate_limited_locked(mut st, key, now_ns)
+    }
+}
+
+/// Moves delayed items that are due to the ready ones. `pop` does the same, but while all workers
+/// are busy nobody calls it, and the metrics would not show that items wait.
+priv fn promote_due<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable>(
+    q: WorkQueue<K>,
+) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    q.state.with_mutex { mut st =>
+        promote_delayed_locked(mut st, now_ns)
     }
 }
 

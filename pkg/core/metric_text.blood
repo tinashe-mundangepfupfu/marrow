@@ -1,0 +1,225 @@
+namespace marrow.core
+
+/// Type of a metric family.
+@derive(std.Eq, std.Show, Copy)
+pub enum MetricKind {
+    /// Only goes up. Its name ends in `_total`.
+    Counter,
+    /// Can go up and down.
+    Gauge,
+    /// Counts durations in buckets.
+    Histogram,
+}
+
+/// Bucket limits of a `DurationHistogram`. The label texts are the ones that Go prints, because a
+/// query can select a bucket by its text.
+@derive(std.Eq, std.Show, Copy)
+pub enum DurationBuckets {
+    /// 5 ms to 60 s in 40 steps, as controller-runtime measures reconciles.
+    Reconcile,
+    /// 10 ns to 1000 s in steps of 10, as Kubernetes measures its work queues.
+    PowersOfTen,
+}
+
+/// The longest duration that a bucket counts, and its `le` label.
+priv struct BucketLimit {
+    ns: u64,
+    le: str,
+}
+
+priv const MS: u64 = 1_000_000u64
+
+priv const RECONCILE_LIMITS: [BucketLimit; 40] = [
+    BucketLimit { ns: 5u64 * MS, le: "0.005" }, BucketLimit { ns: 10u64 * MS, le: "0.01" },
+    BucketLimit { ns: 25u64 * MS, le: "0.025" }, BucketLimit { ns: 50u64 * MS, le: "0.05" },
+    BucketLimit { ns: 100u64 * MS, le: "0.1" }, BucketLimit { ns: 150u64 * MS, le: "0.15" },
+    BucketLimit { ns: 200u64 * MS, le: "0.2" }, BucketLimit { ns: 250u64 * MS, le: "0.25" },
+    BucketLimit { ns: 300u64 * MS, le: "0.3" }, BucketLimit { ns: 350u64 * MS, le: "0.35" },
+    BucketLimit { ns: 400u64 * MS, le: "0.4" }, BucketLimit { ns: 450u64 * MS, le: "0.45" },
+    BucketLimit { ns: 500u64 * MS, le: "0.5" }, BucketLimit { ns: 600u64 * MS, le: "0.6" },
+    BucketLimit { ns: 700u64 * MS, le: "0.7" }, BucketLimit { ns: 800u64 * MS, le: "0.8" },
+    BucketLimit { ns: 900u64 * MS, le: "0.9" }, BucketLimit { ns: 1000u64 * MS, le: "1" },
+    BucketLimit { ns: 1250u64 * MS, le: "1.25" }, BucketLimit { ns: 1500u64 * MS, le: "1.5" },
+    BucketLimit { ns: 1750u64 * MS, le: "1.75" }, BucketLimit { ns: 2000u64 * MS, le: "2" },
+    BucketLimit { ns: 2500u64 * MS, le: "2.5" }, BucketLimit { ns: 3000u64 * MS, le: "3" },
+    BucketLimit { ns: 3500u64 * MS, le: "3.5" }, BucketLimit { ns: 4000u64 * MS, le: "4" },
+    BucketLimit { ns: 4500u64 * MS, le: "4.5" }, BucketLimit { ns: 5000u64 * MS, le: "5" },
+    BucketLimit { ns: 6000u64 * MS, le: "6" }, BucketLimit { ns: 7000u64 * MS, le: "7" },
+    BucketLimit { ns: 8000u64 * MS, le: "8" }, BucketLimit { ns: 9000u64 * MS, le: "9" },
+    BucketLimit { ns: 10000u64 * MS, le: "10" }, BucketLimit { ns: 15000u64 * MS, le: "15" },
+    BucketLimit { ns: 20000u64 * MS, le: "20" }, BucketLimit { ns: 25000u64 * MS, le: "25" },
+    BucketLimit { ns: 30000u64 * MS, le: "30" }, BucketLimit { ns: 40000u64 * MS, le: "40" },
+    BucketLimit { ns: 50000u64 * MS, le: "50" }, BucketLimit { ns: 60000u64 * MS, le: "60" },
+]
+
+// Go computes these limits by repeated multiplication. Two of them end up just below the power of
+// ten, so a duration of exactly 10 or 100 microseconds belongs in the next bucket.
+priv const POWER_LIMITS: [BucketLimit; 12] = [
+    BucketLimit { ns: 10u64, le: "1e-08" }, BucketLimit { ns: 100u64, le: "1e-07" },
+    BucketLimit { ns: 1_000u64, le: "1e-06" }, BucketLimit { ns: 9_999u64, le: "9.999999999999999e-06" },
+    BucketLimit { ns: 99_999u64, le: "9.999999999999999e-05" }, BucketLimit { ns: 1u64 * MS, le: "0.001" },
+    BucketLimit { ns: 10u64 * MS, le: "0.01" }, BucketLimit { ns: 100u64 * MS, le: "0.1" },
+    BucketLimit { ns: 1_000u64 * MS, le: "1" }, BucketLimit { ns: 10_000u64 * MS, le: "10" },
+    BucketLimit { ns: 100_000u64 * MS, le: "100" }, BucketLimit { ns: 1_000_000u64 * MS, le: "1000" },
+]
+
+priv fn bucket_count(buckets: DurationBuckets) -> u64 {
+    match buckets {
+        .Reconcile => RECONCILE_LIMITS.len
+        .PowersOfTen => POWER_LIMITS.len
+    }
+}
+
+priv fn bucket_ns(buckets: DurationBuckets, i: u64) -> u64 {
+    match buckets {
+        .Reconcile => RECONCILE_LIMITS[i].ns
+        .PowersOfTen => POWER_LIMITS[i].ns
+    }
+}
+
+priv fn bucket_label(buckets: DurationBuckets, i: u64) -> str {
+    match buckets {
+        .Reconcile => RECONCILE_LIMITS[i].le.clone()
+        .PowersOfTen => POWER_LIMITS[i].le.clone()
+    }
+}
+
+/// Counts durations in buckets.
+pub struct DurationHistogram {
+    priv buckets: DurationBuckets,
+    /// How many durations fell into each bucket and not into a smaller one. The last entry counts
+    /// those above every limit.
+    priv counts: Vec<u64>,
+    priv sum_ns: u64,
+}
+
+/// Creates a histogram that has counted nothing.
+pub fn DurationHistogram.new(buckets: DurationBuckets) -> DurationHistogram {
+    DurationHistogram {
+        buckets: buckets,
+        counts: Vec.filled<u64>(bucket_count(buckets) + 1u64, 0u64),
+        sum_ns: 0u64,
+    }
+}
+
+/// Counts one duration.
+pub fn DurationHistogram.observe(mut h: DurationHistogram, ns: u64) {
+    let last = bucket_count(h.buckets)
+    let i = 0u64
+    while i < last && ns > bucket_ns(h.buckets, i) { i += 1 }
+    h.counts[i] += 1
+    h.sum_ns += ns
+}
+
+/// Labels of one time series.
+pub struct MetricLabels {
+    /// Escaped, without the braces.
+    priv text: str,
+}
+
+/// Creates an empty set of labels.
+pub fn MetricLabels.new() -> MetricLabels { MetricLabels { text: "" } }
+
+/// Adds the label `name`, which must be a valid label name. `value` can be any text.
+pub fn MetricLabels.with(move labels: MetricLabels, name: str, value: str) -> MetricLabels {
+    if !labels.text.is_empty() { labels.text.push(",") }
+    labels.text.push(name)
+    labels.text.push("=\"")
+    labels.text.push(value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n"))
+    labels.text.push("\"")
+    move labels
+}
+
+/// Writes metrics in the Prometheus text format 0.0.4: start each family once with `family`, then
+/// add its time series.
+pub struct MetricText {
+    priv out: str,
+    priv family: str,
+}
+
+/// Creates an empty text.
+pub fn MetricText.new() -> MetricText {
+    MetricText { out: "", family: "" }
+}
+
+/// Starts the family `name`. The calls that follow add time series to it.
+pub fn MetricText.family(mut t: MetricText, name: str, kind: MetricKind, help: str) {
+    t.family = name.clone()
+    t.out.push("# HELP ")
+    t.out.push(name)
+    t.out.push(" ")
+    t.out.push(help.replace("\\", "\\\\").replace("\n", "\\n"))
+    t.out.push("\n# TYPE ")
+    t.out.push(name)
+    t.out.push(match kind {
+        .Counter => " counter\n"
+        .Gauge => " gauge\n"
+        .Histogram => " histogram\n"
+    })
+}
+
+priv fn push_series(mut t: MetricText, suffix: str, labels: MetricLabels, le: str) {
+    t.out.push(t.family)
+    t.out.push(suffix)
+    if !labels.text.is_empty() || !le.is_empty() {
+        t.out.push("{")
+        t.out.push(labels.text)
+        if !le.is_empty() {
+            if !labels.text.is_empty() { t.out.push(",") }
+            t.out.push("le=\"")
+            t.out.push(le)
+            t.out.push("\"")
+        }
+        t.out.push("}")
+    }
+    t.out.push(" ")
+}
+
+/// Writes nanoseconds as seconds, without losing any of them to rounding.
+priv fn push_seconds(mut out: str, ns: u64) {
+    std.text.push_u64(mut out, ns / 1_000_000_000u64)
+    let rest = ns % 1_000_000_000u64
+    if rest == 0u64 { return }
+    out.push(".")
+    let place = 100_000_000u64
+    while rest > 0u64 {
+        std.text.push_u64(mut out, rest / place)
+        rest = rest % place
+        place = std.num.max<u64>(place / 10u64, 1u64)
+    }
+}
+
+/// Adds a time series with a whole number as its value.
+pub fn MetricText.count(mut t: MetricText, labels: MetricLabels, value: u64) {
+    push_series(mut t, "", labels, "")
+    std.text.push_u64(mut t.out, value)
+    t.out.push("\n")
+}
+
+/// Adds a time series with a duration as its value, in seconds.
+pub fn MetricText.seconds(mut t: MetricText, labels: MetricLabels, ns: u64) {
+    push_series(mut t, "", labels, "")
+    push_seconds(mut t.out, ns)
+    t.out.push("\n")
+}
+
+/// Adds the buckets, the sum and the count of a histogram.
+pub fn MetricText.histogram(mut t: MetricText, labels: MetricLabels, h: DurationHistogram) {
+    let last = bucket_count(h.buckets)
+    let total = 0u64
+    for i in 0..h.counts.len() {
+        total += h.counts[i]
+        push_series(mut t, "_bucket", labels, if i < last { bucket_label(h.buckets, i) } else { "+Inf" })
+        std.text.push_u64(mut t.out, total)
+        t.out.push("\n")
+    }
+    push_series(mut t, "_sum", labels, "")
+    push_seconds(mut t.out, h.sum_ns)
+    t.out.push("\n")
+    push_series(mut t, "_count", labels, "")
+    std.text.push_u64(mut t.out, total)
+    t.out.push("\n")
+}
+
+/// Returns the text.
+pub fn MetricText.finish(move t: MetricText) -> str { move t.out }

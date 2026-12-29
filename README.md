@@ -234,7 +234,7 @@ The manager uses libcurl for HTTPS. `--blood-tls` selects Blood's own unaudited 
 
 Active CronJobs requeue at their next scheduled UTC tick. Suspended CronJobs wait for changes. Periodic resync is off by default. Use `--resync-secs 2` to opt into the previous two-second resync. Two objects are reconciled at the same time (`--concurrency`), each for at most 30 seconds (`--reconcile-timeout-secs`). With `--leader-elect`, several managers can run and one works.
 
-The metrics endpoint exposes reconcile and API duration histograms, leadership, the time since the API server last answered, memory, threads, open descriptors and cumulative process CPU seconds. [Which ones to alert on](docs/DEPLOYMENT.md#replicas-and-leader-election)
+The metrics endpoint uses the names and meanings of controller-runtime for reconciles, work queues, API requests, leadership and the process, so dashboards and alerts for Kubebuilder operators work without a change. [All metrics and example alerts](docs/METRICS.md)
 
 ## Deploy to kind
 
@@ -289,6 +289,7 @@ Nine packages declare `caps: []`. They isolate the domain logic from the eight h
 ## Documentation
 
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Install, replicas, metrics, memory and releases
+- [`docs/METRICS.md`](docs/METRICS.md) — Every metric, compared with controller-runtime, and example alerts
 - [`docs/WEBHOOKS.md`](docs/WEBHOOKS.md) — Admission webhooks over HTTPS
 - [`PLAN.md`](PLAN.md) — Architecture vision and 6-phase roadmap
 - [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) — Product Requirements, DX Charter, Toolchain Evolution Policy, and Blood Pre-1.0 Debt Register

@@ -235,7 +235,7 @@ test "Typestate reconciler finalizer fencing, cleanup retry, ObservedGeneration,
                 // 4. NotFound tolerance: reconciling missing key acks cleanly
                 let r_nf = ctrl.reconcile_key(key)?
                 assert r_nf.action == ReconcileAction.NotFound
-                assert metrics.reconcile_count("widget-ctrl", "ok") >= 3
+                assert reconciles(metrics, "widget-ctrl", "success") >= 3
             }
         }
     }
@@ -343,7 +343,7 @@ test "reconcile_one_timed enforces timeout and Controller.run_workers drains on 
                     ctrl.run_workers(cancel_tok)
                 }
                 let slept = (try std.tasks.sleep(std.time.millis(30))).is_ok()
-                let ok_count = metrics.reconcile_count("worker-ctrl", "ok")
+                let ok_count = reconciles(metrics, "worker-ctrl", "success")
                 cancel_src.cancel()
                 runner.join_ok()
                 assert slept

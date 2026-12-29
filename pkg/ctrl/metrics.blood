@@ -1,0 +1,373 @@
+namespace marrow.ctrl
+
+// Names, labels and meanings follow controller-runtime v0.25.0, so dashboards and alerts for
+// Kubebuilder operators fit. docs/METRICS.md lists every difference.
+
+/// How a reconcile ended, as `controller_runtime_reconcile_total` counts it.
+@derive(Copy)
+priv enum ReconcileResult { Success, Error, Requeue, RequeueAfter }
+
+/// Everything measured about one controller and its queue.
+priv struct ControllerMetrics {
+    name: str,
+    success: u64,
+    error: u64,
+    requeue: u64,
+    requeue_after: u64,
+    terminal_errors: u64,
+    timeouts: u64,
+    reconcile_time: marrow.core.DurationHistogram,
+    max_workers: u64,
+    depth: u64,
+    adds: u64,
+    retries: u64,
+    queue_time: marrow.core.DurationHistogram,
+    work_time: marrow.core.DurationHistogram,
+    /// Start times of the items being processed. There are never more than there are workers.
+    running: Vec<u64>,
+}
+
+priv struct ContactEntry {
+    group: str,
+    resource: str,
+    /// Empty when all namespaces are watched, or the resource has none.
+    ns: str,
+    at_ns: u64,
+}
+
+priv struct LeaderEntry {
+    lease: str,
+    leading: bool,
+}
+
+priv struct RequestEntry {
+    code: str,
+    method: str,
+    count: u64,
+}
+
+priv struct MetricsState {
+    controllers: Vec<ControllerMetrics>,
+    leaders: Vec<LeaderEntry>,
+    contacts: Vec<ContactEntry>,
+    api_host: str,
+    requests: Vec<RequestEntry>,
+}
+
+/// Thread-safe registry of an operator's metrics (`caps: []`).
+///
+/// Holds a linear `Shared<Mutex<...>>` handle and must be explicitly consumed via
+/// `MetricsRegistry.close(move r)`, while remaining `Shareable` across `fork` tasks and layers.
+pub struct MetricsRegistry {
+    priv state: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+}
+
+/// Constructs an empty `MetricsRegistry`.
+pub fn MetricsRegistry.new() -> MetricsRegistry {
+    let st = MetricsState { controllers: [], leaders: [], contacts: [], api_host: "none", requests: [] }
+    MetricsRegistry { state: std.sync.Shared.new_mutex<MetricsState>(move st) }
+}
+
+/// Clones a shared handle referencing the same underlying `MetricsRegistry`.
+pub fn MetricsRegistry.share(r: MetricsRegistry) -> MetricsRegistry {
+    MetricsRegistry { state: r.state.share() }
+}
+
+/// Releases this `MetricsRegistry` handle.
+pub fn MetricsRegistry.close(move r: MetricsRegistry) {
+    let MetricsRegistry { state } = move r
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Adds a controller with all its counters at 0, or finds the one of that name, and returns its
+/// index for the calls below.
+priv fn add_controller(r: MetricsRegistry, name: str, workers: u64) -> u64 {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.controllers.len() {
+            if st.controllers[i].name == name {
+                st.controllers[i].max_workers = workers
+                return i
+            }
+        }
+        st.controllers.push(ControllerMetrics {
+            name: name.clone(),
+            success: 0, error: 0, requeue: 0, requeue_after: 0,
+            terminal_errors: 0, timeouts: 0,
+            reconcile_time: marrow.core.DurationHistogram.new(.Reconcile),
+            max_workers: workers,
+            depth: 0, adds: 0, retries: 0,
+            queue_time: marrow.core.DurationHistogram.new(.PowersOfTen),
+            work_time: marrow.core.DurationHistogram.new(.PowersOfTen),
+            running: [],
+        })
+        st.controllers.len() - 1
+    }
+}
+
+priv fn count_reconcile(r: MetricsRegistry, controller: u64, result: ReconcileResult, took_ns: u64) {
+    r.state.with_mutex { mut st =>
+        match result {
+            .Success => st.controllers[controller].success += 1
+            .Error => st.controllers[controller].error += 1
+            .Requeue => st.controllers[controller].requeue += 1
+            .RequeueAfter => st.controllers[controller].requeue_after += 1
+        }
+        st.controllers[controller].reconcile_time.observe(took_ns)
+    }
+}
+
+/// Counts a failure that is not retried.
+priv fn count_terminal_error(r: MetricsRegistry, controller: u64) {
+    r.state.with_mutex { mut st => st.controllers[controller].terminal_errors += 1 }
+}
+
+/// Counts a reconcile that `reconcile_timeout` ended.
+priv fn count_timeout(r: MetricsRegistry, controller: u64) {
+    r.state.with_mutex { mut st => st.controllers[controller].timeouts += 1 }
+}
+
+/// Where a `WorkQueue` reports to. The queue calls this while it holds its own lock. The registry
+/// never calls a queue, so the two locks cannot wait for each other.
+priv struct QueueMetrics {
+    registry: MetricsRegistry,
+    controller: u64,
+}
+
+/// Notes an item that became ready, with `depth` items now waiting.
+priv fn queue_added(q: QueueMetrics, depth: u64) {
+    q.registry.state.with_mutex { mut st =>
+        st.controllers[q.controller].adds += 1
+        st.controllers[q.controller].depth = depth
+    }
+}
+
+/// Notes an item that a worker took at `now_ns` after it had waited since `added_ns`.
+priv fn queue_taken(q: QueueMetrics, depth: u64, added_ns: u64, now_ns: u64) {
+    q.registry.state.with_mutex { mut st =>
+        st.controllers[q.controller].depth = depth
+        st.controllers[q.controller].queue_time.observe(ns_between(added_ns, now_ns))
+        st.controllers[q.controller].running.push(now_ns)
+    }
+}
+
+/// Notes that the work on an item taken at `taken_ns` has ended.
+priv fn queue_done(q: QueueMetrics, depth: u64, taken_ns: u64, now_ns: u64) {
+    q.registry.state.with_mutex { mut st =>
+        st.controllers[q.controller].depth = depth
+        st.controllers[q.controller].work_time.observe(ns_between(taken_ns, now_ns))
+        for i in 0..st.controllers[q.controller].running.len() {
+            if st.controllers[q.controller].running[i] == taken_ns {
+                let _ = st.controllers[q.controller].running.swap_remove(i) catch { std.NotFound {} => 0u64 }
+                return
+            }
+        }
+    }
+}
+
+/// Notes an item that was put back with a delay.
+priv fn queue_retried(q: QueueMetrics) {
+    q.registry.state.with_mutex { mut st => st.controllers[q.controller].retries += 1 }
+}
+
+priv fn ns_between(from: u64, to: u64) -> u64 { if to > from { to - from } else { 0u64 } }
+
+/// Sets `leader_election_master_status{name}`, where `name` is the name of the lease.
+priv fn set_leader(r: MetricsRegistry, lease: str, leading: bool) {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.leaders.len() {
+            if st.leaders[i].lease == lease {
+                st.leaders[i].leading = leading
+                return
+            }
+        }
+        st.leaders.push(LeaderEntry { lease: lease.clone(), leading: leading })
+    }
+}
+
+/// Resets the contact age of `gvr` in `ns` (empty for all namespaces), or only starts it when
+/// `overwrite` is unset.
+priv fn touch_informer_contact(r: MetricsRegistry, gvr: marrow.core.Gvr, ns: str, overwrite: bool) {
+    let now_ns = ratelimit_now_ns()
+    r.state.with_mutex { mut st =>
+        for i in 0..st.contacts.len() {
+            if st.contacts[i].group == gvr.group && st.contacts[i].resource == gvr.resource && st.contacts[i].ns == ns {
+                if overwrite { st.contacts[i].at_ns = now_ns }
+                return
+            }
+        }
+        st.contacts.push(ContactEntry {
+            group: gvr.group.clone(),
+            resource: gvr.resource.clone(),
+            ns: ns.clone(),
+            at_ns: now_ns,
+        })
+    }
+}
+
+/// Host and port of a URL, without the credentials it may contain.
+priv fn url_host(url: str) -> str {
+    let rest = if (try url.find("://")) is .Ok(i) { "${url[(i + 3)..url.len()]}" } else { url.clone() }
+    let end = 0u64
+    let from = 0u64
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' {
+        if rest.byte(end) == '@' { from = end + 1 }
+        end += 1
+    }
+    "${rest[from..end]}"
+}
+
+/// Sets the API server whose host labels `rest_client_requests_total`. Without it the label is
+/// `none`.
+pub fn MetricsRegistry.set_api_server(r: MetricsRegistry, url: str) {
+    let host = url_host(url)
+    r.state.with_mutex { mut st => st.api_host = host.clone() }
+}
+
+/// Counts one HTTP request to the API server. `code` is its status, or `<error>` without an answer.
+priv fn count_request(r: MetricsRegistry, code: str, method: str) {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.requests.len() {
+            if st.requests[i].method == method && st.requests[i].code == code {
+                st.requests[i].count += 1
+                return
+            }
+        }
+        st.requests.push(RequestEntry { code: code.clone(), method: method.clone(), count: 1 })
+    }
+}
+
+/// Counts every HTTP request to the API server in `rest_client_requests_total`, one for each attempt.
+/// Provide it in the same `provide` as `marrow.kube.Api.Live`, in any order.
+///
+/// It sits on the transport and not on `marrow.kube.Api`, because only there the real status codes
+/// are known: an apply that creates an object is answered 201, not 200.
+pub layer ApiMetrics(reg: MetricsRegistry): marrow.kube.Transport needs { marrow.kube.Transport } {
+    fn request(req: marrow.kube.HttpRequest) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
+        match try marrow.kube.Transport.request(req) {
+            .Ok(resp) => {
+                count_request(reg, std.text.show(resp.status), req.method.as_str())
+                resp
+            }
+            .Err(err) => {
+                count_request(reg, "<error>", req.method.as_str())
+                fail err
+            }
+        }
+    }
+
+    fn open_stream(req: marrow.kube.HttpRequest) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
+        let res = try marrow.kube.Transport.open_stream(req)
+        match move res {
+            .Ok(stream) => {
+                count_request(reg, std.text.show(stream.status()), req.method.as_str())
+                move stream
+            }
+            .Err(err) => {
+                count_request(reg, "<error>", req.method.as_str())
+                fail err
+            }
+        }
+    }
+
+    fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
+        marrow.kube.Transport.read_stream(id)?
+    }
+
+    fn close_stream(id: u64) { marrow.kube.Transport.close_stream(id) }
+}
+
+priv fn write_controllers(mut t: marrow.core.MetricText, all: Vec<ControllerMetrics>, now_ns: u64) {
+    if all.is_empty() { return }
+    let by_controller = [marrow.core.MetricLabels.new().with("controller", all[i].name) for i in 0..all.len()]
+    // controller-runtime sets both labels to the name of the controller.
+    let by_queue = [
+        marrow.core.MetricLabels.new().with("name", all[i].name).with("controller", all[i].name)
+        for i in 0..all.len()
+    ]
+
+    t.family("controller_runtime_active_workers", .Gauge, "Number of currently used workers per controller")
+    for i in 0..all.len() { t.count(by_controller[i], all[i].running.len()) }
+    t.family("controller_runtime_max_concurrent_reconciles", .Gauge, "Maximum number of concurrent reconciles per controller")
+    for i in 0..all.len() { t.count(by_controller[i], all[i].max_workers) }
+    t.family("controller_runtime_reconcile_errors_total", .Counter, "Total number of reconciliation errors per controller")
+    for i in 0..all.len() { t.count(by_controller[i], all[i].error) }
+    t.family("controller_runtime_reconcile_time_seconds", .Histogram, "Length of time per reconciliation per controller")
+    for i in 0..all.len() { t.histogram(by_controller[i], all[i].reconcile_time) }
+    t.family("controller_runtime_reconcile_timeouts_total", .Counter, "Total number of reconciliation timeouts per controller")
+    for i in 0..all.len() { t.count(by_controller[i], all[i].timeouts) }
+    t.family("controller_runtime_reconcile_total", .Counter, "Total number of reconciliations per controller")
+    for i in 0..all.len() {
+        for (result, count) in [
+            ("error", all[i].error), ("requeue", all[i].requeue),
+            ("requeue_after", all[i].requeue_after), ("success", all[i].success),
+        ] {
+            t.count(marrow.core.MetricLabels.new().with("controller", all[i].name).with("result", result), count)
+        }
+    }
+    t.family("controller_runtime_terminal_reconcile_errors_total", .Counter, "Total number of terminal reconciliation errors per controller")
+    for i in 0..all.len() { t.count(by_controller[i], all[i].terminal_errors) }
+
+    t.family("workqueue_adds_total", .Counter, "Total number of adds handled by workqueue")
+    for i in 0..all.len() { t.count(by_queue[i], all[i].adds) }
+    t.family("workqueue_depth", .Gauge, "Current depth of workqueue by workqueue and priority")
+    for i in 0..all.len() {
+        // An empty priority is what controller-runtime writes for a queue without priorities.
+        let labels = marrow.core.MetricLabels.new()
+            .with("name", all[i].name).with("controller", all[i].name).with("priority", "")
+        t.count(labels, all[i].depth)
+    }
+    t.family("workqueue_longest_running_processor_seconds", .Gauge, "How many seconds has the longest running processor for workqueue been running.")
+    for i in 0..all.len() {
+        let longest = 0u64
+        for started in all[i].running { longest = std.num.max<u64>(longest, ns_between(started, now_ns)) }
+        t.seconds(by_queue[i], longest)
+    }
+    t.family("workqueue_queue_duration_seconds", .Histogram, "How long in seconds an item stays in workqueue before being requested")
+    for i in 0..all.len() { t.histogram(by_queue[i], all[i].queue_time) }
+    t.family("workqueue_retries_total", .Counter, "Total number of items added to the workqueue with a non-zero delay (rate-limited requeues, explicit RequeueAfter or AddAfter calls)")
+    for i in 0..all.len() { t.count(by_queue[i], all[i].retries) }
+    t.family("workqueue_unfinished_work_seconds", .Gauge, "How many seconds of work has been done that is in progress and hasn't been observed by work_duration. Large values indicate stuck threads. One can deduce the number of stuck threads by observing the rate at which this increases.")
+    for i in 0..all.len() {
+        let total = 0u64
+        for started in all[i].running { total += ns_between(started, now_ns) }
+        t.seconds(by_queue[i], total)
+    }
+    t.family("workqueue_work_duration_seconds", .Histogram, "How long in seconds processing an item from workqueue takes.")
+    for i in 0..all.len() { t.histogram(by_queue[i], all[i].work_time) }
+}
+
+/// Renders all metrics in the Prometheus text exposition format (`0.0.4`).
+pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
+    // Copied, so that a scrape does not make the controllers wait while it writes the text.
+    let state = r.state.with_mutex { mut st => st.clone() }
+    let now_ns = ratelimit_now_ns()
+    let t = marrow.core.MetricText.new()
+
+    write_controllers(mut t, state.controllers, now_ns)
+    if !state.leaders.is_empty() {
+        t.family("leader_election_master_status", .Gauge, "Gauge of if the reporting system is master of the relevant lease, 0 indicates backup, 1 indicates master. 'name' is the string used to identify the lease. Please make sure to group by name.")
+        for entry in state.leaders {
+            t.count(marrow.core.MetricLabels.new().with("name", entry.lease), if entry.leading { 1u64 } else { 0u64 })
+        }
+    }
+    t.family("marrow_build_info", .Gauge, "Always 1. The version of Marrow, and the version of Blood it is made for.")
+    t.count(marrow.core.MetricLabels.new().with("version", version()).with("blood_version", marrow.core.blood_version()), 1)
+    if !state.contacts.is_empty() {
+        // An age, not a timestamp: it needs no wall clock, and alerts compare it with a constant.
+        t.family("marrow_informer_last_contact_age_seconds", .Gauge, "Seconds since the last completed LIST, accepted watch or watch event.")
+        for entry in state.contacts {
+            let labels = marrow.core.MetricLabels.new().with("group", entry.group).with("resource", entry.resource)
+            if !entry.ns.is_empty() { labels = (move labels).with("namespace", entry.ns) }
+            t.seconds(labels, ns_between(entry.at_ns, now_ns))
+        }
+    }
+    if !state.requests.is_empty() {
+        t.family("rest_client_requests_total", .Counter, "Number of HTTP requests, partitioned by status code, method, and host.")
+        for entry in state.requests {
+            let labels = marrow.core.MetricLabels.new()
+                .with("code", entry.code).with("method", entry.method).with("host", state.api_host)
+            t.count(labels, entry.count)
+        }
+    }
+    marrow.core.MetricText.finish(move t)
+}

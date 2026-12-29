@@ -79,7 +79,7 @@ priv layer CaptureLog(cap: LogCapture): std.Log {
     }
 }
 
-test "AC-309 flat middleware stack recovers from 503/429, records metrics, logs, and traces" {
+test "AC-309 flat middleware stack recovers from 503/429, logs, and traces" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
 
@@ -96,20 +96,17 @@ test "AC-309 flat middleware stack recovers from 503/429, records metrics, logs,
             .on_op(.Get, 1, .ServiceUnavailable503 { retry_after_seconds: .Some(1) })
             .on_op(.Get, 2, .TooManyRequests429 { retry_after_seconds: 2 })
 
-        let reg = MetricsRegistry.new()
-        defer MetricsRegistry.close(move reg)
         let cap = log_capture_new()
         defer log_capture_close(move cap)
 
         let retry_cfg = RetryConfig.new(3)
 
-        // Single flat provide block stacking Memory -> Faults -> ApiRetry -> ApiMetrics -> ApiLog -> ApiTrace!
+        // Single flat provide block stacking Memory -> Faults -> ApiRetry -> ApiLog -> ApiTrace!
         provide {
             CaptureLog(cap),
             marrow.kube.Api.Memory(cluster),
             marrow.kube.Api.Faults(faults),
             ApiRetry(retry_cfg),
-            ApiMetrics(reg),
             ApiLog,
             ApiTrace,
         } {
@@ -128,24 +125,6 @@ test "AC-309 flat middleware stack recovers from 503/429, records metrics, logs,
             assert created.metadata.name == "w2"
             marrow.kube.delete<TestWidget>("default", "w2", marrow.kube.DeleteOptions.new())?
         }
-
-        // Verify ApiMetrics recorded exact outer request counts and Prometheus rendering
-        assert reg.api_request_count("get", "widgets", "200") == 1
-        assert reg.api_request_count("get", "widgets", "404") == 1
-        assert reg.api_request_count("create", "widgets", "201") == 1
-        assert reg.api_request_count("delete", "widgets", "200") == 1
-
-        reg.inc_reconcile("widget-ctrl", "ok")
-        reg.observe_reconcile_duration_ms("widget-ctrl", 12)
-        reg.set_workqueue_depth("widget-ctrl", 3)
-
-        let prom = reg.render_prometheus()
-        assert prom.contains("marrow_api_requests_total{verb=\"get\",resource=\"widgets\",code=\"200\"} 1\n")
-        assert prom.contains("marrow_api_requests_total{verb=\"get\",resource=\"widgets\",code=\"404\"} 1\n")
-        assert prom.contains("marrow_api_requests_total{verb=\"create\",resource=\"widgets\",code=\"201\"} 1\n")
-        assert prom.contains("marrow_reconcile_total{controller=\"widget-ctrl\",result=\"ok\"} 1\n")
-        assert prom.contains("marrow_reconcile_duration_seconds_count{controller=\"widget-ctrl\"} 1\n")
-        assert prom.contains("marrow_workqueue_depth{controller=\"widget-ctrl\"} 3\n")
 
         // Verify ApiLog emitted debug (3 successes) + warn (1 error) and ApiTrace opened 4 spans
         cap.state.with_mutex { mut st =>
@@ -194,13 +173,14 @@ test "ApiRetry respects max_attempts, skips non-retryable 404/422, and optionall
         assert tracker.count() == 3
 
         // 2. Does NOT retry 404 or 422 (only 1 attempt made)
-        let reg_no_retry = MetricsRegistry.new()
-        defer MetricsRegistry.close(move reg_no_retry)
+        let attempts = log_capture_new()
+        defer log_capture_close(move attempts)
         let del_w = w.clone()
         del_w.metadata = del_w.metadata.with_finalizer("marrow.io/keep")
         provide {
+            CaptureLog(attempts),
             marrow.kube.Api.Memory(cluster),
-            ApiMetrics(reg_no_retry),
+            ApiLog,
             ApiRetry(RetryConfig.new(4)),
         } {
             let _ = marrow.kube.replace<TestWidget>(del_w)?
@@ -219,9 +199,8 @@ test "ApiRetry respects max_attempts, skips non-retryable 404/422, and optionall
             let .Err(e_nf) = r_nf else { assert false; return }
             assert e_nf.is_not_found()
         }
-        // Inner ApiMetrics (below ApiRetry) sees exactly 1 call for 422 and 1 call for 404!
-        assert reg_no_retry.api_request_count("update", "widgets", "422") == 1
-        assert reg_no_retry.api_request_count("get", "widgets", "404") == 1
+        // The log below ApiRetry sees one failed attempt for the 422 and one for the 404.
+        assert attempts.state.with_mutex { mut st => st.warn_msgs.len() } == 2
 
         // 3. 409 Conflict retried ONLY when retry_conflicts == true
         let conflict_once = marrow.kube.FaultPlan.new().on_op(.Get, 1, .Conflict409)
