@@ -69,6 +69,18 @@ class ServerFault(Exception):
     """The server crashed, hung, or a sanitizer reported something. Never a matter of speed."""
 
 
+def refused_start(*args):
+    """Runs a server that has to refuse to start, and returns its output."""
+    try:
+        done = subprocess.run([BINARY, *args], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as error:
+        raise ServerFault(f"did not refuse to start: {error}")
+    output = done.stdout + done.stderr
+    if done.returncode != 1 or FINDING.search(output):
+        raise ServerFault(f"exit code {done.returncode} instead of a refusal:\n{output[-12000:]}")
+    return output
+
+
 class Server:
     def __init__(self, cert="a.crt", key="a.key", preexec=None):
         self.dir = tempfile.mkdtemp(dir=TMP)
@@ -78,7 +90,12 @@ class Server:
         self.process = subprocess.Popen(
             [BINARY, "--cert-path", self.dir + "/tls.crt", "--key-path", self.dir + "/tls.key",
              "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0"], stdout=self.log_file, stderr=self.log_file, preexec_fn=preexec)
-        self.port, self.health_port = map(int, wait_for(self._ports, 15, "the listening log line"))
+        try:
+            self.port, self.health_port = map(int, wait_for(self._ports, 60 if MODE == "tsan" else 15, "the listening log line"))
+        except AssertionError as error:
+            self.process.kill()
+            self.process.wait()
+            raise ServerFault(f"{error}\n{self.log()}")
 
     def _ports(self):
         if self.process.poll() is not None:
@@ -112,7 +129,8 @@ class Server:
             fields = f.read().rsplit(")", 1)[1].split()
         return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
-    def stop(self, limit=7.0):
+    # The server gives requests in flight 5 s. The thread sanitizer needs more to wind down.
+    def stop(self, limit=30.0 if MODE == "tsan" else 7.0):
         started = time.monotonic()
         self.process.send_signal(signal.SIGTERM)
         return self.finish(limit, started)
@@ -264,20 +282,15 @@ def startup_refusals():
     for name, cert, key, expected in cases:
         directory = tempfile.mkdtemp(dir=TMP)
         install(directory, cert, key)
-        done = subprocess.run([BINARY, "--cert-path", directory + "/tls.crt", "--key-path", directory + "/tls.key",
-                               "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0"], capture_output=True, text=True, timeout=20)
-        output = done.stdout + done.stderr
-        assert done.returncode == 1, (name, done.returncode, output)
+        output = refused_start("--cert-path", directory + "/tls.crt", "--key-path", directory + "/tls.key",
+                               "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0")
         assert expected in output and directory in output, (name, output)
-        assert not FINDING.search(output), (name, output)
     with Server() as server:
-        done = subprocess.run([BINARY, "--cert-path", server.dir + "/tls.crt", "--key-path", server.dir + "/tls.key",
-                               "--bind-addr", f"{HOST}:{server.port}", "--health-addr", HOST + ":0"], capture_output=True, text=True, timeout=20)
-        assert done.returncode == 1 and "Address already in use" in done.stderr, done.stderr
-        done = subprocess.run([BINARY, "--cert-path", server.dir + "/tls.crt", "--key-path", server.dir + "/tls.key",
-                               "--bind-addr", HOST + ":0", "--health-addr", f"{HOST}:{server.health_port}"],
-                              capture_output=True, text=True, timeout=20)
-        assert done.returncode == 1 and f"health address {HOST}:{server.health_port}" in done.stderr, done.stderr
+        files = ("--cert-path", server.dir + "/tls.crt", "--key-path", server.dir + "/tls.key")
+        output = refused_start(*files, "--bind-addr", f"{HOST}:{server.port}", "--health-addr", HOST + ":0")
+        assert "Address already in use" in output, output
+        output = refused_start(*files, "--bind-addr", HOST + ":0", "--health-addr", f"{HOST}:{server.health_port}")
+        assert f"health address {HOST}:{server.health_port}" in output, output
 
 
 def protocol():
