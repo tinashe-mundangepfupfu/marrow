@@ -868,80 +868,15 @@ priv fn eval_field_selector(ns: str, name: str, selector: str) -> bool {
     true
 }
 
+/// `meta` as the server stores it. ObjectMeta's own encoder decides the fields, so none is missing
+/// here.
 priv fn meta_to_json_val(meta: marrow.core.ObjectMeta) -> JsonVal {
-    let entries: Vec<JsonEntry> = []
-    if !meta.name.is_empty() {
-        obj_entries_set(mut entries, "name", JsonVal.Str(meta.name.clone()))
+    let .Ok(doc) = try parse_json_val(std.json.encode(meta)) else { assert false }
+    // The server sets both fields together, so a client cannot store the period on a live object.
+    if !meta.is_deleting() {
+        let _ = json_obj_remove(mut doc, "deletionGracePeriodSeconds")
     }
-    if !meta.ns.is_empty() {
-        obj_entries_set(mut entries, "namespace", JsonVal.Str(meta.ns.clone()))
-    }
-    if !meta.uid.is_empty() {
-        obj_entries_set(mut entries, "uid", JsonVal.Str(meta.uid.clone()))
-    }
-    if !meta.resource_version.is_empty() {
-        obj_entries_set(mut entries, "resourceVersion", JsonVal.Str(meta.resource_version.clone()))
-    }
-    if meta.generation != 0 {
-        obj_entries_set(mut entries, "generation", JsonVal.Num("${meta.generation}"))
-    }
-    if meta.creation_timestamp is .Some(ts) {
-        if !ts.is_empty() {
-            obj_entries_set(mut entries, "creationTimestamp", JsonVal.Str(ts.clone()))
-        }
-    }
-    if meta.deletion_timestamp is .Some(ts) {
-        if !ts.is_empty() {
-            obj_entries_set(mut entries, "deletionTimestamp", JsonVal.Str(ts.clone()))
-        }
-    }
-    if !meta.labels.is_empty() {
-        let lbl_entries: Vec<JsonEntry> = []
-        let keys = meta.labels.sorted_keys()
-        for i in 0..keys.len() {
-            if meta.labels.get_view(keys[i]) is .Some(v) {
-                obj_entries_set(mut lbl_entries, keys[i], JsonVal.Str(v.to_owned()))
-            }
-        }
-        obj_entries_set(mut entries, "labels", JsonVal.Obj(move lbl_entries))
-    }
-    if !meta.annotations.is_empty() {
-        let ann_entries: Vec<JsonEntry> = []
-        let keys = meta.annotations.sorted_keys()
-        for i in 0..keys.len() {
-            if meta.annotations.get_view(keys[i]) is .Some(v) {
-                obj_entries_set(mut ann_entries, keys[i], JsonVal.Str(v.to_owned()))
-            }
-        }
-        obj_entries_set(mut entries, "annotations", JsonVal.Obj(move ann_entries))
-    }
-    if !meta.finalizers.is_empty() {
-        let fin_items: Vec<JsonVal> = []
-        for i in 0..meta.finalizers.len() {
-            fin_items.push(JsonVal.Str(meta.finalizers[i].clone()))
-        }
-        obj_entries_set(mut entries, "finalizers", JsonVal.Arr(move fin_items))
-    }
-    if !meta.owner_references.is_empty() {
-        let oref_items: Vec<JsonVal> = []
-        for i in 0..meta.owner_references.len() {
-            let r = meta.owner_references[i]
-            let re: Vec<JsonEntry> = []
-            obj_entries_set(mut re, "apiVersion", JsonVal.Str(r.api_version.clone()))
-            obj_entries_set(mut re, "kind", JsonVal.Str(r.kind.clone()))
-            obj_entries_set(mut re, "name", JsonVal.Str(r.name.clone()))
-            obj_entries_set(mut re, "uid", JsonVal.Str(r.uid.clone()))
-            if r.controller is .Some(c) {
-                obj_entries_set(mut re, "controller", JsonVal.Bool(c))
-            }
-            if r.block_owner_deletion is .Some(b) {
-                obj_entries_set(mut re, "blockOwnerDeletion", JsonVal.Bool(b))
-            }
-            oref_items.push(JsonVal.Obj(move re))
-        }
-        obj_entries_set(mut entries, "ownerReferences", JsonVal.Arr(move oref_items))
-    }
-    JsonVal.Obj(move entries)
+    doc
 }
 
 priv fn doc_meta_from_json_val(doc: JsonVal) -> marrow.core.ObjectMeta {

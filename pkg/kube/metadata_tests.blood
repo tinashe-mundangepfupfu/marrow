@@ -1,0 +1,29 @@
+namespace marrow.kube
+
+priv fn metadata_of(raw: str) -> str fails { Error } {
+    encode_json_val(json_obj_get_cloned(parse_json_val(raw)?, "metadata") ?? JsonVal.Null)
+}
+
+test "the in-memory cluster keeps all metadata a client may write and none it may not" {
+    let cluster = MemoryCluster.new()
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.core.Gvr.core("v1", "configmaps")
+        let forged = "\"uid\":\"forged\",\"generation\":77,\"creationTimestamp\":\"1999-01-01T00:00:00Z\",\"deletionTimestamp\":\"1999-01-01T00:00:00Z\",\"deletionGracePeriodSeconds\":7"
+        let kept = "\"labels\":{\"a\":\"1\"},\"annotations\":{\"b\":\"2\"},\"finalizers\":[\"x.io/f\"],\"ownerReferences\":[{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"name\":\"o\",\"uid\":\"u\",\"controller\":false}],\"generateName\":\"c-\",\"managedFields\":[{\"manager\":\"m\",\"operation\":\"Update\",\"apiVersion\":\"v1\",\"time\":\"2026-01-01T00:00:00Z\",\"fieldsType\":\"FieldsV1\",\"fieldsV1\":{\"f:data\":{\"f:k\":{}}},\"subresource\":\"status\"}],\"selfLink\":\"/x\""
+        let served = "{\"name\":\"c\",\"namespace\":\"ns\",\"uid\":\"uid-1\",\"resourceVersion\":\"RV\",\"generation\":1,\"creationTimestamp\":\"2026-01-01T00:00:00Z\",$kept}"
+
+        let created = Api.create(gvr, "ns", "{\"metadata\":{\"name\":\"c\",\"resourceVersion\":\"55\",$forged,$kept}}")?
+        assert metadata_of(created)? == served.replace("RV", "1")
+
+        let body = "{\"metadata\":{\"name\":\"c\",$forged,$kept}}"
+        assert metadata_of(Api.update(gvr, "ns", "c", body)?)? == served.replace("RV", "2")
+        assert metadata_of(Api.patch(gvr, "ns", "c", .Merge, body)?)? == served.replace("RV", "3")
+        assert (try Api.update(gvr, "ns", "c", "{\"metadata\":{\"name\":\"c\",\"resourceVersion\":\"55\"}}")).is_err()
+        assert metadata_of(Api.patch_status(gvr, "ns", "c", .Merge, body)?)? == served.replace("RV", "4")
+        assert metadata_of(Api.get(gvr, "ns", "c")?)? == served.replace("RV", "4")
+        let applied = Api.apply(gvr, "ns", "c", marrow.core.ApplyOptions.new("m"), "{\"metadata\":{\"name\":\"c\",$forged}}")?
+        assert metadata_of(applied)?.starts_with("{\"name\":\"c\",\"namespace\":\"ns\",\"uid\":\"uid-1\",\"resourceVersion\":\"5\",\"generation\":1,\"creationTimestamp\":\"2026-01-01T00:00:00Z\",\"labels\"")
+    }
+}
