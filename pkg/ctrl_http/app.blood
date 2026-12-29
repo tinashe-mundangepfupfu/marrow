@@ -347,6 +347,15 @@ priv fn resolve_holder_identity(config: OperatorConfig) -> str needs { std.sys.E
     "${config.name}-${std.sync.next_unique_id()}"
 }
 
+/// Explains the fallback namespace of the lease, where an operator that watches all namespaces often
+/// has no rights. The fallback itself stays: during an upgrade, two namespaces would mean two leaders.
+priv fn lease_ns_warning(config: OperatorConfig) -> Option<str> {
+    if config.leader_elect && config.lease_ns.trim().is_empty() && config.ns.trim().is_empty() {
+        return .Some("leader election uses the namespace 'default'; set --leader-elect-namespace to the operator's own namespace")
+    }
+    .None
+}
+
 priv fn build_manager_config(config: OperatorConfig) -> marrow.ctrl.ManagerConfig needs { std.sys.Env } {
     let mgr_cfg = marrow.ctrl.ManagerConfig.new(config.name)
         .with_shutdown_grace(std.time.seconds(SHUTDOWN_GRACE_SECS))
@@ -664,6 +673,9 @@ priv fn run_probes_and_signals(
     let probe_cfg = ProbeServerConfig.new(cfg.probe_addr)
         .with_process_metrics(cfg.include_process_metrics)
     let mgr_cfg = build_manager_config(cfg)
+    if lease_ns_warning(cfg) is .Some(msg) {
+        std.sys.Stdio.eprintln("${cfg.name}: warning: ${msg}")
+    }
 
     let (sig_err, probe_err): (Option<marrow.ctrl.Error>, Option<marrow.ctrl.Error>) = scope {
         let probe_task = fork {

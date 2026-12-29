@@ -30,6 +30,8 @@ pub struct OperatorArgs {
     pub no_cache: bool = false,
     /// Enable coordination.k8s.io/v1 Lease leader election.
     pub leader_elect: bool = false,
+    /// Namespace of the leader-election Lease (empty uses --ns, or 'default' when that is empty too).
+    pub leader_elect_namespace: str = "",
 }
 
 /// Builds the manager configuration from common CLI flags. Manifest output and transport
@@ -45,7 +47,8 @@ pub fn OperatorArgs.config(args: OperatorArgs, name: str) -> OperatorConfig {
         .with_rate_limit(args.qps, args.burst)
         .with_cache(!args.no_cache)
     if args.leader_elect {
-        return config.with_leader_elect(args.ns, "${name}-leader", "")
+        let lease_ns = if args.leader_elect_namespace.is_empty() { args.ns } else { args.leader_elect_namespace }
+        return config.with_leader_elect(lease_ns, "${name}-leader", "")
     }
     config
 }
