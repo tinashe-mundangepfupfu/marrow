@@ -1,0 +1,176 @@
+namespace marrow.kube.http
+
+priv const TOKEN_PATH: str = "/sa/token"
+
+priv struct FakeApiState {
+    /// Token the server accepts. Empty rejects everything.
+    accepts: str,
+    /// Written to the token file while the server handles each request, oldest first.
+    rotations: Vec<str>,
+    /// Authorization header of each request.
+    seen: Vec<str>,
+    open_streams: u64,
+}
+
+priv fn fake_api_new(accepts: str) -> std.sync.Shared<std.sync.Mutex<FakeApiState>> {
+    std.sync.Shared.new_mutex<FakeApiState>(FakeApiState {
+        accepts: accepts.clone(), rotations: [], seen: [], open_streams: 0,
+    })
+}
+
+priv fn fake_api_answer(
+    state: std.sync.Shared<std.sync.Mutex<FakeApiState>>,
+    req: marrow.kube.HttpRequest,
+) -> u16 needs { std.sys.Fs } {
+    let auth: str = match req.header_view("Authorization") {
+        .Some(v) => v.to_owned()
+        .None => "none"
+    }
+    let next: Option<str> = .None
+    let status: u16 = state.with_mutex { mut st =>
+        next = try st.rotations.remove(0)
+        let ok = auth == "Bearer ${st.accepts}"
+        st.seen.push(move auth)
+        if ok { 200 } else { 401 }
+    }
+    if next is .Some(token) { std.sys.write_text(TOKEN_PATH, token) ?? () }
+    status
+}
+
+priv layer FakeApiDriver(state: std.sync.Shared<std.sync.Mutex<FakeApiState>>): FfiTlsDriver needs { std.sys.Fs } {
+    fn execute(_config: FfiTlsConfig, req: marrow.kube.HttpRequest) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
+        marrow.kube.HttpResponse.new(fake_api_answer(state, req), "{}")
+    }
+    fn open_stream(_config: FfiTlsConfig, req: marrow.kube.HttpRequest) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
+        let status = fake_api_answer(state, req)
+        state.with_mutex { mut st => st.open_streams += 1 }
+        marrow.kube.OpenedStream.new(status, [], marrow.kube.ByteStream.from_raw_id(1))
+    }
+    fn read_stream(_id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
+        .Eof
+    }
+    fn close_stream(_id: u64) {
+        state.with_mutex { mut st => st.open_streams -= 1 }
+    }
+}
+
+priv fn token_file_config() -> FfiTlsConfig {
+    FfiTlsConfig.from_cluster(marrow.kube.ClusterConfig {
+        server_url: "https://k8s.local:6443",
+        auth: marrow.kube.AuthConfig.BearerToken("old"),
+        token_file: .Some(TOKEN_PATH),
+    }, .OpenSsl)
+}
+
+priv fn get_status() -> u16 needs { marrow.kube.Transport } fails { marrow.kube.TransportError } {
+    marrow.kube.Transport.request(marrow.kube.HttpRequest.new(.Get, "/api"))?.status
+}
+
+priv fn watch_status() -> u16 needs { marrow.kube.Transport } fails { marrow.kube.TransportError } {
+    let opened = marrow.kube.Transport.open_stream(marrow.kube.HttpRequest.new(.Get, "/api?watch=true"))?
+    let status = opened.status()
+    marrow.kube.Transport.close_stream(opened.into_stream().into_raw_id())
+    status
+}
+
+priv fn accept_token(state: std.sync.Shared<std.sync.Mutex<FakeApiState>>, token: str) {
+    state.with_mutex { mut st => st.accepts = token.clone() }
+}
+
+priv fn take_seen(state: std.sync.Shared<std.sync.Mutex<FakeApiState>>) -> Vec<str> {
+    state.with_mutex { mut st => std.mem.take(mut st.seen) }
+}
+
+test "a rotated token file is used within 60 seconds without waiting for a 401" {
+    let state = fake_api_new("old")
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.MemFs(), std.sys.Clock.Test, FakeApiDriver(state) } {
+        std.sys.Fs.make_dir_all("/sa")?
+        std.sys.write_text(TOKEN_PATH, "old\n")?
+        provide { FfiTls(token_file_config()) } {
+            assert get_status()? == 200
+            std.sys.write_text(TOKEN_PATH, "new\n")?
+            std.sys.Clock.Test.advance(std.time.seconds(59))
+            assert get_status()? == 200
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            accept_token(state, "new")
+            assert get_status()? == 200
+            assert watch_status()? == 200
+        }
+        assert take_seen(state) == ["Bearer old", "Bearer old", "Bearer new", "Bearer new"]
+    }
+}
+
+test "a 401 re-reads the token file once and retries once, for requests and streams" {
+    let state = fake_api_new("new")
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.MemFs(), std.sys.Clock.Test, FakeApiDriver(state) } {
+        std.sys.Fs.make_dir_all("/sa")?
+        std.sys.write_text(TOKEN_PATH, "new")?
+        provide { FfiTls(token_file_config()) } {
+            assert get_status()? == 200
+            assert get_status()? == 200
+        }
+        assert take_seen(state) == ["Bearer old", "Bearer new", "Bearer new"]
+        provide { FfiTls(token_file_config()) } {
+            assert watch_status()? == 200
+        }
+        assert take_seen(state) == ["Bearer old", "Bearer new"]
+
+        // Every request is rejected while the file keeps changing. A second re-read or retry
+        // would send "t2" within the first call.
+        accept_token(state, "")
+        state.with_mutex { mut st => st.rotations = ["t1", "t2", "t3"] }
+        provide { FfiTls(token_file_config()) } {
+            assert get_status()? == 401
+            assert take_seen(state) == ["Bearer old", "Bearer t1"]
+            assert watch_status()? == 401
+            assert take_seen(state) == ["Bearer t1", "Bearer t3"]
+        }
+        state.with_mutex { mut st => assert st.open_streams == 0 }
+    }
+}
+
+test "a missing, empty or malformed token file keeps the old token" {
+    let state = fake_api_new("old")
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.MemFs(), std.sys.Clock.Test, FakeApiDriver(state) } {
+        std.sys.Fs.make_dir_all("/sa")?
+        provide { FfiTls(token_file_config()) } {
+            let bad = ["", " \n", "a\r\nX-Injected: 1"]
+            for i in 0..bad.len() {
+                std.sys.write_text(TOKEN_PATH, bad[i])?
+                std.sys.Clock.Test.advance(std.time.seconds(60))
+                assert get_status()? == 200
+            }
+            std.sys.Fs.remove(TOKEN_PATH)?
+            std.sys.Clock.Test.advance(std.time.seconds(60))
+            assert get_status()? == 200
+            assert take_seen(state) == ["Bearer old", "Bearer old", "Bearer old", "Bearer old"]
+            // Same on a 401, with the retry still bounded.
+            accept_token(state, "")
+            assert get_status()? == 401
+            assert take_seen(state) == ["Bearer old", "Bearer old"]
+        }
+    }
+}
+
+test "credentials without a token file, and explicit Authorization headers, are never retried" {
+    let state = fake_api_new("")
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.MemFs(), std.sys.Clock.Test, FakeApiDriver(state) } {
+        std.sys.Fs.make_dir_all("/sa")?
+        std.sys.write_text(TOKEN_PATH, "new")?
+        let inline = token_file_config()
+        inline.cluster.token_file = .None
+        provide { FfiTls(inline) } { assert get_status()? == 401 }
+        let basic = token_file_config()
+        basic.cluster.auth = marrow.kube.AuthConfig.Basic { username: "u", password: "p" }
+        provide { FfiTls(basic) } { assert get_status()? == 401 }
+        provide { FfiTls(token_file_config()) } {
+            let req = marrow.kube.HttpRequest.new(.Get, "/api").with_header("authorization", "Bearer mine")
+            assert marrow.kube.Transport.request(req)?.status == 401
+        }
+        assert take_seen(state) == ["Bearer old", "Basic dTpw", "Bearer mine"]
+    }
+}

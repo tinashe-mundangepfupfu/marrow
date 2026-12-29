@@ -177,3 +177,36 @@ test "AC-208 fine-grained capability services ReadApi, WriteApi, StatusApi, Watc
     let rg_watch = ResourceGrant.watch(gvr)
     assert rg_watch.verbs == ["watch"]
 }
+
+test "owner lists are exact even when the Api layer returns a superset" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+    defer cluster.close()
+    let owner_gvk = marrow.core.Gvk.new("apps.marrow.io", "v1", "Parent")
+    let mine = make_widget("default", "mine", 1, "a")
+    mine.metadata.owner_references.push(marrow.core.OwnerReference.controller_of(owner_gvk, "p1", "uid-1"))
+    let shared = make_widget("default", "shared", 1, "a")
+    shared.metadata.owner_references.push(marrow.core.OwnerReference.controller_of(owner_gvk, "p2", "uid-2"))
+    shared.metadata.owner_references.push(marrow.core.OwnerReference {
+        controller: .Some(false),
+        ..marrow.core.OwnerReference.controller_of(owner_gvk, "p1", "uid-1")
+    })
+    let other = make_widget("default", "other", 1, "a")
+    other.metadata.owner_references.push(marrow.core.OwnerReference.controller_of(owner_gvk, "p2", "uid-2"))
+    let _ = cluster.seed<TestWidget>("default", mine)?
+    let _ = cluster.seed<TestWidget>("default", shared)?
+    let _ = cluster.seed<TestWidget>("default", other)?
+    let _ = cluster.seed<TestWidget>("default", make_widget("default", "orphan", 1, "a"))?
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster), SplitApi.FromApi } {
+        let _ = std.sys.Clock.now()
+        let options = ListOptions.new().with_owner("uid-1")
+        let got = list<TestWidget>("default", options)?
+        assert got.items.len() == 2
+        assert got.items[0].metadata.name == "mine"
+        assert got.items[1].metadata.name == "shared"
+        assert read_list<TestWidget>("default", options)? == got
+        assert list<TestWidget>("default", ListOptions.new().with_owner("uid-9"))?.items.is_empty()
+        assert list<TestWidget>("default", ListOptions.new())?.items.len() == 4
+    }
+}

@@ -248,7 +248,7 @@ test "AC-606: FfiTls layer drops directly into marrow.kube.Api.Live for mTLS CRU
         .Rustls,
     )
 
-    provide { MockFfiTlsDriver(state) } {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, MockFfiTlsDriver(state) } {
         provide { FfiTls(mtls_cfg), marrow.kube.Api.Live } {
             let initial = StubWidget {
                 type_meta: marrow.core.TypeMeta.new("apps.marrow.io/v1", "Widget"),
@@ -321,7 +321,7 @@ test "AC-606: FfiTls injects Bearer and Basic Authorization headers and rejects 
         .Rustls,
     )
 
-    provide { MockFfiTlsDriver(state) } {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, MockFfiTlsDriver(state) } {
         provide { FfiTls(bearer_cfg) } {
             let _ = marrow.kube.Transport.request(marrow.kube.HttpRequest.new(.Get, "/healthz"))?
         }

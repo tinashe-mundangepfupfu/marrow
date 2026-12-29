@@ -497,3 +497,48 @@ test "AC-212 BloodHttp + Api.Live live loopback GET and chunked NDJSON watch ove
         }
     }
 }
+
+test "BloodHttp retries a 401 once with the re-read token, for requests and watches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            std.sys.write_text("/token", "rotated\n")?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+            defer close_fd_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let cfg = marrow.kube.ClusterConfig {
+                server_url: "http://127.0.0.1:$port",
+                auth: marrow.kube.AuthConfig.BearerToken("expired"),
+                token_file: .Some("/token"),
+            }
+            let head = "Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+            let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move captured)
+            scope {
+                let server = fork {
+                    let log = captured.share()
+                    defer std.sync.Shared.release_mutex(move log)
+                    let statuses = ["401 Unauthorized", "200 OK", "401 Unauthorized", "401 Unauthorized"]
+                    for i in 0..statuses.len() {
+                        let req = serve_one_http_response(listener, "HTTP/1.1 ${statuses[i]}\r\n$head", "") ?? ""
+                        log.with_mutex { mut seen => seen.push(move req) }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move server)
+                provide { BloodHttp(cfg) } {
+                    assert get_status()? == 200
+                }
+                provide { BloodHttp(cfg) } {
+                    // Still rejected after the refresh: the caller sees the 401, not a loop.
+                    assert watch_status()? == 401
+                }
+            }
+            captured.with_mutex { mut seen =>
+                assert seen.len() == 4
+                for i in 0..4 {
+                    let want = if i % 2 == 0 { "Bearer expired" } else { "Bearer rotated" }
+                    assert seen[i].contains("Authorization: $want\r\n")
+                }
+            }
+        }
+    }
+}

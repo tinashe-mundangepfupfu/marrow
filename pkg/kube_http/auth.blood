@@ -113,10 +113,12 @@ pub fn load_kubeconfig(
         }
     }
 
-    if cfg.auth is .None {
-        if cfg.token_file is .Some(tok_f) {
-            if !tok_f.is_empty() {
-                let full_tok = resolve_relative_path(base_dir, tok_f)
+    if cfg.token_file is .Some(tok_f) {
+        if !tok_f.is_empty() {
+            // Transports read this file again later, when the kubeconfig's directory is not known.
+            let full_tok = resolve_relative_path(base_dir, tok_f)
+            cfg.token_file = .Some(full_tok.clone())
+            if cfg.auth is .None {
                 let raw_tok = read_config_file(full_tok, "tokenFile")?
                 let trimmed = raw_tok.trim()
                 if !trimmed.is_empty() {
@@ -253,23 +255,32 @@ pub fn load_in_cluster() -> marrow.kube.ClusterConfig needs { std.sys.Env, std.s
     load_in_cluster_from(IN_CLUSTER_SA_DIR)?
 }
 
-/// Loads Kubernetes cluster configuration automatically: uses `load_kubeconfig(.None, context)`
-/// when a kubeconfig file exists at `$KUBECONFIG` or `"$HOME/.kube/config"`, and otherwise falls
-/// back to `load_in_cluster()`.
+/// Loads Kubernetes cluster configuration automatically: the kubeconfig named by `$KUBECONFIG`, or
+/// `"$HOME/.kube/config"` when that variable is unset, and otherwise `load_in_cluster()`.
+///
+/// A `$KUBECONFIG` that names a missing file never selects the home kubeconfig, which may point at
+/// another cluster. A kubeconfig that exists but is invalid fails instead of being skipped. When
+/// nothing works, the error names every path tried.
 pub fn load_auto(
     context: Option<str>,
 ) -> marrow.kube.ClusterConfig needs { std.sys.Env, std.sys.Fs } fails { marrow.kube.ConfigError } {
-    if first_kubeconfig_env_path() is .Some(env_p) {
-        if std.sys.Fs.exists(env_p) ?? false {
-            return load_kubeconfig(.None, context)?
+    let (path, tried): (Option<str>, str) = if first_kubeconfig_env_path() is .Some(env_p) {
+        (.Some(env_p.clone()), "kubeconfig '$env_p' from $$KUBECONFIG (not found)")
+    } else if default_home_kubeconfig_path() is .Some(home_p) {
+        (.Some(home_p.clone()), "kubeconfig '$home_p' (not found)")
+    } else {
+        (.None, "no kubeconfig path ($$KUBECONFIG and $$HOME are unset)")
+    }
+    if path is .Some(p) {
+        if std.sys.Fs.exists(p) ?? false {
+            return load_kubeconfig(path, context)?
         }
     }
-    if default_home_kubeconfig_path() is .Some(home_p) {
-        if std.sys.Fs.exists(home_p) ?? false {
-            return load_kubeconfig(.None, context)?
+    load_in_cluster() catch {
+        err => fail marrow.kube.ConfigError.IoMessage {
+            detail: "no usable cluster configuration. Tried $tried, then in-cluster service account '$IN_CLUSTER_SA_DIR' (${std.text.show(err)})",
         }
     }
-    load_in_cluster()?
 }
 
 /// Draws a cryptographically random 16-byte SipHash-1-3 seed from `std.sys.Random` for

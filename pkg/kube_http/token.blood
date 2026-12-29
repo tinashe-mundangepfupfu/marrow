@@ -1,0 +1,112 @@
+namespace marrow.kube.http
+
+/// The kubelet replaces a service account token well before it expires, so reading the file this
+/// often keeps the token fresh without touching the disk on every request.
+priv const TOKEN_REFRESH_NS: u64 = 60_000_000_000
+
+priv struct TokenState {
+    token: str,
+    read_at_ns: u64,
+}
+
+/// Bearer token of one transport. Tokens never appear in errors or logs.
+priv struct TokenSource {
+    // Empty when the credentials did not come from a file, which disables re-reading.
+    path: str,
+    state: std.sync.Shared<std.sync.Mutex<TokenState>>,
+}
+
+priv fn token_source_new(cluster: marrow.kube.ClusterConfig) -> TokenSource needs { std.sys.Clock } {
+    let token = if cluster.auth is .BearerToken(initial) { initial.clone() } else { "" }
+    // Other auth kinds ignore the file, as `load_kubeconfig` does.
+    let path = if token.is_empty() { "" } else { cluster.token_file.clone() ?? "" }
+    TokenSource {
+        path: move path,
+        state: std.sync.Shared.new_mutex<TokenState>(TokenState {
+            token: move token,
+            read_at_ns: std.sys.Clock.now(),
+        }),
+    }
+}
+
+priv fn token_source_close(move source: TokenSource) {
+    let TokenSource { path: _, state } = move source
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Returns the file's token, or `.None` when it is unreadable, empty or not a header value.
+priv fn read_token_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = text else { return .None }
+    let token = raw.trim()
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if c <= 32 || c >= 127 { return .None }
+    }
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+priv fn token_reload(source: TokenSource) needs { std.sys.Fs } {
+    // The file is read outside the lock so a slow disk cannot stall other requests.
+    let .Some(fresh) = read_token_file(source.path) else { return }
+    source.state.with_mutex { mut st => st.token = move fresh }
+}
+
+/// Returns the token to send, re-reading its file when the last read is a minute old.
+priv fn token_current(source: TokenSource) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let due = source.state.with_mutex { mut st =>
+        // Claiming the slot first means one caller reads the file, also when the read fails.
+        let stale = !source.path.is_empty() && now >= st.read_at_ns + TOKEN_REFRESH_NS
+        if stale { st.read_at_ns = now }
+        stale
+    }
+    if due { token_reload(source) }
+    source.state.with_mutex { mut st => st.token.clone() }
+}
+
+/// Handles a 401 for a request that carried `rejected`, unless another caller already did.
+priv fn token_rejected(source: TokenSource, rejected: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let unchanged = source.state.with_mutex { mut st =>
+        let same = st.token == rejected
+        if same { st.read_at_ns = now }
+        same
+    }
+    if unchanged { token_reload(source) }
+}
+
+/// Request ready to send, with the refreshable token it carries, if any.
+priv struct AuthorizedRequest {
+    req: marrow.kube.HttpRequest,
+    token: Option<str>,
+}
+
+/// Adds the current bearer token to `req`. Requests that bring their own `Authorization` and
+/// credentials that are not a token are left for the caller to handle.
+priv fn authorize(
+    source: TokenSource,
+    req: marrow.kube.HttpRequest,
+) -> AuthorizedRequest needs { std.sys.Fs, std.sys.Clock } {
+    if source.path.is_empty() || req.header_view("Authorization").is_some() {
+        return AuthorizedRequest { req: req.clone(), token: .None }
+    }
+    let token = token_current(source)
+    AuthorizedRequest {
+        req: req.clone().with_header("Authorization", "Bearer $token"),
+        token: .Some(move token),
+    }
+}
+
+/// Decides whether a response is worth one retry, after refreshing the token it was sent with.
+/// A server rejects a request with 401 before acting on it, so repeating a write is safe.
+priv fn should_retry_auth(
+    source: TokenSource,
+    sent: AuthorizedRequest,
+    status: u16,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if status != 401 { return false }
+    let .Some(token) = sent.token else { return false }
+    token_rejected(source, token)
+    true
+}

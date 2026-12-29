@@ -49,9 +49,12 @@ test "options builders, RawList, and decode_watch_event" {
         .with_resource_version("10")
         .with_limit(25)
         .with_continue_token("tok-1")
+        .with_owner("uid-1")
     assert lo.label_selector == "app=web"
     assert lo.limit == .Some(25)
     assert lo.continue_token == "tok-1"
+    assert lo.owner_uid == "uid-1"
+    assert ListOptions.new().owner_uid.is_empty()
 
     let wo = WatchOptions.from_resource_version("42")
         .with_label_selector("tier=db")
