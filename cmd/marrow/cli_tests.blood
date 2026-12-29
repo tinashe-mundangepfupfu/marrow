@@ -940,7 +940,7 @@ priv fn cronjob_manager() -> ManagerSpec {
         name: "marrow-cronjob",
         kind: "CronJob",
         kind_type: "examples.cronjob.CronJob",
-        child_type: .Some("examples.cronjob.Job"),
+        child_type: .Some("marrow.k8s.Job"),
         reconciler: "examples.cronjob.CronJobReconciler",
         crd: "examples.cronjob.crd_spec()",
         rbac: "examples.cronjob.rbac_spec()",

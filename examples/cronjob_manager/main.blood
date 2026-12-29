@@ -32,7 +32,7 @@ impl cli.Command for ManagerArgs {
 /// the optional periodic resync skips them.
 priv fn cronjobs() -> marrow.ctrl.ControllerSpec<examples.cronjob.CronJob> {
     marrow.ctrl.ControllerSpec.new<examples.cronjob.CronJob>(NAME)
-        .owns(marrow.ctrl.kind<examples.cronjob.Job>())
+        .owns(marrow.ctrl.kind<marrow.k8s.Job>())
         .resync_when({ obj => !obj.spec.suspend })
 }
 
