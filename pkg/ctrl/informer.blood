@@ -1,5 +1,17 @@
 namespace marrow.ctrl
 
+/// A watch that ends sooner than this without delivering an object counts as a failure.
+priv const SHORT_WATCH_NS: u64 = 1_000_000_000u64
+
+/// Longest wait between two checks for scope cancellation while waiting to retry.
+priv const RETRY_POLL_NS: u64 = 500_000_000u64
+
+/// Work-queue backoff runs from 5 ms to 1,000 s, which would hammer a failing API server and then
+/// ignore a recovered one for minutes.
+priv fn default_reconnect_backoff() -> BackoffConfig {
+    BackoffConfig.new(std.time.millis(800), std.time.seconds(30))
+}
+
 /// Configuration for a list-then-watch `Informer<T>` reflector.
 @derive(std.Eq, std.Show)
 pub struct ReflectorConfig {
@@ -15,8 +27,8 @@ pub struct ReflectorConfig {
     pub allow_watch_bookmarks: bool = true,
     /// Optional server-side watch timeout in seconds.
     pub watch_timeout_seconds: Option<u64> = .None,
-    /// Exponential backoff used when reconnecting after transient watch or list failures.
-    pub reconnect_backoff: BackoffConfig = BackoffConfig {},
+    /// Exponential backoff between attempts after a failed LIST or watch (800 ms to 30 s).
+    pub reconnect_backoff: BackoffConfig = default_reconnect_backoff(),
 }
 
 impl std.Default for ReflectorConfig {
@@ -28,7 +40,7 @@ impl std.Default for ReflectorConfig {
             page_size: .None,
             allow_watch_bookmarks: true,
             watch_timeout_seconds: .None,
-            reconnect_backoff: BackoffConfig {},
+            reconnect_backoff: default_reconnect_backoff(),
         }
     }
 }
@@ -268,6 +280,39 @@ pub fn Informer.last_rv<T: marrow.kube.Resource + std.Json + std.Clone + std.Sto
     inf.cache.last_rv()
 }
 
+priv fn object_key_of_json(object_json: str) -> Option<str> {
+    let summary: Option<marrow.core.ObjectMetaSummary> = try marrow.core.extract_meta_summary(object_json)
+    let .Some(meta) = summary else { return .None }
+    if meta.name.is_empty() { return .None }
+    .Some(marrow.core.NamespacedName.new(meta.ns, meta.name).to_key())
+}
+
+/// Finds the first item of a LIST response that does not decode, so the log can name it.
+priv fn undecodable_item_key<T: std.Json>(list_json: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(list_json)
+    let .Some(root) = parsed else { return .None }
+    let .Some(items) = root.get_first_view("items") else { return .None }
+    let i = 0u64
+    while items.at_view(i) is .Some(item) {
+        let item_json = item.encode()
+        let decoded: Option<T> = try std.json.decode<T>(item_json)
+        if decoded is .None { return object_key_of_json(item_json) }
+        i += 1
+    }
+    .None
+}
+
+/// Adds the object's key to a decode failure. Other errors pass through unchanged.
+priv fn name_undecodable(err: marrow.kube.Error, key: Option<str>) -> Error {
+    match err {
+        .Decode { context, detail } => {
+            let known = key ?? "unknown"
+            Error.Api(marrow.kube.Error.decode("${context} (object ${known})", detail))
+        }
+        _ => Error.from_api(err)
+    }
+}
+
 /// Performs a full paginated `list` sync, atomically replaces the `Store<T>` (pruning deleted
 /// objects), dispatches resulting diffs to attached workqueues, and returns the synced item count.
 pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
@@ -287,8 +332,13 @@ pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.S
             limit: .Some(inf.cfg.page_size ?? 0u64),
             continue_token: continue_tok.clone(),
         }
-        let page = marrow.kube.list<T>(inf.cfg.ns, opts) catch {
-            err => fail Error.from_api(err)
+        let raw_page = marrow.kube.Api.list(
+            marrow.kube.Resource.gvr<T>(),
+            effective_ns_for<T>(inf.cfg.ns),
+            opts,
+        ) catch { err => fail Error.from_api(err) }
+        let page = raw_page.decode<T>() catch {
+            err => fail name_undecodable(err, undecodable_item_key<T>(raw_page.raw_json))
         }
         if !page.metadata.resource_version.is_empty() {
             list_rv = page.metadata.resource_version.clone()
@@ -399,10 +449,24 @@ pub fn Informer.watch_step<T: marrow.kube.Resource + std.Json + std.Clone + std.
     true
 }
 
-priv fn watch_loop_once<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+/// How one watch request ended.
+priv struct WatchEnd {
+    /// At least one object event was applied. Bookmarks do not count.
+    saw_object: bool,
+    lived_ns: u64,
+    /// `.None` when the server closed the stream cleanly or the informer was cancelled.
+    error: Option<Error>,
+}
+
+priv fn informer_stopping(cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    cancel.is_cancelled() || std.tasks.scope_cancelled()
+}
+
+priv fn watch_until_end<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     inf: Informer<T>,
     cancel: std.tasks.CancelToken,
-) -> bool needs { marrow.kube.Api, std.tasks.Tasks } fails { Error } {
+    mut saw_object: bool,
+) needs { marrow.kube.Api, std.tasks.Tasks } fails { Error } {
     let watch_opts = marrow.kube.WatchOptions {
         label_selector: inf.cfg.label_selector.clone(),
         field_selector: inf.cfg.field_selector.clone(),
@@ -415,105 +479,136 @@ priv fn watch_loop_once<T: marrow.kube.Resource + std.Json + std.Clone + std.Sto
     }
     defer marrow.kube.WatchHandle.close(move handle)
 
-    let saw_event = false
-    while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+    while !informer_stopping(cancel) {
         // An idle read yields without closing the connection or losing a partial frame.
         let read_result = try marrow.kube.Api.watch_next(handle.raw_id())
         let raw = match move read_result {
             .Err(.Transport(.ReadPending)) => continue
             .Err(err) => fail Error.from_api(err)
-            .Ok(.None) => return saw_event
+            .Ok(.None) => return
             .Ok(.Some(event)) => move event
         }
         let ev = marrow.kube.decode_watch_event<T>(raw) catch {
-            err => fail Error.from_api(err)
+            err => fail name_undecodable(err, object_key_of_json(raw.object_json))
         }
-        let _ = inf.apply_watch_event(ev)
-        saw_event = true
+        if inf.apply_watch_event(ev) { saw_object = true }
     }
-    saw_event
+}
+
+priv fn watch_once<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    cancel: std.tasks.CancelToken,
+) -> WatchEnd needs { marrow.kube.Api, std.tasks.Tasks } {
+    let started_ns = ratelimit_now_ns()
+    let saw_object = false
+    let res = try watch_until_end(inf, cancel, mut saw_object)
+    let ended_ns = ratelimit_now_ns()
+    WatchEnd {
+        saw_object: saw_object,
+        lived_ns: if ended_ns > started_ns { ended_ns - started_ns } else { 0u64 },
+        error: match move res {
+            .Ok(_) => .None
+            .Err(err) => .Some(move err)
+        },
+    }
+}
+
+/// Logs the failure and waits before the next attempt. Returns early when cancelled.
+priv fn wait_to_retry<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    inf: Informer<T>,
+    cancel: std.tasks.CancelToken,
+    step: str,
+    failures: u64,
+    nonce: u64,
+    reason: str,
+) needs { std.tasks.Tasks, std.Log } {
+    let delay_ns = duration_to_u64_ns(compute_backoff(inf.cfg.reconnect_backoff, failures, nonce))
+    std.Log.warn("informer retrying", [
+        std.log.Field.Str("resource", marrow.kube.Resource.gvr<T>().resource),
+        std.log.Field.Str("namespace", inf.cfg.ns),
+        std.log.Field.Str("step", step),
+        std.log.Field.Uint("failures", failures),
+        std.log.Field.Uint("retry_in_ms", delay_ns / 1_000_000u64),
+        std.log.Field.Str("error", reason),
+    ])
+    let left_ns = delay_ns
+    while left_ns > 0 && !informer_stopping(cancel) {
+        // The token does not wake when only the enclosing scope is cancelled.
+        let slice_ns = std.num.min<u64>(left_ns, RETRY_POLL_NS)
+        if cancel.wait_timeout(slice_ns) { return }
+        left_ns -= slice_ns
+    }
+}
+
+/// Returns `true` for requests that are wrong before they are sent. Retrying cannot fix them.
+priv fn is_programming_error(err: Error) -> bool {
+    err is .Api(.InvalidRequest { .. })
 }
 
 /// Runs the list-then-watch reflector loop until `cancel` (or the enclosing scope) is cancelled.
 ///
-/// Automatically tracks `BOOKMARK` resource versions, recovers from `410 Gone` by performing a
-/// full relist (pruning stale cached keys), and backs off exponentially via `std.tasks.sleep` on
-/// transient watch or list errors.
+/// Performs the first LIST itself when the store has not synced yet. API failures never end the
+/// loop: each one is logged as a warning and retried with `ReflectorConfig.reconnect_backoff`.
+/// `410 Gone` and objects that do not decode lead to a full relist, which also prunes stale keys.
+/// Undecodable objects are never skipped, because a missing child would be created twice.
+///
+/// Fails only when Marrow rejects the request itself (`marrow.kube.Error.InvalidRequest`).
 pub fn Informer.run<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     inf: Informer<T>,
     cancel: std.tasks.CancelToken,
-) needs { marrow.kube.Api, std.tasks.Tasks } fails { Error } {
-    let attempt = 0u64
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } fails { Error } {
+    let failures = 0u64
+    // Relists forced by a watch since the last healthy watch. A successful LIST resets `failures`,
+    // so without this count a watch that always answers 410 would relist in a tight loop.
+    let forced_relists = 0u64
     let nonce = 0u64
+    let must_list = !inf.cache.has_synced()
+    let longest_delay_ns = duration_to_u64_ns(inf.cfg.reconnect_backoff.max_delay)
 
-    while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
-        if !inf.cache.has_synced() {
+    while !informer_stopping(cancel) {
+        nonce += 1
+        if must_list {
             let sync_res = try inf.sync_once()
-            match sync_res {
-                .Ok(_) => {
-                    attempt = 0
-                }
-                .Err(err) => {
-                    if !err.is_retryable() {
-                        fail err
-                    }
-                    attempt += 1
-                    nonce += 1
-                    let d = compute_backoff(inf.cfg.reconnect_backoff, attempt, nonce)
-                    std.tasks.sleep(d) catch { std.tasks.Cancelled {} => return }
-                    continue
-                }
+            if sync_res is .Err(err) {
+                if is_programming_error(err) { fail err.clone() }
+                failures += 1
+                wait_to_retry(inf, cancel, "list", failures, nonce, std.text.show(err))
+                continue
             }
+            must_list = false
+            failures = 0
+            if informer_stopping(cancel) { return }
         }
 
-        if cancel.is_cancelled() || std.tasks.scope_cancelled() {
-            return
+        let end = watch_once(inf, cancel)
+        if informer_stopping(cancel) { return }
+        // A stream that outlived the longest delay worked, however it ended. Otherwise a proxy that
+        // drops idle connections would slowly push a quiet informer to the maximum delay.
+        let healthy_ns = if end.error is .None { SHORT_WATCH_NS } else { longest_delay_ns }
+        if end.saw_object || end.lived_ns >= healthy_ns {
+            failures = 0
+            forced_relists = 0
+            if end.error is .None { continue }
         }
-
-        let watch_res = try watch_loop_once(inf, cancel)
-        match watch_res {
-            .Ok(saw_event) => {
-                if saw_event {
-                    attempt = 0
-                }
+        let .Some(err) = end.error else {
+            failures += 1
+            wait_to_retry(inf, cancel, "watch", failures, nonce, "watch ended at once without an event")
+            continue
+        }
+        if is_programming_error(err) { fail err.clone() }
+        let expired = err.is_gone()
+        if expired || err is .Api(.Decode { .. }) {
+            must_list = true
+            forced_relists += 1
+            // An expired resourceVersion is normal after a quiet period, so the first relist is
+            // immediate.
+            let waits = if expired { forced_relists - 1 } else { forced_relists }
+            if waits > 0 {
+                wait_to_retry(inf, cancel, "watch", waits, nonce, std.text.show(err))
             }
-            .Err(err) => {
-                if cancel.is_cancelled() || std.tasks.scope_cancelled() {
-                    return
-                }
-                if err.is_gone() {
-                    let prev_rv = inf.cache.last_rv()
-                    let relist_res = try inf.sync_once()
-                    match relist_res {
-                        .Ok(_) => {
-                            if inf.cache.last_rv() == prev_rv {
-                                attempt += 1
-                                nonce += 1
-                                let d = compute_backoff(inf.cfg.reconnect_backoff, attempt, nonce)
-                                std.tasks.sleep(d) catch { std.tasks.Cancelled {} => return }
-                            } else {
-                                attempt = 0
-                            }
-                        }
-                        .Err(rerr) => {
-                            if !rerr.is_retryable() {
-                                fail rerr
-                            }
-                            attempt += 1
-                            nonce += 1
-                            let d = compute_backoff(inf.cfg.reconnect_backoff, attempt, nonce)
-                            std.tasks.sleep(d) catch { std.tasks.Cancelled {} => return }
-                        }
-                    }
-                } else if err.is_retryable() {
-                    attempt += 1
-                    nonce += 1
-                    let d = compute_backoff(inf.cfg.reconnect_backoff, attempt, nonce)
-                    std.tasks.sleep(d) catch { std.tasks.Cancelled {} => return }
-                } else {
-                    fail err
-                }
-            }
+        } else {
+            failures += 1
+            wait_to_retry(inf, cancel, "watch", failures, nonce, std.text.show(err))
         }
     }
 }
