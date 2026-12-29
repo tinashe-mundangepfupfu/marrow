@@ -17,6 +17,9 @@ pub enum InvariantKind {
     /// Under `409 Conflict` injection during reconciliation, `.spec` is never corrupted and
     /// convergence still holds once conflicts cease.
     ConflictSafety,
+    /// The operator makes no call that its declared role refuses. Checked whenever `ModelSpec` has a
+    /// role, and therefore not part of `InvariantSuite`.
+    DeclaredRole,
 }
 
 /// Returns the canonical lowercase identifier for `k`.
@@ -27,6 +30,7 @@ pub fn InvariantKind.as_str(k: InvariantKind) -> str {
         .FinalizerTermination => "FinalizerTermination"
         .NoOrphanedChildren => "NoOrphanedChildren"
         .ConflictSafety => "ConflictSafety"
+        .DeclaredRole => "DeclaredRole"
     }
 }
 
@@ -42,6 +46,8 @@ pub fn InvariantKind.parse(s: str) -> Option<InvariantKind> {
         .Some(.NoOrphanedChildren)
     } else if s == "ConflictSafety" {
         .Some(.ConflictSafety)
+    } else if s == "DeclaredRole" {
+        .Some(.DeclaredRole)
     } else {
         .None
     }
@@ -456,6 +462,8 @@ pub struct ModelSpec {
     pub child_read_only: bool = false,
     /// API calls that `verify_model` must see succeed.
     pub required_uses: Vec<RequiredUse> = [],
+    /// RBAC rules that the operator runs under. Without them every call is allowed.
+    pub role: Option<Vec<marrow.schema.PolicyRule>> = .None,
 }
 
 /// Constructs a `ModelSpec` for a controller managing `gvr` at `key` seeded with `initial_json`.
@@ -513,6 +521,21 @@ pub fn ModelSpec.with_child_read_only(move spec: ModelSpec) -> ModelSpec {
 /// Makes `verify_model` fail unless the operator used `verb` on `gvr` successfully at least once.
 pub fn ModelSpec.with_required_use(move spec: ModelSpec, gvr: marrow.core.Gvr, verb: marrow.schema.Verb) -> ModelSpec {
     spec.required_uses.push(RequiredUse { gvr: gvr.clone(), verb: verb })
+    spec
+}
+
+/// Runs the operator under the RBAC `rules` it is deployed with, usually `my_role_spec().rules`.
+///
+/// Calls that the rules do not allow get a 403, and the proof fails with `DeclaredRole`, naming verb
+/// and resource. Granted rights that nothing used are listed as warnings in `Verdict.render` and by
+/// `Verdict.unused_rights`. The harness's own calls are neither refused nor counted.
+///
+/// The manager runs outside the proof. The role must let it list and watch the primary resource.
+/// Rights for child informers, events, leader election and `/finalizers` are never reported as
+/// unused, but the proof cannot tell whether the lease and child informer rights are sufficient.
+/// Namespaces are not compared.
+pub fn ModelSpec.with_role(move spec: ModelSpec, rules: Vec<marrow.schema.PolicyRule>) -> ModelSpec {
+    spec.role = .Some(rules.clone())
     spec
 }
 
@@ -580,6 +603,8 @@ pub enum Verdict {
         /// API calls of the operator over all trials, sorted by resource and verb. Calls made by the
         /// harness itself, such as deleting the object under test, are not included.
         api_uses: Vec<ApiUse>,
+        /// Rights of the declared role that were never used. A short proof may miss some uses.
+        unused_rights: Vec<UnusedRight>,
     },
     /// Every invariant held, but the operator never did something that `ModelSpec` expects of it, so
     /// the proof says nothing about that part. Only `verify_model` returns this.
@@ -619,16 +644,24 @@ pub fn Verdict.used(v: Verdict, gvr: marrow.core.Gvr, verb: marrow.schema.Verb) 
     }
 }
 
+/// Returns the rights of the declared role that a successful proof never used.
+pub fn Verdict.unused_rights(v: Verdict) -> Vec<UnusedRight> {
+    match v {
+        .Proved { unused_rights, .. } => unused_rights.clone()
+        _ => []
+    }
+}
+
 /// Renders `v` as a concise human-readable summary or counterexample trace.
 pub fn Verdict.render(v: Verdict) -> str {
     match v {
-        .Proved { trials_run, total_steps, invariants_checked, api_uses } => {
+        .Proved { trials_run, total_steps, invariants_checked, api_uses, unused_rights } => {
             let names: Vec<str> = []
             for i in 0..invariants_checked.len() {
                 names.push(invariants_checked[i].as_str())
             }
             let inv_str = std.text.join(names, ", ")
-            "PROVED (${trials_run} trials, ${total_steps} steps; invariants: ${inv_str})${render_api_uses(api_uses)}"
+            "PROVED (${trials_run} trials, ${total_steps} steps; invariants: ${inv_str})${render_api_uses(api_uses)}${render_unused(unused_rights)}"
         }
         .Unexercised { missing, api_uses } => {
             "UNEXERCISED: every invariant held, but the operator never did: ${std.text.join(missing, ", ")}${render_api_uses(api_uses)}"
@@ -638,7 +671,8 @@ pub fn Verdict.render(v: Verdict) -> str {
 }
 
 /// Asserts inside a `test` block that `v` is `Verdict.Proved`, failing with the rendered verdict
-/// otherwise.
+/// otherwise. Unused rights do not fail it and are not printed: a test that must run on the VM cannot
+/// print. Compare `unused_rights` with the ones you accept to notice new ones.
 pub fn Verdict.assert_proved(v: Verdict) needs { std.test.Asserts } {
     if v is .Proved { .. } {
         assert true

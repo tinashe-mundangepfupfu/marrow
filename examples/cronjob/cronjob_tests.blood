@@ -485,6 +485,7 @@ priv fn cronjob_proof_spec() -> marrow.verify.ModelSpec {
     )
         .with_child_gvr(marrow.kube.Resource.gvr<Job>())
         .with_required_use(marrow.kube.Resource.gvr<Job>(), .Create)
+        .with_role(rbac_spec().rules)
         .with_spec_variants([v2, v3])
 }
 
@@ -565,6 +566,22 @@ test "AC-605: a proof in which no Job was ever due fails" {
         let verdict = marrow.verify.verify_model<CronJob>(spec, cronjob_proof_config())
         let .Unexercised { missing, .. } = verdict else { assert false; return }
         assert missing.contains("create on jobs.batch")
+    }
+}
+
+test "the proof names a right that the role of the CronJob operator lacks" {
+    let rules = rbac_spec().rules
+    for i in 0..rules.len() {
+        if rules[i].resources == ["jobs"] { rules[i].verbs.retain { verb => verb != .Delete } }
+    }
+    provide { marrow.verify.Runtime, CronJobReconciler } {
+        let mutant = marrow.verify.expect_violation<CronJob>(
+            "role without delete on Jobs",
+            .DeclaredRole,
+            cronjob_proof_spec().with_role(rules),
+            cronjob_proof_config(),
+        )
+        assert mutant.verdict.render().contains("the declared role does not allow delete on jobs.batch")
     }
 }
 

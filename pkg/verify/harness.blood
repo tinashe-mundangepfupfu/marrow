@@ -38,6 +38,12 @@ pub shareable service HarnessControl {
     fn set_operator_active(active: bool);
     /// Forgets the recorded API calls of the operator. They otherwise add up over trials.
     fn reset_api_uses();
+    /// Refuses calls of the operator that `rules` do not allow, or stops doing so with `.None`.
+    fn set_role(rules: Option<Vec<marrow.schema.PolicyRule>>, primary: marrow.core.Gvr, child: Option<marrow.core.Gvr>);
+    /// Returns the rights that the operator lacked in the current or last trial.
+    fn missing_rights() -> Vec<str>;
+    /// Returns the rights of the role that neither the operator nor its manager used since `set_role`.
+    fn unused_rights() -> Vec<UnusedRight>;
     /// Returns the API calls of the operator since `reset_api_uses`, sorted by resource and verb.
     fn api_uses() -> Vec<ApiUse>;
 }
@@ -50,6 +56,7 @@ priv struct HarnessState {
     total_calls: u64,
     operator_active: bool,
     api_uses: Vec<ApiUse>,
+    role: RoleGate,
 }
 
 priv fn harness_state_new() -> std.sync.Shared<std.sync.Mutex<HarnessState>> {
@@ -61,6 +68,7 @@ priv fn harness_state_new() -> std.sync.Shared<std.sync.Mutex<HarnessState>> {
         total_calls: 0,
         operator_active: false,
         api_uses: [],
+        role: open_role_gate(),
     })
 }
 
@@ -86,6 +94,7 @@ priv fn release_harness_state(move st: std.sync.Shared<std.sync.Mutex<HarnessSta
             total_calls: _,
             operator_active: _,
             api_uses: _,
+            role: _,
         } = move inner
         close_opt_cluster(move cluster)
         close_opt_events(move events)
@@ -208,6 +217,27 @@ priv fn harness_record_call(
     }
 }
 
+/// Counts the call and answers 403 if the operator made it without the right to.
+priv fn harness_admit_call(
+    st: std.sync.Shared<std.sync.Mutex<HarnessState>>,
+    gvr: marrow.core.Gvr,
+    subresource: str,
+    verb: marrow.schema.Verb,
+    name: str,
+) fails { marrow.kube.Error } {
+    harness_record_call(st, gvr, subresource, verb, false)
+    let refusal: Option<str> = st.with_mutex { mut inner =>
+        if !inner.operator_active { return Option.None }
+        role_refusal(mut inner.role, gvr.group, "${gvr.resource}${subresource}", verb, name)
+    }
+    if refusal is .Some(right) {
+        fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(
+            403,
+            "forbidden: the declared role does not allow ${right}",
+        ))
+    }
+}
+
 priv fn harness_borrow_cluster(
     st: std.sync.Shared<std.sync.Mutex<HarnessState>>,
 ) -> marrow.kube.MemoryCluster fails { marrow.kube.Error } {
@@ -277,6 +307,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
             inner.op_counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             inner.total_calls = 0
             inner.operator_active = false
+            inner.role.denied = inner.role.denied_at_start.clone()
         }
     }
 
@@ -399,6 +430,22 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
         state.with_mutex { mut inner => inner.api_uses = [] }
     }
 
+    fn set_role(rules: Option<Vec<marrow.schema.PolicyRule>>, primary: marrow.core.Gvr, child: Option<marrow.core.Gvr>) {
+        let gate = match rules {
+            .Some(r) => new_role_gate(r, primary, child)
+            .None => open_role_gate()
+        }
+        state.with_mutex { mut inner => inner.role = move gate }
+    }
+
+    fn missing_rights() -> Vec<str> {
+        state.with_mutex { mut inner => inner.role.denied.clone() }
+    }
+
+    fn unused_rights() -> Vec<UnusedRight> {
+        state.with_mutex { mut inner => unused_role_rights(inner.role) }
+    }
+
     fn api_uses() -> Vec<ApiUse> {
         let out = state.with_mutex { mut inner => inner.api_uses.clone() }
         out.sort_by { a, b => cmp_api_uses(a, b) }
@@ -407,7 +454,12 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
 
     // -- EventRecorder op --
 
+    /// A live recorder creates one Event object and only logs a refusal, so a missing right would
+    /// otherwise stay unnoticed.
     fn record(event: marrow.ctrl.RecordedEvent) {
+        let events_gvr = marrow.core.Gvr.core("v1", "events")
+        if (try harness_admit_call(state, events_gvr, "", .Create, "")).is_err() { return }
+        harness_record_call(state, events_gvr, "", .Create, true)
         let opt: Option<marrow.ctrl.MemoryEvents> = state.with_mutex { mut inner =>
             match inner.events {
                 .Some(e) => Option.Some(e.share())
@@ -423,7 +475,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
     // -- marrow.kube.Api ops --
 
     fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "", .Get, false)
+        harness_admit_call(state, gvr, "", .Get, name)?
         harness_check_fault(state, .Get)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -435,7 +487,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
     }
 
     fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "", .List, false)
+        harness_admit_call(state, gvr, "", .List, selected_name(options.field_selector))?
         harness_check_fault(state, .List)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -447,7 +499,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
     }
 
     fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "", .Create, false)
+        harness_admit_call(state, gvr, "", .Create, "")?
         harness_check_fault(state, .Create)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -459,7 +511,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
     }
 
     fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "", .Update, false)
+        harness_admit_call(state, gvr, "", .Update, name)?
         harness_check_fault(state, .Update)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -477,7 +529,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
         patch_type: marrow.core.PatchType,
         body: str,
     ) -> str fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "", .Patch, false)
+        harness_admit_call(state, gvr, "", .Patch, name)?
         harness_check_fault(state, .Patch)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -495,7 +547,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
         patch_type: marrow.core.PatchType,
         body: str,
     ) -> str fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "/status", .Patch, false)
+        harness_admit_call(state, gvr, "/status", .Patch, name)?
         harness_check_fault(state, .PatchStatus)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -507,7 +559,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
     }
 
     fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "/status", .Update, false)
+        harness_admit_call(state, gvr, "/status", .Update, name)?
         harness_check_fault(state, .UpdateStatus)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -525,13 +577,13 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
         options: marrow.core.ApplyOptions,
         body: str,
     ) -> str fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "", .Patch, false)
+        harness_admit_call(state, gvr, "", .Patch, name)?
         harness_check_fault(state, .Apply)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
         let out = provide { marrow.kube.Api.Memory(c) } {
             let creates = (try marrow.kube.Api.get(gvr, ns, name)).is_err()
-            if creates { harness_record_call(state, gvr, "", .Create, false) }
+            if creates { harness_admit_call(state, gvr, "", .Create, name)? }
             let applied = marrow.kube.Api.apply(gvr, ns, name, options, body)?
             if creates { harness_record_call(state, gvr, "", .Create, true) }
             applied
@@ -541,7 +593,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
     }
 
     fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "", .Delete, false)
+        harness_admit_call(state, gvr, "", .Delete, name)?
         harness_check_fault(state, .Delete)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -553,7 +605,7 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
     }
 
     fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
-        harness_record_call(state, gvr, "", .Watch, false)
+        harness_admit_call(state, gvr, "", .Watch, selected_name(options.field_selector))?
         harness_check_fault(state, .Watch)?
         let c = harness_borrow_cluster(state)?
         defer marrow.kube.MemoryCluster.close(move c)
@@ -887,7 +939,25 @@ priv fn fair_quiesce<T: marrow.kube.Resource + std.Json>(
     .None
 }
 
+/// Runs one trace. A missing right explains whatever else went wrong, so it is reported first, and
+/// also when the operator ignored the refusal and every invariant held.
 priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
+    spec: ModelSpec,
+    actions: [Action],
+    config: Config,
+) -> Verdict needs { marrow.ctrl.ReconcileHandler, marrow.kube.Api, HarnessControl, std.sys.Clock, std.sys.Clock.TestControl } {
+    let verdict = run_trace_checks<T>(spec, actions, config)
+    let missing = HarnessControl.missing_rights()
+    if missing.is_empty() { return verdict }
+    make_violation(
+        .DeclaredRole,
+        "the declared role does not allow ${std.text.join(missing, ", ")}",
+        actions,
+        config.seed,
+    )
+}
+
+priv fn run_trace_checks<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
     spec: ModelSpec,
     actions: [Action],
     config: Config,
@@ -1199,8 +1269,9 @@ priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + s
             return Verdict.Proved {
                 trials_run: 1,
                 total_steps: actions.len,
-                invariants_checked: config.invariants.enabled_list(),
+                invariants_checked: checked_invariants(spec, config),
                 api_uses: HarnessControl.api_uses(),
+                unused_rights: HarnessControl.unused_rights(),
             }
         }
 
@@ -1303,9 +1374,21 @@ priv fn run_trace_inner<T: marrow.kube.Resource + marrow.ctrl.StatusResource + s
     Verdict.Proved {
         trials_run: 1,
         total_steps: actions.len,
-        invariants_checked: config.invariants.enabled_list(),
+        invariants_checked: checked_invariants(spec, config),
         api_uses: HarnessControl.api_uses(),
+        unused_rights: HarnessControl.unused_rights(),
     }
+}
+
+priv fn begin_proof(spec: ModelSpec, config: Config) needs { HarnessControl } {
+    HarnessControl.reset_api_uses()
+    HarnessControl.set_role(spec.role, spec.gvr, effective_child_gvr(spec, config))
+}
+
+priv fn checked_invariants(spec: ModelSpec, config: Config) -> Vec<InvariantKind> {
+    let out = config.invariants.enabled_list()
+    if spec.role.is_some() { out.push(.DeclaredRole) }
+    out
 }
 
 /// Executes a single deterministic trace of `actions` against `ReconcileHandler` in an isolated
@@ -1319,7 +1402,7 @@ pub fn run_trace<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
         provide { std.sys.Clock.Test } {
-            HarnessControl.reset_api_uses()
+            begin_proof(spec, config)
             run_trace_inner<T>(spec, actions, config)
         }
     }
@@ -1481,7 +1564,7 @@ pub fn shrink_actions<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
         provide { std.sys.Clock.Test } {
-            HarnessControl.reset_api_uses()
+            begin_proof(spec, config)
             let verdict = run_trace_inner<T>(spec, actions, config)
             if verdict is .Violated(ce) {
                 return Verdict.Violated(shrink_counterexample<T>(spec, ce, config))
@@ -1616,6 +1699,8 @@ priv fn build_canonical_scenarios(spec: ModelSpec, config: Config) -> Vec<Vec<Ac
 /// If every invariant holds, the operator must also have made the calls that `spec` expects: those
 /// from `with_required_use`, and a write to its child type. Otherwise the verdict is `Unexercised`.
 ///
+/// With `ModelSpec.with_role`, the operator runs under its declared role.
+///
 /// On the first violation, automatically shrinks the failing trace to a minimal `Counterexample`
 /// carrying a deterministic `mv1_` replay token.
 pub fn verify_model<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Portable>(
@@ -1625,7 +1710,7 @@ pub fn verify_model<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.J
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
         provide { std.sys.Clock.Test } {
-            HarnessControl.reset_api_uses()
+            begin_proof(spec, config)
             let reach = verify.ReachTracker.new()
             let total_steps = 0u64
             let trials_run = 0u64
@@ -1671,8 +1756,9 @@ pub fn verify_model<T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.J
             Verdict.Proved {
                 trials_run: trials_run,
                 total_steps: total_steps,
-                invariants_checked: config.invariants.enabled_list(),
+                invariants_checked: checked_invariants(spec, config),
                 api_uses: move api_uses,
+                unused_rights: HarnessControl.unused_rights(),
             }
         }
     }

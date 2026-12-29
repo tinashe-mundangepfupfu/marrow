@@ -751,3 +751,157 @@ test "a proof fails when the operator never did what the model expects" {
         assert verify_model<TestApp>(spec.with_required_use(children, .Watch), Config.quick()) is .Unexercised { .. }
     }
 }
+
+/// Exactly the rights that `GoodReconciler` uses, plus those of its manager.
+priv fn good_role() -> Vec<marrow.schema.PolicyRule> {
+    let apps = marrow.kube.Resource.gvr<TestApp>()
+    let children = marrow.kube.Resource.gvr<TestConfigMap>()
+    [
+        marrow.schema.PolicyRule.for_gvr(apps, [.Get, .Patch, .List, .Watch]),
+        marrow.schema.PolicyRule.new(["apps.marrow.io"], ["apps/status"], [.Update]),
+        marrow.schema.PolicyRule.for_gvr(children, [.Get, .Create, .Patch, .Delete]),
+        marrow.schema.PolicyRule.for_finalizers(apps),
+        marrow.schema.PolicyRule.for_gvr(children, [.List, .Watch]),
+        marrow.schema.PolicyRule.for_gvr(marrow.core.Gvr.core("v1", "events"), [.Create, .Patch]),
+        marrow.schema.PolicyRule.for_gvr(marrow.core.Gvr.new("coordination.k8s.io", "v1", "leases"), [.Create]),
+        marrow.schema.PolicyRule.for_gvr(marrow.core.Gvr.new("coordination.k8s.io", "v1", "leases"), [.Get, .Update])
+            .resource_names(["app-leader"]),
+    ]
+}
+
+test "a proof runs under the declared role and reports none of the manager's rights as unused" {
+    let spec = make_app_model_spec()
+    provide { Runtime, GoodReconciler } {
+        let verdict = verify_model<TestApp>(spec.clone().with_role(good_role()), Config.quick())
+        verdict.assert_proved()
+        assert verdict.unused_rights() == []
+        assert verdict.render().contains("DeclaredRole")
+        assert !verdict.render().contains("warning")
+
+        // Every right the reconciler or its informer needs is missed, by name.
+        for ri in 0..3 {
+            for vi in 0..good_role()[ri].verbs.len() {
+                let rules = good_role()
+                let verb = rules[ri].verbs[vi]
+                let verbs: Vec<marrow.schema.Verb> = []
+                for i in 0..rules[ri].verbs.len() {
+                    if i != vi { verbs.push(rules[ri].verbs[i]) }
+                }
+                rules[ri].verbs = move verbs
+                let reduced = spec.clone().with_role(rules)
+                let right = "${verb.as_str()} on ${resource_label(rules[ri].api_groups[0], rules[ri].resources[0])}"
+                let res = expect_violation<TestApp>("without ${right}", .DeclaredRole, reduced, Config.quick())
+                let .Some(ce) = res.verdict.counterexample() else { assert false; return }
+                assert ce.detail.contains(right)
+                // The token reproduces it, because the role is part of the model.
+                let replayed = replay_trace<TestApp>(reduced, ce.replay_token, Config.quick())
+                let .Some(again) = replayed.counterexample() else { assert false; return }
+                assert again.detail == ce.detail
+            }
+        }
+        // A role does not outlive its proof.
+        verify_model<TestApp>(spec, Config.quick()).assert_proved()
+    }
+}
+
+test "rights that only the harness would use are reported as unused" {
+    let rules = good_role()
+    rules.push(marrow.schema.PolicyRule.for_gvr(marrow.kube.Resource.gvr<TestApp>(), [.Delete, .Get]))
+    rules.push(marrow.schema.PolicyRule.new(["", "apps"], ["secrets", "configmaps"], [.Get, .Update]))
+    provide { Runtime, GoodReconciler } {
+        let verdict = verify_model<TestApp>(make_app_model_spec().with_role(rules), Config.quick())
+        // They are warnings, so the proof still holds.
+        verdict.assert_proved()
+        let unused: Vec<str> = []
+        let rights = verdict.unused_rights()
+        for i in 0..rights.len() { unused.push(rights[i].render()) }
+        assert unused == [
+            "delete on apps.apps.marrow.io",
+            "get on secrets or secrets.apps", "update on secrets or secrets.apps",
+            "update on configmaps or configmaps.apps",
+        ]
+        assert verdict.render().contains("warning: the role allows delete on apps.apps.marrow.io, which was never used")
+    }
+}
+
+/// Ignores that it may not delete its child. Garbage collection hides the mistake from the invariants.
+priv layer CarelessCleanup: marrow.ctrl.ReconcileHandler needs { marrow.ctrl.ReconcileHandler } {
+    fn finalizer_name() -> Option<str> { marrow.ctrl.ReconcileHandler.finalizer_name() }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.ReconcileHandler.apply_raw(obj_json, now_rfc3339)?
+    }
+
+    fn cleanup_raw(obj_json: str, now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        let _ = try marrow.ctrl.ReconcileHandler.cleanup_raw(obj_json, now_rfc3339)
+        .Cleaned
+    }
+}
+
+/// Records an event on every apply.
+priv layer Chatty: marrow.ctrl.ReconcileHandler needs { marrow.ctrl.ReconcileHandler, marrow.ctrl.EventRecorder } {
+    fn finalizer_name() -> Option<str> { marrow.ctrl.ReconcileHandler.finalizer_name() }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.EventRecorder.record(marrow.ctrl.RecordedEvent {
+            event_type: .Normal,
+            ns: "default",
+            involved_kind: "App",
+            involved_name: "demo",
+            involved_uid: "",
+            reason: "Applied",
+            message: "applied",
+            timestamp: now_rfc3339.clone(),
+        })
+        marrow.ctrl.ReconcileHandler.apply_raw(obj_json, now_rfc3339)?
+    }
+
+    fn cleanup_raw(obj_json: str, now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        marrow.ctrl.ReconcileHandler.cleanup_raw(obj_json, now_rfc3339)?
+    }
+}
+
+test "a refusal that the operator swallows still fails the proof" {
+    let rules = good_role()
+    rules[2].verbs = [.Get, .Create, .Patch]
+    provide { Runtime, GoodReconciler, CarelessCleanup } {
+        let res = expect_violation<TestApp>("careless cleanup", .DeclaredRole, make_app_model_spec().with_role(rules), Config.quick())
+        assert res.verdict.render().contains("delete on configmaps")
+    }
+    let silent = good_role()
+    silent.retain { rule => rule.resources[0] != "events" }
+    provide { Runtime, GoodReconciler, Chatty } {
+        verify_model<TestApp>(make_app_model_spec().with_role(good_role()), Config.quick()).assert_proved()
+        let res = expect_violation<TestApp>("no right to record events", .DeclaredRole, make_app_model_spec().with_role(silent), Config.quick())
+        assert res.verdict.render().contains("create on events")
+    }
+}
+
+priv fn rule_allows(rule: marrow.schema.PolicyRule, group: str, resource: str, verb: marrow.schema.Verb, name: str) -> bool {
+    let gate = new_role_gate([rule.clone()], marrow.core.Gvr.new("g", "v1", "apps"), .None)
+    role_refusal(mut gate, group, resource, verb, name).is_none()
+}
+
+test "role rules match like the Kubernetes authorizer" {
+    let plain = marrow.schema.PolicyRule.new(["g"], ["jobs"], [.Get])
+    assert rule_allows(plain, "g", "jobs", .Get, "x")
+    assert !rule_allows(plain, "g", "jobs", .List, "")
+    assert !rule_allows(plain, "h", "jobs", .Get, "x")
+    assert !rule_allows(plain, "g", "jobs/status", .Get, "x")
+
+    let everything = marrow.schema.PolicyRule.new(["*"], ["*"], [.All])
+    assert rule_allows(everything, "", "pods/status", .Patch, "x")
+    let any_status = marrow.schema.PolicyRule.new(["g"], ["*/status"], [.Update])
+    assert rule_allows(any_status, "g", "jobs/status", .Update, "x")
+    assert !rule_allows(any_status, "g", "jobs", .Update, "x")
+    assert !rule_allows(any_status, "g", "jobs/scale", .Update, "x")
+
+    let named = marrow.schema.PolicyRule.new(["g"], ["jobs"], [.Get, .Create, .List]).resource_names(["x"])
+    assert rule_allows(named, "g", "jobs", .Get, "x")
+    assert !rule_allows(named, "g", "jobs", .Get, "y")
+    assert !rule_allows(named, "g", "jobs", .Create, "")
+    assert !rule_allows(named, "g", "jobs", .List, selected_name(""))
+    assert rule_allows(named, "g", "jobs", .List, selected_name("metadata.name=x"))
+    assert rule_allows(named, "g", "jobs", .List, selected_name("metadata.name==x"))
+    assert !rule_allows(named, "g", "jobs", .List, selected_name("status.phase=x"))
+}
