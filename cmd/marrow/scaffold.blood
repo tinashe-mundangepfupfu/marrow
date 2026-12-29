@@ -76,6 +76,28 @@ priv fn push_label_lines(mut out: str) {
     out.push("        .label(\"app.kubernetes.io/name\", OPERATOR_NAME)\n")
 }
 
+/// Emits the rules for the resource itself and for events, on the role that `constructor` creates.
+priv fn push_resource_rules(mut out: str, snake: str, constructor: str) {
+    out.push("    let gvr = ${snake}_gvr()\n")
+    out.push("    let events = marrow.core.Gvr.core(\"v1\", \"events\")\n")
+    out.push("    marrow.schema.${constructor}\n")
+    push_label_lines(mut out)
+    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(gvr, marrow.schema.Verb.read_write()))\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_status(gvr))\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_finalizers(gvr))\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(events, [.Create, .Patch]))\n")
+}
+
+priv fn push_lease_locals(mut out: str) {
+    out.push("    let leases = marrow.core.Gvr.new(\"coordination.k8s.io\", \"v1\", \"leases\")\n")
+}
+
+/// RBAC cannot limit `create` by name, so only the other verbs name the manager's lease.
+priv fn push_lease_rules(mut out: str) {
+    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(leases, [.Create]))\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(leases, [.Get, .Update]).resource_names([\"$${OPERATOR_NAME}-leader\"]))\n")
+}
+
 priv fn render_api_types_blood(slug: str, api: ApiEntry) -> str {
     let kind = api.kind
     let snake = camel_to_snake(kind)
@@ -190,20 +212,28 @@ priv fn render_api_types_blood(slug: str, api: ApiEntry) -> str {
     out.push("        .version(move ver)\n")
     out.push("}\n\n")
 
-    out.push("/// Declarative RBAC ClusterRole rules required to reconcile `${kind}`.\n")
-    out.push("/// Events and leases are used by the manager itself for event recording and leader election.\n")
-    out.push("pub fn ${snake}_rbac(role_name: str) -> marrow.schema.ClusterRoleSpec {\n")
-    out.push("    let gvr = ${snake}_gvr()\n")
-    out.push("    let events = marrow.core.Gvr.core(\"v1\", \"events\")\n")
-    out.push("    let leases = marrow.core.Gvr.new(\"coordination.k8s.io\", \"v1\", \"leases\")\n")
-    out.push("    marrow.schema.ClusterRoleSpec.new(role_name)\n")
-    push_label_lines(mut out)
-    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(gvr, marrow.schema.Verb.read_write()))\n")
-    out.push("        .rule(marrow.schema.PolicyRule.for_status(gvr))\n")
-    out.push("        .rule(marrow.schema.PolicyRule.for_finalizers(gvr))\n")
-    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(events, [.Create, .Patch]))\n")
-    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(leases, [.Get, .Create, .Update]))\n")
-    out.push("}\n")
+    if api.scope == "Cluster" {
+        out.push("/// ClusterRole rules required to reconcile `${kind}`. Lease rights are not here, because this role\n")
+        out.push("/// applies to every namespace, including the control plane's. See `${snake}_leader_rbac`.\n")
+        out.push("pub fn ${snake}_rbac(role_name: str) -> marrow.schema.ClusterRoleSpec {\n")
+        push_resource_rules(mut out, snake, "ClusterRoleSpec.new(role_name)")
+        out.push("}\n\n")
+        out.push("/// Role for leader election in the operator's own namespace.\n")
+        out.push("pub fn ${snake}_leader_rbac(role_name: str) -> marrow.schema.RoleSpec {\n")
+        push_lease_locals(mut out)
+        out.push("    marrow.schema.RoleSpec.new(\"$${OPERATOR_NAME}-system\", role_name)\n")
+        push_label_lines(mut out)
+        push_lease_rules(mut out)
+        out.push("}\n")
+    } else {
+        out.push("/// Role rules required to reconcile `${kind}` in the operator's own namespace.\n")
+        out.push("/// Events and one lease are used by the manager itself for event recording and leader election.\n")
+        out.push("pub fn ${snake}_rbac(role_name: str) -> marrow.schema.RoleSpec {\n")
+        push_lease_locals(mut out)
+        push_resource_rules(mut out, snake, "RoleSpec.new(\"$${OPERATOR_NAME}-system\", role_name)")
+        push_lease_rules(mut out)
+        out.push("}\n")
+    }
 
     out
 }

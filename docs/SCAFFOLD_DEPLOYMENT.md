@@ -16,6 +16,8 @@ helm lint "$PROJECT/deploy/chart"
 
 `--leader-elect` runs two replicas, of which one reconciles while the other stands by with its data loaded.
 
+The generated permissions are a Role in the operator's own namespace. `get` and `update` on leases apply only to the lease `<name>-leader`. RBAC cannot limit `create` by name, so the operator may create other leases in that namespace. For a cluster-scoped API, `marrow gen manifests` writes a ClusterRole without lease rights to `config/rbac/role.yaml` and the lease rules as a Role to `config/rbac/leader-role.yaml`.
+
 The generator checks the manifests against your code before it writes. It refuses to overwrite an existing `deploy/`. After a change to the API, move `deploy/` aside, generate it again, and review the difference before you restore your own changes.
 
 The Deployment passes `--ffi-tls`, `--ns` and `--probe-addr`, runs as a non-root user, uses the mounted service account, and probes `/healthz` and `/readyz` on port 8081. The default namespace is the project name with `-system` appended. Helm uses the release namespace.

@@ -1,5 +1,6 @@
 """Exercise a fresh operator project with a real CLI. No Kubernetes context required."""
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,43 @@ def new_project(cli, project):
     return init, api
 
 
+def check_lease_rules(text, name, namespace):
+    """Lease rights stay inside `namespace`, and only `create` applies to more than one lease.
+
+    Kustomize, Helm and Marrow indent lists differently.
+    """
+    verbs = set()
+    for document in re.split(r"^---$", text, flags=re.M):
+        for rule in re.split(r"^ *- apiGroups:$", document, flags=re.M)[1:]:
+            if "- leases\n" not in rule:
+                continue
+            assert re.search(r"^kind: Role$", document, re.M), "lease rule outside a Role"
+            assert re.search(f'^  namespace: "?{namespace}"?$', document, re.M), document
+            found = set(re.findall(r"^ *- (get|create|update|patch|list|watch|delete|\*)$", rule, re.M))
+            only_own = re.search(f"^ *resourceNames:\n *- {name}-leader\n *[a-z]", rule, re.M)
+            assert found == {"create"} or only_own, rule
+            verbs |= found
+    assert verbs == {"get", "create", "update"}, verbs
+
+
+def check_cluster_scope(cli, project):
+    """A cluster-scoped API needs a ClusterRole, which must not contain the lease rule."""
+    project.mkdir()
+    run(cli, "init", "--domain", "acme.test", "--name", "widget-op", "--dir", project)
+    run(cli, "create", "api", "--group", "apps", "--version", "v1", "--kind", "Widget",
+        "--scope", "cluster", "--dir", project)
+    vendor(project, VENDORED)
+    run(cli, "gen", "manifests", "--dir", project)
+    run(cli, "gen", "manifests", "--dir", project, "--check")
+    roles = {path.name: path.read_text() for path in (project / "config/rbac").iterdir()}
+    check_lease_rules("---\n".join(roles.values()), "widget-op", "widget-op-system")
+    assert "kind: ClusterRole\n" in roles["role.yaml"] and "widgets/status" in roles["role.yaml"]
+    readme = (project / "README.md").read_text()
+    for filename in roles:
+        assert f"config/rbac/{filename}" in readme, filename
+    check_project_tools(cli, project)
+
+
 def check_manager(project):
     """The generated manager is a real one: it parses the operator flags and looks for a cluster."""
     run("blood", "build", "widget_op.manager.main", "-o", "manager", cwd=project)
@@ -85,6 +123,7 @@ def check_manifests_follow_code(cli, project, init, api):
     role = project / "config/rbac/role.yaml"
     run(*gen)
     run(*gen, "--check")
+    check_lease_rules(role.read_text(), "widget-op", "widget-op-system")
     for required in ("widgets/status", "widgets/finalizers", "- events", "- leases"):
         assert required in role.read_text(), required
 
@@ -106,9 +145,9 @@ def check_manifests_follow_code(cli, project, init, api):
     assert "drifted: " + str(role) in fails(*gen, "--check")
     run(*gen)
     assert "- events" not in role.read_text() and "- leases" in role.read_text()
-    replace(types, "    marrow.schema.ClusterRoleSpec.new(role_name)\n",
-            '    let events = marrow.core.Gvr.core("v1", "events")\n'
-            "    marrow.schema.ClusterRoleSpec.new(role_name)\n" + events)
+    role_spec = '    marrow.schema.RoleSpec.new("${OPERATOR_NAME}-system", role_name)\n'
+    replace(types, role_spec,
+            '    let events = marrow.core.Gvr.core("v1", "events")\n' + role_spec + events)
     run(*gen)
 
     # The edits above are the kind of work a rerun used to destroy.
@@ -180,6 +219,7 @@ def check_deployment(cli, project):
     run(cli, "gen", "manifests", "--dir", project)
     run(*cmd)
     for rendered in render_deployment(project):
+        check_lease_rules(rendered, "widget-op", "widget-op-system")
         for required in ("widgets.apps.acme.test", "widgets/status", "kind: RoleBinding",
                          "kind: Role\n", "widget-op-system", "- events", "- leases",
                          "maximum: 7\n", image):
@@ -218,6 +258,7 @@ def check_scaffold(cli):
         check_deployment(cli, project)
         check_webhooks(cli, project)
         check_project_tools(cli, project)
+        check_cluster_scope(cli, Path(tmp).resolve() / "cluster")
         check_stub_manager(cli, Path(tmp).resolve() / "empty")
     print("Fresh project manager, manifests, verify, doctor, Kustomize and Helm scaffold passed")
 

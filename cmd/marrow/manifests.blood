@@ -130,6 +130,11 @@ priv fn render_manifests_main_blood(cfg: ProjectConfig) -> str {
     if !kinds.is_empty() {
         out.push("    files.push(File { path: \"rbac/role.yaml\", content: role.to_yaml()? })\n")
     }
+    // The manager's lease rights are namespaced. Only a ClusterRole needs a second role for them.
+    if !cfg.apis.is_empty() && cfg.apis[0].scope == "Cluster" {
+        out.push("    let leader = ${slug}.reconciler.${kinds[0]}_leader_rbac(\"${cfg.name}-leader-role\")\n")
+        out.push("    files.push(File { path: \"rbac/leader-role.yaml\", content: leader.to_yaml()? })\n")
+    }
     let validating: Vec<str> = []
     let mutating: Vec<str> = []
     for i in 0..cfg.webhooks.len() {

@@ -207,6 +207,10 @@ priv fn validate_project_name(name: str) fails { CliError } {
     marrow.core.validate_dns1123_label(name) catch {
         err => fail cli_error("invalid project name '${name}': ${err.reason}", err.hint)
     }
+    // The namespace is the name plus "-system", and Kubernetes allows 63 characters.
+    if name.len() > 56 {
+        fail cli_error("invalid project name '${name}': it is longer than 56 characters", "choose a shorter name")
+    }
 }
 
 priv fn validate_domain(domain: str) fails { CliError } {

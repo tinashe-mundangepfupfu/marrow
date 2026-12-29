@@ -50,11 +50,12 @@ for filename in crds:
 # Reuse pod hardening and probes, but never inherit the example's API permissions.
 base = root / "config/base"
 reference = root / "charts/marrow-cronjob"
-role = (source / "rbac/role.yaml").read_text().replace("kind: ClusterRole\n", "kind: Role\n", 1)
-role = role.replace(f"name: {name}-manager-role\n", f"name: {name}\n", 1)
-if "kind: Role\n" not in role or f"  name: {name}\n" not in role:
-    parser.error("unexpected generated RBAC format")
 namespace = f"{name}-system"
+role = (source / "rbac/role.yaml").read_text()
+metadata = f"metadata:\n  name: {name}-manager-role\n  namespace: {namespace}\n"
+if "\nkind: Role\n" not in role or metadata not in role:
+    parser.error(f"config/rbac/role.yaml must be a Role {name}-manager-role in {namespace}")
+role = role.replace(metadata, f"metadata:\n  name: {name}\n  namespace: {namespace}\n", 1)
 
 
 def replace(text, original, replacement):
@@ -96,7 +97,7 @@ with tempfile.TemporaryDirectory(dir=project) as tmp:
         (templates / filename).write_text(adapt(reference / "templates" / filename).split("\n", 1)[1])
     (config / "role.yaml").write_text(role)
     (templates / "role.yaml").write_text(role.replace(
-        "metadata:\n", 'metadata:\n  namespace: {{ .Release.Namespace | quote }}\n', 1))
+        f"  namespace: {namespace}\n", "  namespace: {{ .Release.Namespace | quote }}\n", 1))
     (config / "namespace.yaml").write_text(
         f"apiVersion: v1\nkind: Namespace\nmetadata:\n  name: {namespace}\n")
     (config / "kustomization.yaml").write_text(json.dumps({

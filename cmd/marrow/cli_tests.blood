@@ -357,7 +357,8 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(types_src.contains("pub fn cron_job_crd()"))
         assert_true(types_src.contains("pub fn cron_job_rbac("))
         assert_true(types_src.contains("for_gvr(events, [.Create, .Patch])"))
-        assert_true(types_src.contains("for_gvr(leases, [.Get, .Create, .Update])"))
+        assert_true(types_src.contains("for_gvr(leases, [.Create])"))
+        assert_true(types_src.contains("for_gvr(leases, [.Get, .Update]).resource_names([\"$${OPERATOR_NAME}-leader\"])"))
 
         let rec_src = must_read_text("/ws/pkg/reconciler/cron_job_reconciler.blood")
         assert_true(rec_src.contains("pub layer CronJobReconciler"))
@@ -973,4 +974,24 @@ test "examples_and_repository_files_match_the_templates" {
         let grants = rendered.split("    toolchain:")[1].clone()
         std.test.assert_msg(must_read_text("workspace.blood").ends_with(grants), "workspace.blood and render_workspace_blood differ")
     }
+}
+
+test "cluster_scoped_api_keeps_lease_rights_out_of_the_cluster_role" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        must_run(init_args())
+        must_run(with_args(api_args(), ["--scope", "cluster"]))
+        let src = must_read_text("/ws/pkg/reconciler/cron_job_types.blood")
+        let after = src.split("pub fn cron_job_rbac(")[1].clone()
+        let parts = after.split("pub fn cron_job_leader_rbac(")
+        assert_true(parts.len() == 2)
+        assert_true(parts[0].contains("ClusterRoleSpec") && !parts[0].contains("(leases"))
+        assert_true(parts[1].contains("RoleSpec.new(") && parts[1].contains("(leases, [.Create])"))
+        assert_true(must_read_text("/ws/cmd/manifests/main.blood").contains("rbac/leader-role.yaml"))
+    }
+}
+
+test "project_name_leaves_room_for_the_namespace_suffix" {
+    let name = "a234567890123456789012345678901234567890123456789012345"
+    validate_project_name("${name}6")?
+    assert_true((try validate_project_name("${name}67")) is .Err(_))
 }

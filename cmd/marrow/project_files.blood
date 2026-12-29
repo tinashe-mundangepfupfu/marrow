@@ -209,7 +209,11 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
     out.push("docker build -t ${name}:dev .\n")
     out.push("```\n\n")
     if api.scope == "Cluster" {
-        out.push("`${api.kind}` is cluster-scoped, and the deployment generator supports namespaced APIs only. Write your own Deployment, and bind `config/rbac/role.yaml` to its service account with a ClusterRoleBinding. The manager needs `--probe-addr 0.0.0.0:8081` and serves `/healthz`, `/readyz` and `/metrics` there.\n")
+        out.push("`${api.kind}` is cluster-scoped, and the deployment generator supports namespaced APIs only. Write your own Deployment in the namespace `${name}-system`:\n\n")
+        out.push("- Bind `config/rbac/role.yaml` to its service account with a ClusterRoleBinding.\n")
+        out.push("- Bind `config/rbac/leader-role.yaml` with a RoleBinding. It allows leader election in that namespace only.\n")
+        out.push("- Pass `--probe-addr 0.0.0.0:8081`. The manager serves `/healthz`, `/readyz` and `/metrics` there.\n")
+        out.push("- For two replicas, also pass `--leader-elect --ns ${name}-system`. The namespace is where the lease lives; the manager still watches every `${api.kind}`.\n")
         push_webhook_readme(mut out, cfg)
         return out
     }

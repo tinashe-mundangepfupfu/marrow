@@ -128,6 +128,20 @@ check 'one leader, and reconciles are counted'
 eventually 30 one_leader
 metric marrow_reconcile_total | grep -E ' [1-9][0-9]*$'
 
+check 'lease rights end at the own lease'
+can_i() { # expected answer, namespace, arguments
+    local answer
+    answer=$(kubectl --context "kind-$name" --request-timeout=20s auth can-i \
+        --as="system:serviceaccount:$ns:$name" -n "$2" "${@:3}" 2>/dev/null || true)
+    [[ "$answer" == "$1" ]] || { echo "expected $1, got '$answer' for ${*:3} in $2" >&2; return 1; }
+}
+for verb in get update; do
+    can_i yes "$ns" "$verb" "leases.coordination.k8s.io/$name-leader"
+    can_i no "$ns" "$verb" leases.coordination.k8s.io/other
+    can_i no kube-system "$verb" "leases.coordination.k8s.io/$name-leader"
+done
+can_i no kube-system create leases.coordination.k8s.io
+
 check 'a failed reconcile reaches the Pod log and recovers'
 k get "role/$name" -o json | python3 -c '
 import json, sys
