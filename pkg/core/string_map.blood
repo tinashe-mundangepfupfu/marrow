@@ -52,6 +52,12 @@ pub fn StringMap.set(mut m: StringMap, key: str, val: str) {
     m.inner.insert(move k, move v)
 }
 
+/// Fluent builder setting `key` to `val`, for example in a struct literal.
+pub fn StringMap.with(move m: StringMap, key: str, val: str) -> StringMap {
+    m.set(key, val)
+    m
+}
+
 /// Removes `key` from `m`, returning its previous value if present.
 pub fn StringMap.remove(mut m: StringMap, key: str) -> Option<str> {
     m.inner.remove(key)
@@ -178,12 +184,14 @@ impl std.Json for StringMap {
             if !(c_tok is .Colon) {
                 fail std.json.Bad { at: c_pos, field: .Some(key), expected: ":", found: c_tok }
             }
+            // The API server reads a null value as "".
+            let is_null = json_is_null_at(bytes, mut at)
             let v_pos = std.json.skip_ws(bytes, at)
-            if v_pos >= bytes.len || bytes[v_pos] != '"' {
+            if !is_null && (v_pos >= bytes.len || bytes[v_pos] != '"') {
                 let bad_tok = std.json.lex(bytes, mut at)
                 fail std.json.Bad { at: v_pos, field: .Some(key), expected: "str", found: bad_tok }
             }
-            let val = std.json.get_str(bytes, mut at)?
+            let val = if is_null { "" } else { std.json.get_str(bytes, mut at)? }
             m.inner.insert(move key, move val)
             let sep_pos = std.json.skip_ws(bytes, at)
             let sep_tok = std.json.lex(bytes, mut at)

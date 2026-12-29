@@ -1,0 +1,8 @@
+Package {
+    name: "marrow_k8s"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_kube", caps: [] }
+    ]
+}
