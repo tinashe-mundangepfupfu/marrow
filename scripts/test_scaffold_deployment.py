@@ -195,6 +195,7 @@ def check_project_tools(cli, project):
 def render_deployment(project):
     """Return the Kustomize and the Helm output of deploy/."""
     deploy = project / "deploy"
+    assert "webhook" not in (deploy / "chart/values.yaml").read_text()
     run("helm", "lint", deploy / "chart")
     return [run("kubectl", "kustomize", deploy / "config"),
             run("helm", "template", "widget", deploy / "chart", "--include-crds",

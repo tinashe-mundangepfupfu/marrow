@@ -109,6 +109,8 @@ with tempfile.TemporaryDirectory(dir=project) as tmp:
     (chart / "Chart.yaml").write_text(
         f'apiVersion: v2\nname: {name}\nversion: 0.1.0\nappVersion: "{tag}"\n')
     values = (reference / "values.yaml").read_text().split("\n", 1)[1]
+    # The reference webhook server has no counterpart in the generated chart.
+    values = values.split("\n# Admission webhooks", 1)[0] + "\n"
     (chart / "values.yaml").write_text(re.sub(
         r"^  repository: .+$", f'  repository: "{repository}"', values, flags=re.M))
     out.rename(target)
