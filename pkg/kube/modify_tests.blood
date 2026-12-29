@@ -89,7 +89,7 @@ test "modify keeps the fields the type does not declare" {
     }
 }
 
-test "update and update_status lose the fields the type does not declare" {
+test "replace and replace_status delete the fields the type does not declare" {
     let cluster = job_cluster()?
     defer cluster.close()
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
@@ -98,7 +98,7 @@ test "update and update_status lose the fields the type does not declare" {
         assert raw_job()?.contains("\"ready\":1")
         let job = get<PartialJob>("default", "j")?
         job.status = .Some(PartialJobStatus { active: 2 })
-        let _ = update_status<PartialJob>(job)?
+        let _ = replace_status<PartialJob>(job)?
         let after_status = raw_job()?
         assert after_status.contains("\"active\":2")
         assert !after_status.contains("\"ready\"")
@@ -107,7 +107,7 @@ test "update and update_status lose the fields the type does not declare" {
 
         let again = get<PartialJob>("default", "j")?
         again.spec.parallelism = 4
-        let _ = update<PartialJob>(again)?
+        let _ = replace<PartialJob>(again)?
         let after = raw_job()?
         assert !after.contains("backoffLimit")
         assert !after.contains("serviceAccountName")

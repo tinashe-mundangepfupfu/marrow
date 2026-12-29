@@ -29,19 +29,19 @@ test "AC-202 Api.Memory CRUD, 409 AlreadyExists, 409 Conflict, 404 NotFound, gen
         // Metadata-only label update bumps RV but NOT generation.
         let w1_lbl = w1.clone()
         w1_lbl.metadata.set_label("tier", "frontend")
-        let w1_after_lbl = update<TestWidget>(w1_lbl)?
+        let w1_after_lbl = replace<TestWidget>(w1_lbl)?
         assert w1_after_lbl.metadata.resource_version == "2"
         assert w1_after_lbl.metadata.generation == 1
 
         // Stale RV update fails 409 Conflict!
-        let r_stale = try update<TestWidget>(w1)
+        let r_stale = try replace<TestWidget>(w1)
         let .Err(e_stale) = r_stale else { assert false }
         assert e_stale.is_conflict()
 
         // Spec update bumps BOTH RV and generation.
         let w1_spec = w1_after_lbl.clone()
         w1_spec.spec.replicas = 5
-        let w1_after_spec = update<TestWidget>(w1_spec)?
+        let w1_after_spec = replace<TestWidget>(w1_spec)?
         assert w1_after_spec.metadata.resource_version == "3"
         assert w1_after_spec.metadata.generation == 2
 
@@ -116,14 +116,14 @@ test "AC-203 Api.Memory finalizer blocking, 422 Invalid on new finalizer while d
         // Attempting to add a NEW finalizer while deleting fails 422 Invalid!
         let bad_add = deleting.clone()
         let _ = bad_add.metadata.add_finalizer("marrow.io/extra")
-        let r_inv = try update<TestWidget>(bad_add)
+        let r_inv = try replace<TestWidget>(bad_add)
         let .Err(e_inv) = r_inv else { assert false }
         assert e_inv.is_invalid()
 
         // Removing the last finalizer immediately purges the object and emits Deleted!
         let cleared = deleting.clone()
         assert cleared.metadata.remove_finalizer("marrow.io/cleanup")
-        let _ = update<TestWidget>(cleared)?
+        let _ = replace<TestWidget>(cleared)?
         assert (get_opt<TestWidget>("default", "fenced")?).is_none()
 
         let .Some(ev_del) = w.try_next_typed<TestWidget>()? else { assert false }
@@ -157,7 +157,7 @@ test "AC-204 Api.Memory /status subresource isolation" {
         let st_up_in = st_patched.clone()
         st_up_in.spec.image = "hacked"
         st_up_in.status = .Some(WidgetStatus { ready_replicas: 2, phase: "Scaling" })
-        let st_updated = update_status<TestWidget>(st_up_in)?
+        let st_updated = replace_status<TestWidget>(st_up_in)?
         assert st_updated.spec.image == "app:v1"
         assert st_updated.status == .Some(WidgetStatus { ready_replicas: 2, phase: "Scaling" })
         assert st_updated.metadata.generation == 1
@@ -166,7 +166,7 @@ test "AC-204 Api.Memory /status subresource isolation" {
         let spec_up_in = st_updated.clone()
         spec_up_in.spec.replicas = 6
         spec_up_in.status = .None
-        let spec_updated = update<TestWidget>(spec_up_in)?
+        let spec_updated = replace<TestWidget>(spec_up_in)?
         assert spec_updated.spec.replicas == 6
         assert spec_updated.metadata.generation == 2
         assert spec_updated.status == .Some(WidgetStatus { ready_replicas: 2, phase: "Scaling" })
@@ -345,7 +345,7 @@ test "AC-206 Api.Memory selectors, pagination with continue_token, and OwnerRefe
         // Removing child's finalizer purges child AND automatically unblocks & purges parent!
         let c_fg_clear = c_fg_del.clone()
         assert c_fg_clear.metadata.remove_finalizer("marrow.io/child-lock")
-        let _ = update<TestWidget>(c_fg_clear)?
+        let _ = replace<TestWidget>(c_fg_clear)?
         assert (get_opt<TestWidget>("gc", "child-fg")?).is_none()
         assert (get_opt<TestWidget>("gc", "parent-fg")?).is_none()
     }
