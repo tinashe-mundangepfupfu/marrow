@@ -110,20 +110,15 @@ priv fn prune_history(jobs: Vec<Job>, limit: u32) -> u64 needs { marrow.kube.Api
 }
 
 priv fn list_owned_jobs(owner: CronJob) -> Vec<Job> needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
-    let all = marrow.kube.list<Job>(owner.metadata.ns, marrow.kube.ListOptions.new()) catch {
+    let options = marrow.kube.ListOptions.new().with_owner(owner.metadata.uid)
+    let listed = marrow.kube.list<Job>(owner.metadata.ns, options) catch {
         err => fail marrow.ctrl.Error.from_api(err)
     }
-    let owned: Vec<Job> = []
-    for i in 0..all.items.len() {
-        let item = all.items[i]
-        let matches = if !owner.metadata.uid.is_empty() {
-            item.metadata.is_owned_by(owner.metadata.uid)
-        } else {
-            item.metadata.label("cronjob") == .Some(owner.metadata.name.clone())
-        }
-        if matches { owned.push(item.clone()) }
+    if owner.metadata.uid.is_empty() {
+        // An owner that was never stored has no UID to match, so fall back to the label.
+        listed.items.retain { job => job.metadata.label("cronjob") == .Some(owner.metadata.name.clone()) }
     }
-    owned
+    listed.items
 }
 
 priv fn has_job_named(jobs: Vec<Job>, name: str) -> bool {

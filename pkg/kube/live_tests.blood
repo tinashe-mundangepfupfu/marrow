@@ -41,7 +41,9 @@ test "AC-210 Api.Live REST paths, query encoding, headers, and error mapping ove
                 .with_field_selector("metadata.name=w1")
                 .with_resource_version("9")
                 .with_limit(50)
-                .with_continue_token("tok+1/2"),
+                .with_continue_token("tok+1/2")
+                // Kubernetes has no owner query, so the URL asserted below must not carry one.
+                .with_owner("uid-1"),
         )?
         assert raw_list.metadata.resource_version == "11"
 

@@ -16,6 +16,9 @@ priv struct RawCacheTombstone {
 
 priv struct RawCacheBucket {
     items: Map<marrow.core.NamespacedName, str>,
+    // Keys of `items` by each ownerReference UID. Change `items` only through `bucket_put` and
+    // `bucket_remove`, which derive both sides from the stored JSON and so cannot drift.
+    by_owner: Map<str, Set<marrow.core.NamespacedName>>,
     last_rv: str,
     tombstones: Vec<RawCacheTombstone>,
 }
@@ -23,8 +26,85 @@ priv struct RawCacheBucket {
 priv fn raw_cache_bucket_new() -> RawCacheBucket {
     RawCacheBucket {
         items: Map.new<marrow.core.NamespacedName, str>(),
+        by_owner: Map.new<str, Set<marrow.core.NamespacedName>>(),
         last_rv: "",
         tombstones: [],
+    }
+}
+
+priv fn scan_owner_uids(raw: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let p = std.json.Cursor.new(raw).to_pull()?
+    p.enter_object()?
+    while true {
+        let .Some(key) = p.next_field_key()? else { break }
+        if !std.json.key_eq(key, "metadata") {
+            p.skip_value()?
+            continue
+        }
+        if !(p.peek_kind()? is .Object) { return out }
+        p.enter_object()?
+        while true {
+            let .Some(meta_key) = p.next_field_key()? else { break }
+            if !std.json.key_eq(meta_key, "ownerReferences") {
+                p.skip_value()?
+                continue
+            }
+            if !(p.peek_kind()? is .Array) { return out }
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_object()?
+                while true {
+                    let .Some(ref_key) = p.next_field_key()? else { break }
+                    if std.json.key_eq(ref_key, "uid") {
+                        let uid = p.read_str()?
+                        if !uid.is_empty() { out.push(move uid) }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            }
+            return out
+        }
+        return out
+    }
+    out
+}
+
+/// Owner UIDs of a cached object. JSON that cannot be scanned cannot be decoded by a reader either.
+priv fn owner_uids(raw: str) -> Vec<str> {
+    scan_owner_uids(raw) catch { std.json.Bad { .. } => [] }
+}
+
+priv fn unindex_owners(mut bucket: RawCacheBucket, key: marrow.core.NamespacedName, owners: Vec<str>) {
+    for i in 0..owners.len() {
+        let emptied = false
+        let _ = bucket.by_owner.modify(owners[i]) { mut keys =>
+            let _ = keys.remove(key)
+            emptied = keys.is_empty()
+        }
+        if emptied { let _ = bucket.by_owner.remove(owners[i]) }
+    }
+}
+
+priv fn bucket_put(mut bucket: RawCacheBucket, key: marrow.core.NamespacedName, raw: str) {
+    let owners = owner_uids(raw)
+    let previous: Vec<str> = if bucket.items.lookup(key) is .Some(old) { owner_uids(old) } else { [] }
+    if owners != previous {
+        unindex_owners(mut bucket, key, previous)
+        for i in 0..owners.len() {
+            let at = bucket.by_owner.ensure(owners[i].clone(), Set.new<marrow.core.NamespacedName>())
+            bucket.by_owner.with_value_mut(at) { mut keys =>
+                let _ = keys.insert(key.clone())
+            }
+        }
+    }
+    bucket.items.insert(key.clone(), raw.clone())
+}
+
+priv fn bucket_remove(mut bucket: RawCacheBucket, key: marrow.core.NamespacedName) {
+    if bucket.items.remove(key) is .Some(old) {
+        unindex_owners(mut bucket, key, owner_uids(old))
     }
 }
 
@@ -95,12 +175,11 @@ priv fn is_synced_locked(st: RawCacheState, gvr: marrow.core.Gvr, ns: str) -> bo
     st.synced_scopes.contains(ns_scope)
 }
 
-priv fn sorted_raw_keys_for_ns(
-    items: Map<marrow.core.NamespacedName, str>,
+priv fn sorted_keys_for_ns(
+    ks: [marrow.core.NamespacedName],
     ns: str,
 ) -> Vec<marrow.core.NamespacedName> {
     let out: Vec<marrow.core.NamespacedName> = []
-    let ks = items.keys_view()
     for i in 0..ks.len {
         if ns.is_empty() || ks[i].ns == ns {
             out.push(ks[i].clone())
@@ -114,6 +193,7 @@ priv fn build_raw_list_locked(
     st: RawCacheState,
     gvr: marrow.core.Gvr,
     ns: str,
+    owner_uid: str,
 ) -> marrow.kube.RawList {
     let rv: str = ""
     let buf = std.bytes.Bytes.new()
@@ -123,7 +203,13 @@ priv fn build_raw_list_locked(
         buf.push_str("{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{\"resourceVersion\":")
         std.json.push_str_with(mut buf, rv, std.json.PutStrOptions {})
         buf.push_str("},\"items\":[")
-        let keys = sorted_raw_keys_for_ns(bucket.items, ns)
+        let keys = if owner_uid.is_empty() {
+            sorted_keys_for_ns(bucket.items.keys_view(), ns)
+        } else if bucket.by_owner.get_view(owner_uid) is .Some(owned) {
+            sorted_keys_for_ns(owned.items_view(), ns)
+        } else {
+            []
+        }
         for i in 0..keys.len() {
             if i > 0 {
                 buf.push_byte(',')
@@ -174,6 +260,7 @@ priv fn raw_cache_try_list(
     c: RawCache,
     gvr: marrow.core.Gvr,
     ns: str,
+    owner_uid: str,
 ) -> Option<marrow.kube.RawList> {
     c.state.with_mutex { mut st =>
         if !is_synced_locked(st, gvr, ns) {
@@ -181,7 +268,7 @@ priv fn raw_cache_try_list(
             return .None
         }
         st.hits += 1
-        .Some(build_raw_list_locked(st, gvr, ns))
+        .Some(build_raw_list_locked(st, gvr, ns, owner_uid))
     }
 }
 
@@ -337,7 +424,7 @@ pub fn RawCache.replace_all(
     rv: str,
 ) {
     c.state.with_mutex { mut st =>
-        let next_items = Map.new<marrow.core.NamespacedName, str>()
+        let next = raw_cache_bucket_new()
         let prev_rv: str = ""
         if st.by_gvr.remove(gvr) is .Some(prev_bucket) {
             prev_rv = prev_bucket.last_rv.clone()
@@ -346,7 +433,7 @@ pub fn RawCache.replace_all(
                 for i in 0..ks.len {
                     if ks[i].ns != ns {
                         if prev_bucket.items.lookup(ks[i]) is .Some(existing) {
-                            next_items.insert(ks[i].clone(), move existing)
+                            bucket_put(mut next, ks[i], existing)
                         }
                     }
                 }
@@ -354,14 +441,10 @@ pub fn RawCache.replace_all(
         }
         for i in 0..items.len() {
             let (k, raw) = items[i]
-            next_items.insert(k.clone(), raw.clone())
+            bucket_put(mut next, k, raw)
         }
-        let eff_rv = if !rv.is_empty() { rv.clone() } else { move prev_rv }
-        st.by_gvr.insert(gvr.clone(), RawCacheBucket {
-            items: move next_items,
-            last_rv: move eff_rv,
-            tombstones: [],
-        })
+        next.last_rv = if !rv.is_empty() { rv.clone() } else { move prev_rv }
+        st.by_gvr.insert(gvr.clone(), move next)
         let _ = st.synced_scopes.insert(RawCacheScope {
             gvr: gvr.clone(),
             ns: ns.clone(),
@@ -381,7 +464,7 @@ pub fn RawCache.upsert(
     c.state.with_mutex { mut st =>
         let bucket = st.by_gvr.remove(gvr) ?? raw_cache_bucket_new()
         if !is_stale_write(bucket, key, rv) {
-            bucket.items.insert(key.clone(), raw_json.clone())
+            bucket_put(mut bucket, key, raw_json)
             if !rv.is_empty() {
                 bucket.last_rv = rv.clone()
             }
@@ -404,7 +487,7 @@ pub fn RawCache.delete(
                 if deleted_at is .None { deleted_at = cached_rv(existing) }
             }
             if deleted_at is .Some(at) { record_tombstone(mut bucket, key, at) }
-            let _ = bucket.items.remove(key)
+            bucket_remove(mut bucket, key)
             if !rv.is_empty() {
                 bucket.last_rv = rv.clone()
             }
@@ -435,7 +518,7 @@ pub fn RawCache.list_raw(
         if !is_synced_locked(st, gvr, ns) {
             return .None
         }
-        .Some(build_raw_list_locked(st, gvr, ns))
+        .Some(build_raw_list_locked(st, gvr, ns, ""))
     }
 }
 
@@ -481,7 +564,8 @@ pub fn RawCache.close(move c: RawCache) {
 /// Composable read-through / write-through `marrow.kube.Api` caching middleware (`caps: []`).
 ///
 /// Serves `get` and unfiltered `list` requests directly from `cache` with zero upstream API calls
-/// once the requested `(gvr, ns)` scope is synced. Explicit resource versions always go upstream.
+/// once the requested `(gvr, ns)` scope is synced. A list filtered only by `owner_uid` counts as
+/// unfiltered and costs one index lookup plus the owned objects. Explicit resource versions always go upstream.
 /// Updates synced scopes immediately on successful
 /// writes (`create`, `update`, `patch`, `patch_status`, `update_status`, `apply`), evicts on
 /// `delete` when the cached object has no finalizers, and passes watch operations straight through.
@@ -517,7 +601,7 @@ pub layer ApiCached(cache: RawCache): marrow.kube.Api needs { marrow.kube.Api } 
             raw_cache_inc_miss(cache)
             return marrow.kube.Api.list(gvr, ns, options)?
         }
-        if raw_cache_try_list(cache, gvr, ns) is .Some(raw_list) {
+        if raw_cache_try_list(cache, gvr, ns, options.owner_uid) is .Some(raw_list) {
             return raw_list
         }
         marrow.kube.Api.list(gvr, ns, options)?

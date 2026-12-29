@@ -26,6 +26,10 @@ pub struct ListOptions {
     pub limit: Option<u64> = .None,
     /// Opaque pagination token returned by a previous list response.
     pub continue_token: str = "",
+    /// Keep only objects with an ownerReference to this UID (empty keeps all). This filter is
+    /// local: Kubernetes has no such query, so raw `Api.list` callers may receive a superset.
+    /// `marrow.kube.list` always returns exactly the owned objects.
+    pub owner_uid: str = "",
 }
 
 /// Constructs default empty `ListOptions`.
@@ -60,6 +64,12 @@ pub fn ListOptions.with_limit(move options: ListOptions, limit: u64) -> ListOpti
 /// Sets `continue_token` on `options`.
 pub fn ListOptions.with_continue_token(move options: ListOptions, token: str) -> ListOptions {
     options.continue_token = token.clone()
+    options
+}
+
+/// Keeps only objects owned by `uid`. Served from an index when `ApiCached` has synced the scope.
+pub fn ListOptions.with_owner(move options: ListOptions, uid: str) -> ListOptions {
+    options.owner_uid = uid.clone()
     options
 }
 
