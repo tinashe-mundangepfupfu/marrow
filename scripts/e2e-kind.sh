@@ -135,10 +135,13 @@ check_installed() {
     k rollout status "deployment/$name" --timeout=120s
     [[ "$(k get deployment "$name" -o jsonpath='{.spec.template.spec.containers[0].image}')" == "$IMG" ]]
     check_access yes "$ns" watch "$crd"
-    check_access yes "$ns" patch "$crd" --subresource=status
+    check_access yes "$ns" update "$crd" --subresource=status
+    check_access no "$ns" create "$crd"
+    check_access no "$ns" update jobs.batch
     check_access yes "$ns" create jobs.batch
     check_access yes "$ns" create events
-    check_access yes "$ns" update leases.coordination.k8s.io
+    check_access yes "$ns" update "leases.coordination.k8s.io/$name-leader"
+    check_access no "$ns" update leases.coordination.k8s.io/other
     check_access no "$ns" delete leases.coordination.k8s.io
     check_access no "$ns" get secrets
     check_access no default create jobs.batch

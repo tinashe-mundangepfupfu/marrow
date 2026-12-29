@@ -82,10 +82,10 @@ priv fn push_resource_rules(mut out: str, snake: str, constructor: str) {
     out.push("    let events = marrow.core.Gvr.core(\"v1\", \"events\")\n")
     out.push("    marrow.schema.${constructor}\n")
     push_label_lines(mut out)
-    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(gvr, marrow.schema.Verb.read_write()))\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(gvr, [.Get, .List, .Watch, .Patch]))\n")
     out.push("        .rule(marrow.schema.PolicyRule.for_status(gvr))\n")
     out.push("        .rule(marrow.schema.PolicyRule.for_finalizers(gvr))\n")
-    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(events, [.Create, .Patch]))\n")
+    out.push("        .rule(marrow.schema.PolicyRule.for_gvr(events, [.Create]))\n")
 }
 
 priv fn push_lease_locals(mut out: str) {
@@ -298,6 +298,8 @@ priv fn render_api_verify_tests_blood(slug: str, api: ApiEntry) -> str {
     out.push("    let initial = \"{\\\"apiVersion\\\":\\\"${api_version}\\\",\\\"kind\\\":\\\"${kind}\\\",\\\"metadata\\\":{\\\"name\\\":\\\"sample\\\",\\\"namespace\\\":\\\"${ns}\\\",\\\"uid\\\":\\\"uid-1\\\",\\\"generation\\\":1},\\\"spec\\\":{\\\"replicas\\\":1,\\\"suspend\\\":false},\\\"status\\\":{}}\"\n")
     out.push("    let spec = marrow.verify.ModelSpec.new(\"${snake}-controller\", ${snake}_gvr(), key, initial)\n")
     out.push("        .with_has_status_subresource(true)\n")
+    out.push("        // Fails when the reconciler makes a call that its role does not allow.\n")
+    out.push("        .with_role(${snake}_rbac(\"manager\").rules)\n")
     out.push("    let cfg = marrow.verify.Config.quick()\n")
     out.push("        .with_invariants(marrow.verify.InvariantSuite.all())\n")
     out.push("    provide { marrow.verify.Runtime, ${kind}Reconciler } {\n")

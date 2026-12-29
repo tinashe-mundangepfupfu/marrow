@@ -84,7 +84,7 @@ metric() {
 }
 one_leader() { [[ "$(metric marrow_leader | grep -c ' 1$')" == 1 ]]; }
 status_denied() {
-    [[ "$(k auth can-i patch "$crd" --subresource=status --as="system:serviceaccount:$ns:$name" || true)" == no ]]
+    [[ "$(k auth can-i update "$crd" --subresource=status --as="system:serviceaccount:$ns:$name" || true)" == no ]]
 }
 failure_logged() {
     k logs -l "app.kubernetes.io/name=$name" --tail=-1 | grep 'reconcile failed' | grep -q "$ns/$1"

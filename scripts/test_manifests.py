@@ -47,7 +47,11 @@ class Manager(unittest.TestCase):
                 self.assertIn(required, pod)
             self.assertIn("minAvailable: 1\n", docs["PodDisruptionBudget", "marrow-cronjob"])
             role = docs["Role", "marrow-cronjob"]
-            self.assertRegex(role, r"- leases\n +verbs:\n +- create\n +- get\n +- update\n")
+            # Only its own lease. RBAC cannot limit `create` by name.
+            self.assertRegex(role, r"- leases\n +verbs:\n +- create\n(?! +- )")
+            self.assertRegex(role, r"- leases\n +resourceNames:\n +- marrow-cronjob-leader\n"
+                                   r" +verbs:\n +- get\n +- update\n(?! +- )")
+            self.assertEqual(role.count("- leases\n"), 2)
         self.assertEqual({key for key in chart}, {
             (kind, "marrow-cronjob") for kind in (
                 "ServiceAccount", "Role", "RoleBinding", "Service", "Deployment", "PodDisruptionBudget")})
