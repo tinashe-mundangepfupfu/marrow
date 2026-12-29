@@ -93,12 +93,13 @@ While a registered webhook with `failurePolicy: Fail` does not answer, creating 
 | Remove a webhook | `deploy/registration` first, then `deploy/config`. `kubectl apply` does not delete a configuration file that you removed: delete that object yourself | Nothing to do |
 | Uninstall | Your part: `kubectl delete -k deploy/registration` before anything else | Helm deletes the registrations first |
 
-- Not covered: the moment between a ready Pod and the network of the control plane knowing it, usually under a second, and a control plane that cannot reach Pods at all, for example behind a firewall.
+- A server counts as available when it has been ready for 5 seconds. The network of the control plane needs a moment to know a new Pod, on a busy node up to a few seconds.
+- Not covered: a control plane that cannot reach Pods at all, for example behind a firewall.
 - Until you register, nothing is validated or defaulted, and existing objects are not checked afterwards.
 - If you delete the namespace without the registration, the registration stays, and a new installation in the same namespace is blocked. Delete it by name: `<name>-validating-webhook-configuration` and `<name>-mutating-webhook-configuration`.
 - Do not apply `config/webhook/` of your project as it is. Those files come from `marrow gen manifests`, have no CA and are only the input for the script.
 - After a change to a webhook in your code, generate `deploy/` again and copy `ca.crt` over.
-- cert-manager renews the serving certificate about every 60 days, and the CA after almost seven years. It adds a new CA to the registered webhooks itself, and the chart keeps what it added. Copy `ca.crt` or `webhook.caBundle` again when the CA has changed. Before cert-manager 1.19 the new CA replaces the old one at once, so writes fail until every replica has the new certificate, which takes a minute or two.
+- cert-manager renews the serving certificate about every 60 days, and the CA after almost seven years. It adds a new CA to the registered webhooks itself, and the chart keeps what it added. Copy `ca.crt` or `webhook.caBundle` again when the CA has changed. A `helm rollback` to a revision from before the change needs `--force-conflicts` with Helm 4; cert-manager then adds the new CA again. Before cert-manager 1.19 the new CA replaces the old one at once, so writes fail until every replica has the new certificate, which takes a minute or two.
 - cert-manager keeps its Secrets `<name>-webhook-tls` and `<name>-webhook-ca` after an uninstall. Delete them if you do not install again.
 
 The script supports namespaced APIs only. For a cluster-scoped API, copy the Deployment, Service, disruption budget and NetworkPolicy from [config/webhook](../config/webhook), replace the image, and replace `marrow-cronjob` with your project name. Apply them, wait for the rollout, and only then apply the two files in `config/webhook/` of your project, with your CA as `caBundle` in every `clientConfig`.

@@ -7,6 +7,9 @@ metadata:
   name: marrow-cronjob-webhook
 spec:
   replicas: {{ include "marrow.replicas" (list "webhook.replicaCount" .Values.webhook.replicaCount) }}
+  # A Pod is ready a moment before the control plane can reach it through the Service. Rollouts, and
+  # everyone who waits for one before registering the webhooks, wait for that too.
+  minReadySeconds: 5
   strategy:
     type: RollingUpdate
     rollingUpdate:

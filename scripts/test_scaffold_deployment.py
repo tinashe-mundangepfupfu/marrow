@@ -281,6 +281,8 @@ def check_server(objects, ns, certs):
         assert kind in CONFIGURATIONS | {"Namespace"} or objects[kind, name]["metadata"]["namespace"] == ns, name
 
     assert webhook["replicas"] == 2 and objects["PodDisruptionBudget", HOOK]["spec"]["minAvailable"] == 1
+    # Whoever waits for the rollout also waits until the control plane can reach the new Pods.
+    assert webhook["minReadySeconds"] == 5
     assert container["image"] == manager["template"]["spec"]["containers"][0]["image"] == IMAGE
     ports = {port["name"]: port["containerPort"] for port in container["ports"]}
     assert ports == {"https": 9443, "health": 8081}
