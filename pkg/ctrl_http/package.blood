@@ -1,6 +1,6 @@
 Package {
     name: "marrow_ctrl_http"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "marrow_core", caps: [] }
         Dep { name: "marrow_kube", caps: [] }

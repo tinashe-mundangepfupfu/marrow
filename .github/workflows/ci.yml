@@ -33,35 +33,17 @@ jobs:
           git diff --exit-code HEAD --
           # Keep the version and the Linux release digest in one reviewed change.
           test "$(grep -Ec '^[[:space:]]*toolchain:' workspace.blood)" = 1
-          grep -Eq '^[[:space:]]*toolchain:[[:space:]]*"0[.]0[.]23"[[:space:]]*$' workspace.blood
+          grep -Eq '^[[:space:]]*toolchain:[[:space:]]*"0[.]0[.]26"[[:space:]]*$' workspace.blood
 
-      - name: Install Clang and libcurl headers (Linux)
-        shell: bash
+      - name: Install Clang and the libcurl and OpenSSL headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libcurl4-openssl-dev
+          sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev
           clang --version
           curl-config --version
 
-      - name: Install Blood (SHA-256 verified)
-        shell: bash
-        env:
-          BLOOD_VER: "0.0.23"
-          EXPECTED_SHA: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
-          HOST_ARCH: linux-x86_64
-        run: |
-          set -euo pipefail
-          install_dir="$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-
-          archive="blood-${BLOOD_VER}-${HOST_ARCH}.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}"
-          curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL "$base/$archive" -o "$tmp/$archive"
-          printf '%s  %s\n' "$EXPECTED_SHA" "$tmp/$archive" | shasum -a 256 -c -
-          tar -xzf "$tmp/$archive" -C "$install_dir"
-          echo "$install_dir" >> "$GITHUB_PATH"
-          "$install_dir/blood" --version
+      - name: Install Blood and Helm (SHA-256 verified)
+        run: scripts/ci-tools.sh blood helm
 
       - name: Fetch locked dependencies and verify provenance
         shell: bash
@@ -79,8 +61,10 @@ jobs:
       - name: Lint workspace (blood lint)
         run: blood lint
 
-      - name: Exercise release integrity checks with offline fixtures
-        run: python3 scripts/test_verify_release.py
+      - name: Exercise the release checks with offline fixtures and fake tools
+        run: |
+          python3 scripts/test_verify_release.py
+          python3 scripts/test_release_order.py
 
       - name: Check native HTTPS proxy handling
         run: python3 pkg/kube_ffitls/c/test_connect.py
@@ -143,20 +127,24 @@ jobs:
           "$RUNNER_TEMP/marrow-ci" init --domain example.io --name smoke-op --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind CronJob --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create webhook --group batch --version v1 --kind CronJob --defaulting --validating --dir "$smoke_dir"
+          # Manifests come from the project's own code, so vendor and lock before generating them.
+          mkdir -p "$smoke_dir/vendor"
+          grep -o 'vendor/[a-z_]*' "$smoke_dir/workspace.blood" | sort -u | while read -r package; do
+            cp -R "pkg/${package#vendor/}" "$smoke_dir/$package"
+          done
+          cp LICENSE "$smoke_dir/vendor/"
+          (cd "$smoke_dir" && blood pkg lock)
           "$RUNNER_TEMP/marrow-ci" gen manifests --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" gen manifests --dir "$smoke_dir" --check
-          mkdir -p "$smoke_dir/vendor"
-          cp -R pkg/{core,schema,kube,ctrl,verify,webhook} "$smoke_dir/vendor/"
-          cp LICENSE "$smoke_dir/vendor/"
           (
             cd "$smoke_dir"
-            blood pkg lock
             blood check
             blood test pkg/reconciler
             blood build smoke_op.manager.main -o manager
           )
           "$RUNNER_TEMP/marrow-ci" doctor --dir "$smoke_dir"
-          "$RUNNER_TEMP/marrow-ci" verify --dir "$smoke_dir" --dry-run
+          "$RUNNER_TEMP/marrow-ci" verify --dir "$smoke_dir"
+          # The generated tests need the VM engine, so only the command line is checked here.
           "$RUNNER_TEMP/marrow-ci" verify --dir "$smoke_dir" --engine native --release --dry-run
 
       - name: Build CronJob manager and check native TLS scheme guard
@@ -170,26 +158,82 @@ jobs:
           fi
           grep -F 'requires an HTTPS server' <<< "$output"
 
-      - name: Install checked kind and Helm binaries
+      - name: Check generated manifests, the chart and the scaffolded deployment
         shell: bash
         run: |
           set -euo pipefail
-          tools=$(mktemp -d "$RUNNER_TEMP/deploy.XXXXXXXX")
-          cd "$tools"
-          curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o kind
-          curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz -o helm.tar.gz
-          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c -
-          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz" | sha256sum -c -
-          chmod +x kind
-          tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
-          echo "$tools" >> "$GITHUB_PATH"
-
-      - name: Check generated manifests and exercise Kustomize and Helm on kind
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/test_scaffold_deployment.py "$RUNNER_TEMP/marrow-ci"
           MANAGER="$RUNNER_TEMP/marrow-cronjob-manager" scripts/manifests.sh --check
+          helm lint charts/marrow-cronjob
           kubectl kustomize config/local >/dev/null
-          make test-e2e IMG="marrow-cronjob:ci-$GITHUB_SHA"
+          python3 scripts/test_manifests.py
+          python3 scripts/test_scaffold_deployment.py "$RUNNER_TEMP/marrow-ci"
           git diff --exit-code HEAD -- config charts
+
+      - name: Load and one-minute soak against a fake API server
+        shell: bash
+        run: |
+          set -euo pipefail
+          manager="$RUNNER_TEMP/marrow-cronjob-manager"
+          python3 scripts/load/test_load.py
+          python3 scripts/load/run.py scale --manager "$manager" --objects 2000 --max-cpu-secs 10
+          python3 scripts/load/run.py soak --manager "$manager" --minutes 1
+
+  # The image is built inside Docker, so these jobs need no compiler on the runner.
+  kind:
+    name: Kind end-to-end (${{ matrix.scenario }})
+    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [installer, helm, webhook]
+    env:
+      IMG: marrow-cronjob:ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install kind and Helm (SHA-256 verified)
+        run: scripts/ci-tools.sh kind helm
+      - name: Build the image and the installer
+        run: |
+          make docker-build
+          scripts/bundle.sh
+      - name: Run the scenario on a disposable cluster
+        run: scripts/e2e-kind.sh ${{ matrix.scenario }}
+
+  webhook-tls:
+    name: Webhook TLS and sanitizers
+    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the HTTPS webhook server in Linux containers
+        run: scripts/test-webhook-tls.sh all
+
+  scaffold:
+    name: Scaffold end-to-end
+    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Clang and the libcurl and OpenSSL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev
+      - name: Install Blood, kind and Helm (SHA-256 verified)
+        run: scripts/ci-tools.sh blood kind helm
+      - name: Fetch locked dependencies
+        env:
+          GIT_ALLOW_PROTOCOL: https
+          GIT_TERMINAL_PROMPT: "0"
+        run: blood pkg fetch
+      - name: From marrow init to a running operator
+        run: scripts/e2e-scaffold.sh

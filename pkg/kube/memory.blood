@@ -493,6 +493,43 @@ priv fn record_and_broadcast(
     }
 }
 
+/// Returns `true` when `raw` parses as `metav1.MicroTime`, which requires exactly six fractional
+/// digits. The API server rejects plain RFC 3339 seconds.
+priv fn is_micro_time(raw: str) -> bool {
+    if raw.len() < 27 || raw.byte(19) != '.' { return false }
+    for i in 20..26 {
+        if raw.byte(i) < '0' || raw.byte(i) > '9' { return false }
+    }
+    let zone = raw.byte(26)
+    (zone == 'Z' || zone == '+' || zone == '-') && (try std.time.parse_rfc3339(raw)).is_ok()
+}
+
+/// Applies the API server's `coordination.k8s.io` `Lease` checks so invalid leases fail in tests.
+priv fn validate_builtin_object(gvr: marrow.core.Gvr, doc: JsonVal, res_label: str) fails { Error } {
+    if gvr.group != "coordination.k8s.io" || gvr.resource != "leases" { return }
+    let .Some(spec) = json_obj_get_cloned(doc, "spec") else { return }
+    let time_fields = ["acquireTime", "renewTime"]
+    for i in 0..time_fields.len {
+        if json_obj_get_cloned(spec, time_fields[i]) is .Some(value) {
+            let valid = match value {
+                .Null => true
+                .Str(raw) => is_micro_time(raw)
+                _ => false
+            }
+            if !valid {
+                fail Error.Status(marrow.core.StatusError.from_http_status(400, "Lease spec.${time_fields[i]} must be a MicroTime with six fractional digits"))
+            }
+        }
+    }
+    if json_obj_get_cloned(spec, "leaseDurationSeconds") is .Some(.Num(raw)) {
+        let seconds: Option<i64> = try std.num.parse_i64(raw)
+        if seconds is .Some(n) {
+            if n > 0 { return }
+        }
+        fail Error.Status(marrow.core.StatusError.invalid(res_label, "spec.leaseDurationSeconds must be greater than 0"))
+    }
+}
+
 priv fn validate_no_new_finalizers_when_deleting(
     old_meta: marrow.core.ObjectMeta,
     new_meta: marrow.core.ObjectMeta,
@@ -738,6 +775,30 @@ priv fn gc_sweep_locked(mut st: MemoryState) -> u64 {
     swept
 }
 
+/// Longest `generateName` prefix a real API server keeps before it appends its suffix.
+priv const MAX_GENERATE_NAME_LEN: u64 = 58u64
+
+/// Completes `metadata.generateName` with a suffix that is unique in this cluster. The counter
+/// keeps tests deterministic; a real API server appends random characters.
+priv fn generate_object_name(st: MemoryState, gvr: marrow.core.Gvr, ns: str, prefix: str) -> str {
+    let kept = std.num.min<u64>(prefix.len(), MAX_GENERATE_NAME_LEN)
+    let base = prefix[0..kept]
+    let n = st.next_uid + 1
+    while find_object_index(st, gvr, ns, "${base}${n}").is_some() {
+        n += 1
+    }
+    "${base}${n}"
+}
+
+priv fn doc_generate_name(doc: JsonVal) -> str {
+    let .Some(meta) = json_obj_get_cloned(doc, "metadata") else { return "" }
+    let .Some(prefix) = json_obj_get_cloned(meta, "generateName") else { return "" }
+    match move prefix {
+        .Str(s) => s
+        _ => ""
+    }
+}
+
 priv fn mem_create_locked(
     mut st: MemoryState,
     gvr: marrow.core.Gvr,
@@ -753,18 +814,21 @@ priv fn mem_create_locked(
         fail Error.Status(marrow.core.StatusError.invalid("", "object body must be a JSON object"))
     }
     let meta = parse_doc_meta(doc)?
-    if meta.name.is_empty() {
-        fail Error.Status(marrow.core.StatusError.invalid("", "metadata.name is required"))
-    }
-    marrow.core.validate_dns1123_subdomain(meta.name) catch {
-        err => fail Error.Status(marrow.core.StatusError.invalid(meta.name, std.text.show(err)))
-    }
-
     let namespaced = resource_is_namespaced(st, gvr, if !ns.is_empty() { ns } else { meta.ns })
     let eff_ns = if namespaced {
         if !ns.is_empty() { ns.clone() } else { meta.ns.clone() }
     } else {
         ""
+    }
+    if meta.name.is_empty() {
+        let prefix = doc_generate_name(doc)
+        if prefix.is_empty() {
+            fail Error.Status(marrow.core.StatusError.invalid("", "metadata.name or metadata.generateName is required"))
+        }
+        meta.name = generate_object_name(st, gvr, eff_ns, prefix)
+    }
+    marrow.core.validate_dns1123_subdomain(meta.name) catch {
+        err => fail Error.Status(marrow.core.StatusError.invalid(meta.name, std.text.show(err)))
     }
     let res_label = format_resource_label(gvr, eff_ns, meta.name)
 
@@ -775,6 +839,7 @@ priv fn mem_create_locked(
         ))
     }
 
+    validate_builtin_object(gvr, doc, res_label)?
     let rv = bump_rv(mut st)
     let uid = allocate_uid(mut st)
     meta.ns = eff_ns.clone()
@@ -977,6 +1042,7 @@ priv fn finalize_non_status_mutation(
     let res_label = format_resource_label(gvr, ns, name)
     let new_meta = parse_doc_meta(new_doc)?
     validate_no_new_finalizers_when_deleting(old_meta, new_meta, res_label)?
+    validate_builtin_object(gvr, new_doc, res_label)?
 
     // Preserve immutable identity & lifecycle fields.
     new_meta.name = name.clone()

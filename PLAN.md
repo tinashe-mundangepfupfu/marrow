@@ -12,7 +12,7 @@ Marrow is not a Go-to-Blood port of Kubebuilder. It rethinks Kubernetes operator
 |---|---|
 | **Comment-marker drift & `DeepCopy` boilerplate** (`//+kubebuilder:rbac`, `zz_generated.deepcopy.go`) | **Zero `DeepCopy` codegen** (Blood has structural `.clone()` + zero-RC ownership) and **Effect-Derived RBAC**: typed resource capability services declare what a reconciler reads/writes, letting `marrow gen` emit minimal, compiler-verified RBAC manifests instead of drifting comments. |
 | **Slow, flaky `envtest` (`etcd` + `kube-apiserver`)** and untestable hidden I/O (`time.Now()`, HTTP, goroutines) | **Hermetic Reconcilers + Deterministic Cluster Simulation**: reconciler packages declare `caps: []` in `package.blood` so the compiler blocks direct OS/network/clock access. Every side effect flows through `needs { ... }`. Tests run in milliseconds via `provide { marrow.kube.Api.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock }` with reproducible seeds and zero external binaries. |
-| **No verification of distributed reconciler invariants** (non-idempotency, finalizer deadlocks, `409 Conflict` storms, stale watches, orphaned children) | **Built-in Model Checking & Property Shrinking (`marrow.verify`)**: backed by Blood's `pkg/verify` (`Model<S, A>`, `explore`, `liveness`, `verify.property`). Exhaustively explores event interleavings, conflicts, `410 Gone` relists, and deletions — proving convergence, idempotency, and finalizer termination, and shrinking failures to minimal `--replay bt1_...` traces. |
+| **No verification of distributed reconciler invariants** (non-idempotency, finalizer deadlocks, `409 Conflict` storms, stale watches, orphaned children) | **Built-in Model Checking & Property Shrinking (`marrow.verify`)**: backed by Blood's `pkg/verify` (`Model<S, A>`, `explore`, `liveness`, `verify.property`). Explores, within configured bounds, event interleavings, conflicts, `410 Gone` relists, and deletions — proving convergence, idempotency, and finalizer termination, and shrinking failures to minimal `--replay bt1_...` traces. |
 | **Leaked workqueue keys, watches, and goroutines** (`queue.Done`, `context.Context`, split-brain on lease loss) | **Linear Types + Structured Concurrency**: dequeued items carry a `linear struct WorkTicket` that *must* be resolved (`ack`, `requeue`, `requeue_after`, `forget`); watches (`WatchHandle`) and leases (`LeaseGuard`) are linear resources; `Manager.run` uses `race` + `scope` so lease loss cancels and joins every worker before returning. |
 | **Reflection (`Scheme`, `interface{}`) & high idle GC RSS** (50–150 MB per operator) | **Static Composition, Zero-GC, Per-Reconcile Arenas & Budgets**: no `Scheme` reflection registry or `dyn` vtables. Watch streams parse with zero-copy `std.json.Cursor`; each reconcile runs inside `provide { std.mem.Arena }`; `std.SecureMap` protects label/webhook maps from HashDoS; `@budget(max_heap_allocs: ...)` guards hot paths in tests. |
 | **Fragile hand-coded reconcile boilerplate** (`DeletionTimestamp`, finalizers, status conflict retries, `ObservedGeneration`, `Conditions`) | **Typestate Lifecycle Reconciler**: separates `apply` vs `cleanup` (with automatic finalizer fencing), typed `StatusPatch<S>` (cannot accidentally mutate `spec`), automatic `ObservedGeneration`/`Conditions`, and declarative desired-state diffing via `pkg/diff` + Server-Side Apply. |
@@ -42,7 +42,7 @@ marrow/
 │                                   # gen crds|rbac|manifests, verify, doctor
 └── examples/
     └── cronjob/                    # Reference operator (Kubebuilder CronJob tutorial equivalent,
-                                    # plus formal model-checking proofs & deterministic fault tests!)
+                                    # plus bounded model checking & deterministic fault tests!)
 ```
 
 ### Capability Isolation by Design (`package.blood`)
@@ -106,7 +106,7 @@ Blood intentionally omits `dyn` trait objects and associated types. Marrow turns
 - **HashDoS protection:** Labels, annotations, and webhook request maps use `std.SecureMap` (not unseeded `Map`).
 - **TLS / Crypto caveat:** Blood `v0.0.23` marks `pkg/tls` and `pkg/http/tls` as unaudited pre-alpha. Marrow abstracts network I/O behind `service marrow.kube.Transport`:
   - Phase 2 ships `Transport.BloodHttp` (pure Blood, works out of the box with `kind`, local clusters, and `kubectl proxy`).
-  - Phase 6 adds an optional `Transport.FfiTls` layer (via Blood's `extern service` / C FFI to OpenSSL or rustls) for hardened production clusters until Blood's native TLS is audited.
+  - Phase 6 adds an optional `Transport.FfiTls` layer (system libcurl through C FFI) until Blood's native TLS is audited. Admission webhooks use OpenSSL the same way.
 
 ---
 
@@ -159,8 +159,8 @@ Blood intentionally omits `dyn` trait objects and associated types. Marrow turns
   - `/healthz`, `/readyz`, and Prometheus `/metrics` (`marrow_reconcile_total`, `marrow_reconcile_duration_seconds`, `marrow_workqueue_depth`).
 - **Milestone / Exit Gate:** Deterministic VM tests (`Tasks.Deterministic` + `SimClock`) verifying backoff, deduplication, `410 Gone` relist recovery, graceful shutdown, and lease-loss fencing with zero real sleeps.
 
-### Phase 4 — Formal Reconciler Verification Harness (`pkg/verify`)
-**Goal:** Deliver Marrow's signature advantage over Kubebuilder — push-button formal verification and shrinking for user operators.
+### Phase 4 — Reconciler Verification Harness (`pkg/verify`)
+**Goal:** Deliver Marrow's signature advantage over Kubebuilder — push-button bounded verification and shrinking for user operators.
 - Build a reusable `marrow.verify` suite on top of Blood's `pkg/verify`:
   - **`ReconcilerModel<S, A>`:** Models cluster state + pending watch events + injected faults (`Conflict409`, `Gone410`, `Transient503`, `DuplicateDelivery`, `UserSpecUpdate`, `UserDelete`, `ChildDeleted`).
   - **Built-in Universal Operator Properties (opt-in per controller):**
@@ -177,7 +177,7 @@ Blood intentionally omits `dyn` trait objects and associated types. Marrow turns
 **Goal:** Unified validation, defaulting, and conversion webhooks sharing the exact same Blood types and `marrow.schema` rules.
 - Implement `AdmissionReview` (`admission.k8s.io/v1`) and `ConversionReview` (`apiextensions.k8s.io/v1`) handlers over `pkg/http`.
 - Typed `Validator<T>`, `Defaulter<T>` (automatically computes RFC 6902 JSON Patch via `pkg/diff`!), and `Converter<From, To>` interfaces.
-- Automatic cert reload watcher (`pkg/watch`) for cert-manager mounted TLS certs.
+- HTTPS server in its own Linux binary (`pkg/webhook_tls`, OpenSSL 3), which re-reads mounted certificates every 10 seconds.
 - Deterministic loopback webhook tests via `http.Call.Loopback` (no sockets required).
 - **Milestone / Exit Gate:** Loopback tests validate rejection, JSON Patch mutation diffs, and multi-version CRD conversion.
 
@@ -193,10 +193,10 @@ Blood intentionally omits `dyn` trait objects and associated types. Marrow turns
 - **Reference Operator (`examples/cronjob`):**
   - Full Blood port + upgrade of the Kubebuilder CronJob tutorial, including:
     - Deterministic virtual-time scheduling tests (advancing `SimClock` across cron ticks!).
-    - Formal `marrow.verify` proofs for concurrency policy (`Allow`/`Forbid`/`Replace`), history limits, and finalizer cleanup.
+    - Bounded `marrow.verify` checks for concurrency policy (`Allow`/`Forbid`/`Replace`), history limits, and finalizer cleanup.
     - Live deployment & e2e verification on `kind` (comparing binary size & idle RSS against the Go Kubebuilder equivalent!).
 - **Production Hardening Track:**
-  - Optional `Transport.FfiTls` layer (OpenSSL/rustls via `extern service`) as an audited TLS backend option until Blood's native TLS is production-audited.
+  - Optional `Transport.FfiTls` layer (system libcurl) as the TLS backend until Blood's native TLS is audited.
   - Benchmark suite (`blood bench` + `blood profile --alloc`) tracking reconcile latency and heap allocations.
 
 ---

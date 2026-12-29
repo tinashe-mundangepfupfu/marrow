@@ -1,0 +1,18 @@
+Package {
+    name: "marrow_webhook_tls"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_webhook", caps: [] }
+        Dep { name: "marrow_webhook_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["marrow_whtls_*"]
+        linux: Link {
+            c_sources: ["c/marrow_whtls.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-D_FORTIFY_SOURCE=2"]
+            libs: ["ssl", "crypto"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

@@ -1,7 +1,7 @@
 namespace marrow.cli
 
 priv const PROJECT_CONFIG_FILE: str = "marrow.json"
-priv const DEFAULT_TOOLCHAIN: str = "0.0.23"
+priv const DEFAULT_TOOLCHAIN: str = "0.0.26"
 
 @derive(std.Eq, std.Show)
 priv struct CliError {
@@ -102,6 +102,16 @@ priv fn project_find_api_plural(cfg: ProjectConfig, group: str, version: str, ki
     .None
 }
 
+priv fn project_find_webhook(cfg: ProjectConfig, group: str, version: str, kind: str) -> Option<WebhookEntry> {
+    for i in 0..cfg.webhooks.len() {
+        let cur = cfg.webhooks[i]
+        if cur.group == group && cur.version == version && cur.kind == kind {
+            return .Some(cur.clone())
+        }
+    }
+    .None
+}
+
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' {
         return b + 32
@@ -197,6 +207,10 @@ priv fn validate_project_name(name: str) fails { CliError } {
     marrow.core.validate_dns1123_label(name) catch {
         err => fail cli_error("invalid project name '${name}': ${err.reason}", err.hint)
     }
+    // The namespace is the name plus "-system", and Kubernetes allows 63 characters.
+    if name.len() > 56 {
+        fail cli_error("invalid project name '${name}': it is longer than 56 characters", "choose a shorter name")
+    }
 }
 
 priv fn validate_domain(domain: str) fails { CliError } {
@@ -207,7 +221,7 @@ priv fn validate_domain(domain: str) fails { CliError } {
 
 priv fn validate_toolchain(toolchain: str) fails { CliError } {
     if toolchain.trim().is_empty() {
-        fail cli_error("toolchain version must not be empty", "pass a toolchain version such as --toolchain 0.0.23")
+        fail cli_error("toolchain version must not be empty", "pass a toolchain version such as --toolchain 0.0.26")
     }
     for i in 0..toolchain.len() {
         let b = toolchain.byte(i)
@@ -215,7 +229,7 @@ priv fn validate_toolchain(toolchain: str) fails { CliError } {
         if !ok {
             fail cli_error(
                 "invalid toolchain version '${toolchain}'",
-                "use a Blood toolchain version such as '0.0.23'",
+                "use a Blood toolchain version such as '0.0.26'",
             )
         }
     }
@@ -294,12 +308,15 @@ priv fn encode_project_json(cfg: ProjectConfig) -> str {
     out.to_str() catch { std.Malformed { .. } => std.json.encode<ProjectConfig>(cfg) }
 }
 
-priv fn load_project(dir: str) -> ProjectConfig needs { std.sys.Fs } fails { CliError } {
-    let path = join_path(dir, PROJECT_CONFIG_FILE)
-    let exists = std.sys.Fs.exists(path) catch {
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.exists(path) catch {
         err => fail cli_error("cannot inspect '${path}': ${err.kind.message()}", "check directory permissions")
     }
-    if !exists {
+}
+
+priv fn load_project(dir: str) -> ProjectConfig needs { std.sys.Fs } fails { CliError } {
+    let path = join_path(dir, PROJECT_CONFIG_FILE)
+    if !path_exists(path)? {
         fail cli_error(
             "project file '${path}' not found",
             "run 'marrow init --domain <domain> --name <name>' first or pass --dir <workspace>",

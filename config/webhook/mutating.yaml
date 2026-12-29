@@ -1,0 +1,33 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: marrow-cronjob-marrow-system
+  annotations:
+    cert-manager.io/inject-ca-from: marrow-system/marrow-cronjob-webhook
+webhooks:
+  - name: mcronjob.batch.example.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        name: marrow-cronjob-webhook
+        namespace: marrow-system
+        path: /mutate-batch-v1-cronjob
+        port: 443
+    rules:
+      - apiGroups: ["batch.example.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["cronjobs"]
+        scope: Namespaced
+    # The manager serves one namespace. Do not affect the others.
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: marrow-system
+    # An object being deleted must lose its finalizer even when the webhook is down or would reject
+    # its old content.
+    matchConditions:
+      - name: not-deleting
+        expression: "!has(object.metadata.deletionTimestamp)"

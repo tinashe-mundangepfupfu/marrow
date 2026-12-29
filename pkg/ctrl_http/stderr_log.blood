@@ -1,0 +1,60 @@
+namespace marrow.ctrl.http
+
+priv fn push_log_field(mut line: str, field: std.log.Field) {
+    line.push(" ")
+    line.push(field.key())
+    line.push("=")
+    match field {
+        .Str(_, value) => line.push(std.json.encode(value.to_owned()))
+        .Bool(_, value) => line.push(if value { "true" } else { "false" })
+        .Uint(_, value) => std.text.push_u64(mut line, value)
+        .Int(_, value) => line.push(std.text.show(value))
+        .Float(_, value) => line.push(std.text.show(value))
+    }
+}
+
+priv fn format_log_line(timestamp: str, level: std.log.Level, msg: str, fields: [std.log.Field]) -> str {
+    let line = "${timestamp} ${level.as_str()} ${msg}"
+    for i in 0..fields.len {
+        push_log_field(mut line, fields[i])
+    }
+    line
+}
+
+/// Writes `Info` and more severe log records to stderr as `timestamp level message key=value`.
+/// The operator runtime binds this layer so failed reconciles appear in the container log.
+pub layer StderrLog: std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        level.severity() >= std.log.Level.Info.severity()
+    }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        if level.severity() < std.log.Level.Info.severity() { return }
+        let timestamp = std.time.format_rfc3339(std.sys.Clock.wall())
+        std.sys.Stdio.eprintln(format_log_line(timestamp, level, msg, fields))
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = open.into_parts()
+    }
+}

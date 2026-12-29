@@ -1,0 +1,79 @@
+namespace examples.cronjob.webhook_server
+
+priv const NAME: str = "marrow-cronjob-webhook"
+priv const SIGNAL_POLL_NS: u64 = 100_000_000u64
+
+/// Flags of the `CronJob` admission webhook server.
+@derive(std.Eq, std.Show, cli.Command)
+@cli.Command(about: "HTTPS admission webhook server for the CronJob example")
+pub struct WebhookArgs {
+    /// PEM certificate chain, leaf first. Re-read every 10 seconds.
+    pub cert_path: str = "/tls/tls.crt",
+    /// Unencrypted PEM private key for the certificate.
+    pub key_path: str = "/tls/tls.key",
+    /// IPv4 address and TCP port to listen on.
+    pub bind_addr: str = "0.0.0.0:9443",
+}
+
+priv fn mutate(review: str) -> Result<str, marrow.webhook.Error> { try examples.cronjob.handle_defaulting(review) }
+
+priv fn validate(review: str) -> Result<str, marrow.webhook.Error> { try examples.cronjob.handle_validating(review) }
+
+priv fn build_router() -> marrow.webhook.http.Router {
+    let router = marrow.webhook.http.Router.new()
+    router.add_route("/mutate-batch-v1-cronjob", mutate)
+    router.add_route("/validate-batch-v1-cronjob", validate)
+    router
+}
+
+/// Serves until SIGTERM or SIGINT arrives on `signals` and returns the process exit status.
+priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) -> u8 needs {
+    marrow.webhook.tls.Server, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+} {
+    let config = marrow.webhook.http.ServerConfig.new(args.bind_addr)
+        .with_tls_files(args.cert_path, args.key_path)
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let finished = std.sync.Atomic.new<bool>(false)
+    let served = scope {
+        let server = fork {
+            let res = try marrow.webhook.tls.Server.serve(config, build_router(), source.token())
+            finished.store(true, std.sync.Ordering.SeqCst)
+            move res
+        }
+        while !finished.load(std.sync.Ordering.SeqCst) {
+            let signal = std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS)) catch {
+                err => {
+                    std.sys.Stdio.eprintln("${NAME}: cannot wait for signals: ${err.kind.message()}")
+                    break
+                }
+            }
+            if signal is .Some(_) { break }
+        }
+        source.cancel()
+        server.join_ok()
+    }
+    if served is .Err(err) {
+        std.sys.Stdio.eprintln("${NAME}: ${std.text.show(err)}")
+        return 1u8
+    }
+    0u8
+}
+
+/// Entrypoint of the `CronJob` admission webhook server.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.ctrl.http.StderrLog, marrow.webhook.tls.OpenSsl } {
+        cli.run_as<WebhookArgs>(NAME, examples.cronjob.version()) { args =>
+            // Opened before the first fork, so every task thread inherits the blocked mask. As PID 1
+            // the process would otherwise ignore SIGTERM and be killed without draining.
+            let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+                err => {
+                    std.sys.Stdio.eprintln("${NAME}: cannot watch signals: ${err.kind.message()}")
+                    return 1u8
+                }
+            }
+            defer { std.sys.Signals.close(move signals) ?? () }
+            serve_until_signal(args, signals)
+        }
+    }
+}

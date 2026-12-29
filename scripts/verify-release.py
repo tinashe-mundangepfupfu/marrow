@@ -6,7 +6,15 @@ import re
 import subprocess
 
 REPO = "tinashe-mundangepfupfu/marrow"
-JOBS = {"Build, Test, Lint & Audit (ubuntu-24.04)"}
+# Every job of ci.yml. test_verify_release.py fails when one is missing here.
+JOBS = {
+    "Build, Test, Lint & Audit (ubuntu-24.04)",
+    "Kind end-to-end (installer)",
+    "Kind end-to-end (helm)",
+    "Kind end-to-end (webhook)",
+    "Webhook TLS and sanitizers",
+    "Scaffold end-to-end",
+}
 
 
 def api(path):
@@ -58,11 +66,22 @@ def check_ci(sha, event, branch, number, merged=False):
     raise SystemExit(f"STOP: no matching {event} CI run for {sha}")
 
 
+def check_tag(name, commit):
+    """The tag itself may be unsigned. Trust comes from the verified merge commit it points to."""
+    ref = api(f"git/ref/tags/{name}")
+    require(ref["object"]["type"] == "tag", "lightweight tag. Create an annotated one")
+    tag = api(f"git/tags/{ref['object']['sha']}")
+    require(tag["tag"] == name, "the tag object has another name")
+    require(tag["object"] == {**tag["object"], "type": "commit", "sha": commit},
+            "the tag is not on the verified merge commit")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pr", type=int)
     parser.add_argument("reviewed_sha", help="full PR head SHA recorded during review")
     parser.add_argument("--pr-only", action="store_true", help="check the PR before merge")
+    parser.add_argument("--tag", help="also require this annotated tag on the merge commit")
     args = parser.parse_args()
     sha = args.reviewed_sha
     require(re.fullmatch("[0-9a-f]{40}", sha), "provide a full lowercase commit SHA")
@@ -82,6 +101,10 @@ def main():
             "merged tree differs from the reviewed tree. Review the updated base and changes.")
     check_ci(merge, "push", "main", args.pr)
     require(api("git/ref/heads/main")["object"]["sha"] == merge, "main has moved")
+    if args.tag:
+        check_tag(args.tag, merge)
+        print(f"Verified tag {args.tag} on {merge}.")
+        return
     print(f"Verified release commit {merge}. No tag created.")
 
 

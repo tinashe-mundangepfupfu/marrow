@@ -3,39 +3,69 @@ namespace marrow.webhook.http
 priv const JSON_CONTENT_TYPE: str = "application/json"
 priv const TEXT_CONTENT_TYPE: str = "text/plain; charset=utf-8"
 priv const SERVER_CANCEL_POLL_NS: u64 = 20_000_000u64
+priv const DEFAULT_MAX_BODY_BYTES: u64 = 16_777_216u64
+priv const LARGEST_MAX_BODY_BYTES: u64 = 1_073_741_824u64
+/// With this budget the example server stays below 512 MiB: see docs/WEBHOOKS.md for the sum.
+priv const DEFAULT_MAX_BUFFERED_BYTES: u64 = 67_108_864u64
+/// Headers and framing that come on top of a body of the largest size.
+priv const BUFFER_HEADROOM_BYTES: u64 = 1_048_576u64
+/// Longer than the 90 s after which Go clients, the API server among them, drop an idle
+/// connection, so the server is never the side that closes one a client is about to reuse.
+priv const IDLE_MS: u64 = 95_000u64
+priv const READ_PROGRESS_MS: u64 = 10_000u64
+priv const DRAIN_MS: u64 = 5_000u64
+/// Above the 512 connections `marrow.webhook.tls` relays, so a relay slot reused before the
+/// previous loopback connection has finished closing is still accepted.
+priv const MAX_RELAYED_CONNS: u64 = 1_024u64
 
-/// Loaded PEM-encoded TLS certificate and private key pair tracked by `CertReloader`.
-@derive(std.Eq, std.Show)
+/// PEM certificate chain and private key read by `CertReloader.next`.
+///
+/// Call `wipe` as soon as the pair has been handed over: the key is a byte vector and not a `str`
+/// because only a vector can be overwritten. It has no copying or printing beyond the redacted
+/// `Show`, so the key cannot end up in a log by accident.
 pub struct CertBundle {
-    /// PEM-encoded certificate chain (`tls.crt`).
+    /// PEM certificate chain (`tls.crt`).
     pub cert_pem: str,
-    /// PEM-encoded private key (`tls.key`).
-    pub key_pem: str,
-    /// Monotonically increasing reload generation (starts at `1` on initial load).
+    /// PEM private key (`tls.key`).
+    pub key_pem: Vec<u8>,
+    /// Counts the different contents seen, starting at `1`.
     pub generation: u64,
 }
 
-/// Hot-reloading TLS certificate bundle loader backed by `std.sys.Fs`.
-///
-/// Detects changes to on-disk PEM files and rejects empty or malformed PEM updates while keeping
-/// the last known-good `CertBundle` active (`FR-506`, `AC-505`).
+/// Overwrites the private key with zeros and empties it.
+pub fn CertBundle.wipe(mut b: CertBundle) { b.key_pem.zeroize() }
+
+impl std.Show for CertBundle {
+    fn show(x: CertBundle, mut s: str) {
+        s.push("CertBundle(generation ${x.generation}, private key not shown)")
+    }
+}
+
+/// Finds changed TLS certificate files (`FR-506`, `AC-505`). Remembers only a digest of what it has
+/// read, never the private key.
 @derive(std.Eq, std.Show)
 pub struct CertReloader {
     priv cert_path: str,
     priv key_path: str,
-    priv bundle: CertBundle,
+    /// SHA-256 over both files as last read, empty before the first read.
+    priv seen: Vec<u8>,
+    priv generation: u64,
+    priv accepted: u64,
 }
 
-priv fn validate_pem_text(path: str, label: str, text: str) fails { marrow.webhook.Error } {
-    let trimmed = text.trim()
-    if trimmed.is_empty() {
+priv fn holds(text: [u8], part: str) -> bool {
+    std.bytes.find(text, 0u64, text.len, std.bytes.of_str(part)) < text.len
+}
+
+priv fn check_pem(path: str, label: str, text: [u8]) fails { marrow.webhook.Error } {
+    if text.len == 0 {
         fail marrow.webhook.Error.invalid_config(
             label,
             "TLS ${label} file '${path}' is empty",
             "write a valid PEM-encoded ${label} to '${path}'",
         )
     }
-    if !trimmed.contains("-----BEGIN ") || !trimmed.contains("-----END ") {
+    if !holds(text, "-----BEGIN ") || !holds(text, "-----END ") {
         fail marrow.webhook.Error.invalid_config(
             label,
             "TLS ${label} file '${path}' does not contain PEM markers",
@@ -44,65 +74,54 @@ priv fn validate_pem_text(path: str, label: str, text: str) fails { marrow.webho
     }
 }
 
-priv fn read_pem_pair(cert_path: str, key_path: str) -> (str, str) needs { std.sys.Fs } fails { marrow.webhook.Error } {
-    let cert_pem = std.sys.Fs.read_text(cert_path) catch {
-        std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io(cert_path, kind.message())
-        std.Malformed { .. } => fail marrow.webhook.Error.io(cert_path, "certificate file is not valid UTF-8")
-    }
-    let key_pem = std.sys.Fs.read_text(key_path) catch {
-        std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io(key_path, kind.message())
-        std.Malformed { .. } => fail marrow.webhook.Error.io(key_path, "private key file is not valid UTF-8")
-    }
-    validate_pem_text(cert_path, "cert_pem", cert_pem)?
-    validate_pem_text(key_path, "key_pem", key_pem)?
-    (move cert_pem, move key_pem)
-}
-
-/// Loads the initial TLS certificate and private key from `cert_path` and `key_path`.
-pub fn CertReloader.load(
-    cert_path: str,
-    key_path: str,
-) -> CertReloader needs { std.sys.Fs } fails { marrow.webhook.Error } {
-    let (cert_pem, key_pem) = read_pem_pair(cert_path, key_path)?
+/// Creates a reloader for `cert_path` and `key_path` that has not read anything yet.
+pub fn CertReloader.new(cert_path: str, key_path: str) -> CertReloader {
     CertReloader {
         cert_path: cert_path.clone(),
         key_path: key_path.clone(),
-        bundle: CertBundle {
-            cert_pem: move cert_pem,
-            key_pem: move key_pem,
-            generation: 1u64,
-        },
+        seen: [],
+        generation: 0u64,
+        accepted: 0u64,
     }
 }
 
-/// Re-reads the certificate and key files, updating `r` and incrementing `generation` when either
-/// file's contents changed. Returns `true` if a reload occurred, `false` if unchanged.
-///
-/// If reading or PEM validation fails, `r` preserves its previously loaded `CertBundle` unchanged.
-pub fn CertReloader.reload_if_changed(
+/// Reads both files and returns them unless they are the pair last passed to `accept`. A pair that
+/// was not accepted is therefore returned again by the next call, with the same generation.
+pub fn CertReloader.next(
     mut r: CertReloader,
-) -> bool needs { std.sys.Fs } fails { marrow.webhook.Error } {
-    let (cert_pem, key_pem) = read_pem_pair(r.cert_path, r.key_path)?
-    if cert_pem == r.bundle.cert_pem && key_pem == r.bundle.key_pem {
-        return false
+) -> Option<CertBundle> needs { std.sys.Fs } fails { marrow.webhook.Error } {
+    let cert_pem = std.sys.Fs.read_text(r.cert_path) catch {
+        std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io(r.cert_path, kind.message())
+        std.Malformed { .. } => fail marrow.webhook.Error.io(r.cert_path, "certificate file is not valid UTF-8")
     }
-    r.bundle = CertBundle {
-        cert_pem: move cert_pem,
-        key_pem: move key_pem,
-        generation: r.bundle.generation + 1u64,
+    check_pem(r.cert_path, "cert_pem", std.bytes.of_str(cert_pem))?
+    let key_pem = std.sys.Fs.read(r.key_path) catch {
+        err => fail marrow.webhook.Error.io(r.key_path, err.kind.message())
     }
-    true
+    let checked = try check_pem(r.key_path, "key_pem", key_pem)
+    if checked is .Err(err) {
+        key_pem.zeroize()
+        fail err
+    }
+
+    let hash = std.crypto.Sha256.new()
+    hash.update(std.bytes.of_str(cert_pem))
+    hash.update(key_pem)
+    let digest: [u8; 32] = [0u8; 32]
+    hash.finish_into_wipe(mut digest)
+    if !std.crypto.ct_eq(r.seen, digest) {
+        r.seen = std.slice.to_vec(digest)
+        r.generation += 1u64
+    }
+    if r.generation == r.accepted {
+        key_pem.zeroize()
+        return .None
+    }
+    .Some(CertBundle { cert_pem: move cert_pem, key_pem: move key_pem, generation: r.generation })
 }
 
-/// Returns a snapshot of the currently active `CertBundle`.
-pub fn CertReloader.current(r: CertReloader) -> CertBundle {
-    r.bundle.clone()
-}
-
-/// Returns the current reload generation counter (starting at `1`).
-pub fn CertReloader.generation(r: CertReloader) -> u64 {
-    r.bundle.generation
-}
+/// Marks the pair with `generation` as in service, so `next` returns only a different one.
+pub fn CertReloader.accept(mut r: CertReloader, generation: u64) { r.accepted = generation }
 
 /// Configuration for the Kubernetes admission and conversion webhook HTTP server.
 @derive(std.Eq, std.Show)
@@ -115,6 +134,11 @@ pub struct ServerConfig {
     pub key_path: Option<str> = .None,
     /// HTTP path serving liveness health checks (`GET`, defaults to `"/healthz"`).
     pub healthz_path: str = "/healthz",
+    /// Largest accepted request body in bytes (16 MiB by default). A larger one is answered `413`.
+    pub max_body_bytes: u64 = 16_777_216u64,
+    /// Most request bytes `marrow.webhook.tls` buffers for all connections together (64 MiB by
+    /// default), beyond the first 32 KiB of each. The plain HTTP servers here do not enforce it.
+    pub max_buffered_bytes: u64 = 67_108_864u64,
 }
 
 impl std.Default for ServerConfig {
@@ -124,6 +148,8 @@ impl std.Default for ServerConfig {
             cert_path: .None,
             key_path: .None,
             healthz_path: "/healthz",
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
         }
     }
 }
@@ -140,7 +166,32 @@ pub fn ServerConfig.new(bind_addr: str) -> ServerConfig {
         cert_path: .None,
         key_path: .None,
         healthz_path: "/healthz",
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
     }
+}
+
+/// Sets the largest accepted request body. An `AdmissionReview` for an update carries both the old
+/// and the new object, so keep this above twice the largest object the webhook must accept.
+pub fn ServerConfig.with_max_body_bytes(move config: ServerConfig, bytes: u64) -> ServerConfig {
+    config.max_body_bytes = bytes
+    config
+}
+
+/// Sets how many request bytes all connections together may have buffered. When they reach it,
+/// requests over 32 KiB wait for a second, and then the oldest one that uses it is closed. Requests
+/// over 1 MiB take turns in three quarters of it.
+/// Must be at least 1 MiB more than `max_body_bytes`. Raise the memory limit of the Pod with it.
+pub fn ServerConfig.with_max_buffered_bytes(move config: ServerConfig, bytes: u64) -> ServerConfig {
+    config.max_buffered_bytes = bytes
+    config
+}
+
+/// Validates `config` and returns its bind address as an IPv4 address in host byte order and a TCP
+/// port. `marrow.webhook.tls` uses it so both servers accept exactly the same configuration.
+pub fn ServerConfig.socket_addr(config: ServerConfig) -> (u32, u16) fails { marrow.webhook.Error } {
+    validate_server_config(config)?
+    parse_bind_addr(config.bind_addr)?
 }
 
 /// Configures `cert_path` and `key_path` on `config`.
@@ -374,6 +425,20 @@ priv fn parse_bind_addr(bind_addr: str) -> (u32, u16) fails { marrow.webhook.Err
 
 priv fn validate_server_config(cfg: ServerConfig) fails { marrow.webhook.Error } {
     let _ = parse_bind_addr(cfg.bind_addr)?
+    if cfg.max_body_bytes == 0u64 || cfg.max_body_bytes > LARGEST_MAX_BODY_BYTES {
+        fail marrow.webhook.Error.invalid_config(
+            "max_body_bytes",
+            "max_body_bytes ${cfg.max_body_bytes} is outside 1..=${LARGEST_MAX_BODY_BYTES}",
+            "use ServerConfig.with_max_body_bytes with a value between 1 byte and 1 GiB",
+        )
+    }
+    if cfg.max_buffered_bytes < cfg.max_body_bytes + BUFFER_HEADROOM_BYTES {
+        fail marrow.webhook.Error.invalid_config(
+            "max_buffered_bytes",
+            "max_buffered_bytes ${cfg.max_buffered_bytes} leaves no room for one body of ${cfg.max_body_bytes} bytes",
+            "set ServerConfig.with_max_buffered_bytes to at least 1 MiB more than max_body_bytes",
+        )
+    }
     if cfg.cert_path.is_some() != cfg.key_path.is_some() {
         fail marrow.webhook.Error.invalid_config(
             "tls",
@@ -438,8 +503,63 @@ priv layer WebhookApp(router: Router): http.App {
     }
 }
 
+priv fn connection_limits(config: ServerConfig) -> http.Config {
+    http.Config {
+        max_body: config.max_body_bytes,
+        idle_ms: IDLE_MS,
+        read_progress_ms: READ_PROGRESS_MS,
+    }
+}
+
+priv fn route_conflict(detail: str) -> marrow.webhook.Error {
+    marrow.webhook.Error.invalid_config(
+        "routes",
+        "webhook server route conflict: ${detail}",
+        "ensure webhook routes and healthz_path are distinct paths starting with '/'",
+    )
+}
+
+/// Serves plain HTTP on the caller's `listener` until `stop` becomes `true`, then gives requests in
+/// flight up to 5 s to finish. The caller keeps ownership of `listener` and closes it afterwards.
+///
+/// Every answer carries `Connection: close`. A relay cannot tell which bytes an answer covers, so
+/// only a connection that ends returns the memory a client may have filled behind its request.
+///
+/// `config.bind_addr`, `cert_path` and `key_path` are not used here: this is the half of an HTTPS
+/// server behind a TLS terminator such as `marrow.webhook.tls`, so `listener` must be on loopback.
+pub fn serve_webhooks_on(
+    listener: std.os.Fd,
+    config: ServerConfig,
+    router: Router,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { marrow.webhook.Error } {
+    validate_server_config(config)?
+    let opts = http.ServeOptions {
+        config: http.Config { max_requests: 1u64, ..connection_limits(config) },
+        max_conns: MAX_RELAYED_CONNS,
+        tick_ms: .Some(50u64),
+        drain_ms: DRAIN_MS,
+    }
+    provide { WebhookApp(router) } {
+        http.serve_on(listener, opts) { _now_ns =>
+            if stop.load(std.sync.Ordering.SeqCst) || std.tasks.scope_cancelled() {
+                http.TickAction.Stop
+            } else {
+                http.TickAction.Continue
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io("webhook listener", kind.message())
+            rc => fail route_conflict(std.text.show(rc))
+        }
+    }
+}
+
 /// Serves registered admission and conversion webhook routes on `config.bind_addr` until `cancel`
 /// fires, draining active connections gracefully before returning.
+///
+/// This is **plain HTTP**, for local tests. The Kubernetes API server only calls webhooks over
+/// HTTPS, so a `config` with `cert_path` and `key_path` is refused here instead of being served
+/// without encryption: use `marrow.webhook.tls` for those.
 ///
 /// Satisfied by `provide { std.sys.Host, std.tasks.PoolTasks }` in webhook binaries without
 /// exposing any `http.*` or `tls.*` types in its public signature (`AC-UPG-01`).
@@ -448,12 +568,19 @@ pub fn serve_webhooks(
     router: Router,
     cancel: std.tasks.CancelToken,
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { marrow.webhook.Error } {
-    validate_server_config(config)?
-    let (addr, port) = parse_bind_addr(config.bind_addr)?
+    let (addr, port) = config.socket_addr()?
+    if config.cert_path.is_some() || config.key_path.is_some() {
+        fail marrow.webhook.Error.invalid_config(
+            "tls",
+            "serve_webhooks serves plain HTTP and would ignore the configured certificate",
+            "serve HTTPS with marrow.webhook.tls.Server.serve, or remove with_tls_files for a local plain HTTP test",
+        )
+    }
     let opts = http.ServeOptions {
         addr: addr,
+        config: connection_limits(config),
         tick_ms: .Some(50u64),
-        drain_ms: 5000u64,
+        drain_ms: DRAIN_MS,
     }
 
     let stopped = std.sync.Atomic.new<bool>(false)
@@ -484,11 +611,7 @@ pub fn serve_webhooks(
                     ))
                 }
                 rc => {
-                    server_err = .Some(marrow.webhook.Error.invalid_config(
-                        "routes",
-                        "webhook server route conflict: ${std.text.show(rc)}",
-                        "ensure webhook routes and healthz_path are distinct paths starting with '/'",
-                    ))
+                    server_err = .Some(route_conflict(std.text.show(rc)))
                 }
             }
         }

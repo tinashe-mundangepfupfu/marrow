@@ -1,4 +1,4 @@
-# Upgrading Blood in Marrow (`0.0.23` → `1.0`)
+# Upgrading Blood in Marrow (`0.0.26` → `1.0`)
 
 > **Policy Reference:** [`docs/REQUIREMENTS.md`](./REQUIREMENTS.md) — Section 6 (`NFR-UPG-01` – `NFR-UPG-05`, `AC-UPG-01` – `AC-UPG-04`, Debt Register).  
 > **Goal:** Upgrade the pinned Blood toolchain safely in a single PR with **zero breaking changes** to downstream user operators.
@@ -99,19 +99,26 @@ Open [`docs/REQUIREMENTS.md`](./REQUIREMENTS.md#63-blood-pre-10-debt-register) a
 ### 9. Commit & Ship
 Commit the upgrade as a self-contained PR (`workspace.blood`, `package.lock`, localized internal adapter updates, and `docs/REQUIREMENTS.md` Debt Register updates). Include a one-line downstream migration note confirming whether user operators require any changes (expected: **none — bump Marrow and run `marrow doctor`**).
 
+### Notes from the `0.0.23` → `0.0.26` upgrade
+
+- `http.ClientReactorCore` submit calls now raise `ClientError`, and closing takes a mode. Both changes stay inside `pkg/kube_http`.
+- A package must declare every package it names. `pkg/kube_http` lists `tls` directly, so workspaces that use it drop the `Grant` for `["http", "tls"]`. The lock step rejects the redundant grant.
+- `std.sys.IoKind` and `http.RequestError` gained variants, which exhaustive matches must cover.
+- User operators that do not use those APIs need only the new toolchain pin.
+
 ---
 
 ## Test Tiers & Execution Modes
 
-Blood `0.0.23` separates native binary tests from deterministic VM-fiber tests. Choosing the right execution tier keeps inner-loop feedback fast while preserving formal verification soundness:
+Blood `0.0.26` separates native binary tests from deterministic VM-fiber tests. Choosing the right execution tier keeps inner-loop feedback fast while preserving formal verification soundness:
 
 | Mode | Command | Compilation / Engine | Best Used For | Notes & Constraints |
 |---|---|---|---|---|
 | **Default test run** | `blood test [TARGET]` | Automatic engine selection | Fast inner-loop unit tests across all packages (`pkg/core`, `pkg/schema`, `pkg/kube`, `cmd/marrow`, `@budget(max_heap_allocs: 0)` guards). | Blood selects the engine for each test. Use `--engine native` to require native execution on a compatible target. |
-| **Deterministic VM** | `blood test --engine vm [TARGET]` | Blood VM + deterministic scheduler | Required for `std.tasks.Tasks.Deterministic`, `std.tasks.SimClock` virtual-time fiber interleavings, and `marrow.verify` exhaustive formal proofs (`pkg/cron`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`). | Supports `--seed N` and `--replay bt1_...` for 100% reproducible counterexamples. Cannot be combined with `--release` in Blood `0.0.23`. |
-| **Native Release** | `blood test --release [TARGET]` | Native `--release` (`-O2`) | Release-optimized verification of pure/native packages, hot-path codecs, and allocation budgets (`pkg/core`, `pkg/schema`, `cmd/marrow`). | By design in Blood `0.0.23`, `--release` refuses VM-fiber (`Tasks.Deterministic`/`SimClock`) tests — target native packages or run VM suites separately. |
+| **Deterministic VM** | `blood test --engine vm [TARGET]` | Blood VM + deterministic scheduler | Required for `std.tasks.Tasks.Deterministic`, `std.tasks.SimClock` virtual-time fiber interleavings, and `marrow.verify` exhaustive formal proofs (`pkg/cron`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`). | Supports `--seed N` and `--replay bt1_...` for 100% reproducible counterexamples. Cannot be combined with `--release` in Blood `0.0.26`. |
+| **Native Release** | `blood test --release [TARGET]` | Native `--release` (`-O2`) | Release-optimized verification of pure/native packages, hot-path codecs, and allocation budgets (`pkg/core`, `pkg/schema`, `cmd/marrow`). | By design in Blood `0.0.26`, `--release` refuses VM-fiber (`Tasks.Deterministic`/`SimClock`) tests — target native packages or run VM suites separately. |
 
-The VM gate covers all eight capability-free packages. Blood 0.0.23 needs an explicit simulated clock read in the Kubernetes service tests to select the deterministic runtime. Without it, the VM refuses the in-memory and scripted cases as host effects. Use `blood test pkg/kube` or `blood test --engine vm pkg/kube` for all 18 cases. Forcing `--engine native` refuses the 13 simulated cases. A native-only subset such as `blood test --engine native pkg/kube/types_tests.blood` remains available.
+The VM gate covers all eight capability-free packages. Blood 0.0.26 needs an explicit simulated clock read in the Kubernetes service tests to select the deterministic runtime. Without it, the VM refuses the in-memory and scripted cases as host effects. Use `blood test pkg/kube` or `blood test --engine vm pkg/kube` for all 18 cases. Forcing `--engine native` refuses the 13 simulated cases. A native-only subset such as `blood test --engine native pkg/kube/types_tests.blood` remains available.
 
 ### Using `marrow verify` Across Modes
 

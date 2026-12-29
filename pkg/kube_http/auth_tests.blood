@@ -83,6 +83,8 @@ test "AC-211 load_kubeconfig resolves relative ca_file and token_file via MemFs"
         assert cfg.default_ns == "apps"
         assert cfg.ca_pem == .Some("-----BEGIN CERTIFICATE-----\nDEVCA\n-----END CERTIFICATE-----\n")
         assert cfg.auth == marrow.kube.AuthConfig.BearerToken("dev-bearer-token")
+        // Resolved, so a transport can read it again from any working directory.
+        assert cfg.token_file == .Some("/etc/kube/secrets/token.txt")
     }
 }
 
@@ -191,6 +193,32 @@ test "AC-211 load_auto uses existing kubeconfig and falls back to in-cluster" {
         let kc_cfg = load_auto(.None)?
         assert kc_cfg.server_url == "http://127.0.0.1:8001"
         assert kc_cfg.default_ns == "dev"
+    }
+}
+
+test "load_auto names every path it tried and never swaps in the home kubeconfig" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        let .Err(from_home) = try load_auto(.None) else { assert false }
+        let home_text = std.text.show(from_home)
+        assert home_text.contains("/home/alice/.kube/config")
+        assert home_text.contains("/var/run/secrets/kubernetes.io/serviceaccount")
+        assert home_text.contains("KUBERNETES_SERVICE_HOST")
+
+        // In a pod whose token is missing, the unreadable file is named as well.
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_PORT", "443")
+        let .Err(in_pod) = try load_auto(.None) else { assert false }
+        assert std.text.show(in_pod).contains("/var/run/secrets/kubernetes.io/serviceaccount/token")
+
+        // A mistyped KUBECONFIG must not silently select the home cluster.
+        std.sys.Fs.make_dir_all("/home/alice/.kube")?
+        std.sys.write_text("/home/alice/.kube/config", sample_kubeconfig_simple("https://home.local:6443", "x"))?
+        std.sys.Env.Test.set("KUBECONFIG", "/missing.yaml")
+        let .Err(typo) = try load_auto(.None) else { assert false }
+        assert std.text.show(typo).contains("/missing.yaml")
+        std.sys.Env.Test.unset("KUBECONFIG")
+        assert load_auto(.None)?.server_url == "https://home.local:6443"
     }
 }
 

@@ -6,7 +6,7 @@ Thank you for contributing to Marrow! Marrow is built on strict compile-time gua
 
 ## Local Development Workflow
 
-1. Install the pinned Blood toolchain listed in [`workspace.blood`](workspace.blood) (`0.0.23`).
+1. Install the pinned Blood toolchain listed in [`workspace.blood`](workspace.blood) (`0.0.26`).
 2. Run fast inner-loop tests on the package you are editing:
    ```sh
    blood test pkg/core
@@ -17,11 +17,17 @@ Thank you for contributing to Marrow! Marrow is built on strict compile-time gua
    blood check
    blood lint
    blood test
-   blood test --engine vm pkg/ctrl
-   blood test --engine vm pkg/verify
-   blood test --engine vm pkg/webhook
+   for p in core schema kube cron ctrl verify webhook; do blood test --engine vm pkg/$p; done
    blood test --engine vm examples/cronjob
    blood build marrow.cli.main -o /tmp/marrow && /tmp/marrow doctor && rm -f /tmp/marrow
+   ```
+4. After a change to `config/`, the chart or a script, also run the tests for it. The kind and webhook runs need Docker.
+   ```sh
+   make manifests && python3 scripts/test_manifests.py
+   python3 scripts/test_verify_release.py && python3 scripts/test_release_order.py
+   python3 scripts/load/run.py soak --minutes 1      # after make manager
+   scripts/test-webhook-tls.sh plain                 # Linux containers
+   make test-e2e IMG=marrow-cronjob:dev              # three disposable kind clusters
    ```
 
 ---
@@ -31,8 +37,8 @@ Thank you for contributing to Marrow! Marrow is built on strict compile-time gua
 Every pull request must uphold these invariants:
 
 1. **Strict `caps: []` Isolation (`NFR-UPG-03`):**
-   - Pure packages (`pkg/core`, `pkg/schema`, `pkg/kube`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`) MUST keep `caps: []`.
-   - Host I/O (`http`, `tls`, filesystem, env, process) belongs exclusively in adapter/binary packages (`pkg/*_http`, `cmd/marrow`).
+   - Pure packages (`pkg/core`, `pkg/schema`, `pkg/cron`, `pkg/kube`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`) MUST keep `caps: []`.
+   - Host I/O (`http`, `tls`, filesystem, env, process) belongs exclusively in adapter/binary packages (`pkg/*_http`, `pkg/*tls`, `cmd/marrow`, the example binaries).
 2. **Anti-Corruption Facades — Zero External Type Leaks (`AC-UPG-01`):**
    - External/first-party `pkg/*` types (`yaml.*`, `http.*`, `tls.*`, `verify.*`, `std.crypto.*`, `watch.*`, `metrics.*`, `otel.*`) MUST NOT appear in any `pub` signature of `marrow.*` or `examples.*`.
    - Audit locally with:
@@ -56,11 +62,11 @@ Every pull request must uphold these invariants:
 
 ## Security & Pre-Alpha TLS Note
 
-Blood `0.0.23`'s native `pkg/tls` and `pkg/http/tls` are unaudited pre-alpha. Do not expose `pkg/tls` internals in public Marrow APIs; production TLS work should target the `marrow.kube.http.FfiTlsDriver` boundary (`pkg/kube_http/ffitls.blood`).
+Blood `0.0.26`'s native `pkg/tls` and `pkg/http/tls` are unaudited pre-alpha. Do not expose `pkg/tls` internals in public Marrow APIs; production TLS work should target the `marrow.kube.http.FfiTlsDriver` boundary (`pkg/kube_http/ffitls.blood`).
 
 ## CI and release integrity
 
-Review workflow, lockfile, compiler and native source changes before running them locally. CI runs untrusted PR code on disposable runners with read-only repository access. Do not pass credentials to PR jobs, use privileged PR triggers, or interpolate event text into shell scripts. Use quoted environment variables and validate input against the expected format. Keep the checkout action pinned to a full commit and review any new SHA before adding it to the repository Actions allowlist. When upgrading Blood, update the Linux digest and the checked version alongside the workspace pin.
+Review workflow, lockfile, compiler and native source changes before running them locally. CI runs untrusted PR code on disposable runners with read-only repository access. Do not pass credentials to PR jobs, use privileged PR triggers, or interpolate event text into shell scripts. Use quoted environment variables and validate input against the expected format. Keep the checkout action pinned to a full commit and review any new SHA before adding it to the repository Actions allowlist. When upgrading Blood, update the Linux digests in `scripts/ci-tools.sh` and the `Dockerfile` and the version check in `ci.yml` alongside the workspace pin.
 
 Record the full PR head SHA independently when reviewing the diff. From a trusted copy of the preflight script, run the following before merging, substituting the PR number and recorded SHA.
 
@@ -74,4 +80,4 @@ Merge the reviewed tree into an up-to-date main using a signed merge or squash c
 python3 scripts/verify-release.py "$PR_NUMBER" "$REVIEWED_SHA"
 ```
 
-The second check requires GitHub signature verification, matching Git trees, a successful Ubuntu job on each revision, and the merge commit at the tip of main. If GitHub drops the PR association after merge, the script matches the successful Ubuntu job name and exact URL from the latest CI attempt against `gh pr checks`. If the tree or branch changed, review the new revision. Create a signed annotated tag only on the exact verified commit after approval. This read-only script does not merge or publish. It cannot prevent branch rewrites or guarantee the identity of every contributor. Use server-side rules to require reviews, checks and verified signatures and block force pushes when available.
+The second check requires GitHub signature verification, matching Git trees, every CI job successful on each revision, and the merge commit at the tip of main. If GitHub drops the PR association after merge, the script matches the job names and exact URLs from the latest CI attempt against `gh pr checks`. When you add or rename a CI job, update `JOBS` in the script. `scripts/test_verify_release.py` fails otherwise. If the tree or branch changed, review the new revision. After approval, create an annotated tag on that exact verified merge commit. Signing the tag is optional: the release workflow requires GitHub's signature on the merge commit, and it signs the image, the chart and the checksums itself. It refuses a lightweight tag and a tag on any other commit. Do not merge anything else to main until the release is drafted. This read-only script does not merge or publish. It cannot prevent branch rewrites or guarantee the identity of every contributor. Use server-side rules to require reviews, checks and verified signatures and block force pushes when available.

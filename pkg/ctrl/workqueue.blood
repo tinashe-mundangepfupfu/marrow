@@ -1,11 +1,27 @@
 namespace marrow.ctrl
 
-@derive(Copy)
-priv struct DelayedItem<K> {
-    key: K,
+/// Deadline of a delayed key. `seq` identifies the key in `QueueState.delayed_keys` and keeps equal
+/// deadlines in the order they were added.
+@derive(std.Eq, Copy)
+priv struct DelayedAt {
     ready_at_ns: u64,
     seq: u64,
 }
+
+/// Reversed, because `std.BinaryHeap` pops the greatest item and the queue needs the earliest.
+impl std.Ord for DelayedAt {
+    fn cmp(a: DelayedAt, b: DelayedAt) -> Ordering {
+        if a.ready_at_ns != b.ready_at_ns {
+            std.Ord.cmp(b.ready_at_ns, a.ready_at_ns)
+        } else {
+            std.Ord.cmp(b.seq, a.seq)
+        }
+    }
+    fn unordered(_v: DelayedAt) -> bool { false }
+}
+
+/// Outdated heap entries tolerated before the heap is rebuilt.
+priv const DELAYED_HEAP_SLACK: u64 = 64u64
 
 @derive(Copy)
 priv enum RequeueMode {
@@ -20,7 +36,12 @@ priv struct QueueState<K> {
     ready_out: Vec<K>,
     dirty: Set<K>,
     processing: Set<K>,
-    delayed: Vec<DelayedItem<K>>,
+    /// Current deadline of every delayed key. This map decides; the heap only orders.
+    delayed: Map<K, DelayedAt>,
+    /// Key of every entry in `delayed`, by `seq`.
+    delayed_keys: Map<u64, K>,
+    /// May hold outdated entries, recognised by a deadline that differs from `delayed`.
+    delayed_heap: std.BinaryHeap<DelayedAt>,
     failures: Map<K, u64>,
     bucket: TokenBucket,
     nonce: u64,
@@ -42,6 +63,8 @@ priv fn release_queue_state<K>(move st: QueueState<K>) {
         dirty: _,
         processing: _,
         delayed: _,
+        delayed_keys: _,
+        delayed_heap: _,
         failures: _,
         bucket: _,
         nonce: _,
@@ -58,39 +81,46 @@ priv fn notify_locked<K>(mut st: QueueState<K>) {
     release_wait_flag(move prev_flag)
 }
 
-priv fn remove_delayed_locked<K: std.Eq + std.Clone>(mut st: QueueState<K>, key: K) {
-    if st.delayed.is_empty() {
+priv fn remove_delayed_locked<K: std.Eq + std.Hash>(mut st: QueueState<K>, key: K) {
+    if st.delayed.get_cloned(key) is .Some(at) {
+        let _ = st.delayed.remove(key)
+        let _ = st.delayed_keys.remove(at.seq)
+    }
+}
+
+priv fn is_live_locked<K: std.Eq + std.Hash>(st: QueueState<K>, at: DelayedAt) -> bool {
+    let .Some(key) = st.delayed_keys.get_view(at.seq) else { return false }
+    st.delayed.get_cloned(key) is .Some(current) && current == at
+}
+
+/// Returns the earliest pending deadline, dropping outdated heap entries on the way.
+priv fn earliest_delayed_locked<K: std.Eq + std.Hash>(mut st: QueueState<K>) -> Option<DelayedAt> {
+    while st.delayed_heap.peek_cloned() is .Some(top) {
+        if is_live_locked(st, top) { return .Some(top) }
+        let _ = st.delayed_heap.pop()
+    }
+    .None
+}
+
+/// Without this, a key that is repeatedly delayed for an hour and then added at once would leave
+/// one outdated entry per round until the hour has passed.
+priv fn compact_delayed_locked<K: std.Eq + std.Hash>(mut st: QueueState<K>) {
+    if st.delayed_heap.len() <= st.delayed.len() * 2 + DELAYED_HEAP_SLACK {
         return
     }
-    let idx: Option<u64> = .None
-    for i in 0..st.delayed.len() {
-        if st.delayed[i].key == key {
-            idx = .Some(i)
-            break
-        }
+    let all = std.mem.replace(mut st.delayed_heap, std.BinaryHeap.new<DelayedAt>())
+    let live: Vec<DelayedAt> = []
+    for at in move all.into_vec() {
+        if is_live_locked(st, at) { live.push(at) }
     }
-    let .Some(remove_at) = idx else { return }
-    let next: Vec<DelayedItem<K>> = []
-    for i in 0..st.delayed.len() {
-        if i != remove_at {
-            let item = DelayedItem {
-                key: st.delayed[i].key.clone(),
-                ready_at_ns: st.delayed[i].ready_at_ns,
-                seq: st.delayed[i].seq,
-            }
-            next.push(move item)
-        }
-    }
-    st.delayed = move next
+    st.delayed_heap = std.BinaryHeap.from_vec(move live)
 }
 
 priv fn add_locked<K: std.Eq + std.Hash + std.Clone>(mut st: QueueState<K>, key: K) {
     if st.shut_down {
         return
     }
-    if !st.delayed.is_empty() {
-        remove_delayed_locked(mut st, key)
-    }
+    remove_delayed_locked(mut st, key)
     if st.dirty.contains(key) {
         return
     }
@@ -124,22 +154,19 @@ priv fn add_after_locked<K: std.Eq + std.Hash + std.Clone>(
         return
     }
     let ready_at = saturating_add_u64(now_ns, delay.ns.to_u64())
-    for i in 0..st.delayed.len() {
-        if st.delayed[i].key == key {
-            if ready_at < st.delayed[i].ready_at_ns {
-                st.delayed[i].ready_at_ns = ready_at
-                notify_locked(mut st)
-            }
+    let at = DelayedAt { ready_at_ns: ready_at, seq: st.nonce + 1 }
+    if st.delayed.get_cloned(key) is .Some(current) {
+        if ready_at >= current.ready_at_ns {
             return
         }
+        at.seq = current.seq
+    } else {
+        st.nonce += 1
+        st.delayed_keys.insert(at.seq, key.clone())
     }
-    st.nonce += 1
-    let item = DelayedItem {
-        key: key.clone(),
-        ready_at_ns: ready_at,
-        seq: st.nonce,
-    }
-    st.delayed.push(move item)
+    st.delayed.insert(key.clone(), at)
+    st.delayed_heap.push(at)
+    compact_delayed_locked(mut st)
     notify_locked(mut st)
 }
 
@@ -164,53 +191,12 @@ priv fn promote_delayed_locked<K: std.Eq + std.Hash + std.Clone>(
     mut st: QueueState<K>,
     now_ns: u64,
 ) {
-    if st.shut_down || st.delayed.is_empty() {
+    if st.shut_down {
         return
     }
-    let has_due = for i in 0..st.delayed.len() {
-        if st.delayed[i].ready_at_ns <= now_ns {
-            break true
-        }
-    } else {
-        false
-    }
-    if !has_due {
-        return
-    }
-
-    let remaining: Vec<DelayedItem<K>> = []
-    let due: Vec<DelayedItem<K>> = []
-    for i in 0..st.delayed.len() {
-        let item = DelayedItem {
-            key: st.delayed[i].key.clone(),
-            ready_at_ns: st.delayed[i].ready_at_ns,
-            seq: st.delayed[i].seq,
-        }
-        if item.ready_at_ns <= now_ns {
-            due.push(move item)
-        } else {
-            remaining.push(move item)
-        }
-    }
-    st.delayed = move remaining
-
-    // Sort due items deterministically by (ready_at_ns, seq).
-    due.sort_by { a, b =>
-        if a.ready_at_ns < b.ready_at_ns {
-            Ordering.Less
-        } else if a.ready_at_ns > b.ready_at_ns {
-            Ordering.Greater
-        } else if a.seq < b.seq {
-            Ordering.Less
-        } else if a.seq > b.seq {
-            Ordering.Greater
-        } else {
-            Ordering.Equal
-        }
-    }
-
-    for i in 0..due.len() {
-        add_locked(mut st, due[i].key)
+    while earliest_delayed_locked(mut st) is .Some(at) && at.ready_at_ns <= now_ns {
+        let .Some(key) = st.delayed_keys.get_cloned(at.seq) else { return }
+        add_locked(mut st, key)
     }
 }
 
@@ -259,9 +245,7 @@ priv fn finish_ticket_locked<K: std.Eq + std.Hash + std.Clone>(
     let was_dirty = st.dirty.contains(key)
     if was_dirty {
         if !st.shut_down {
-            if !st.delayed.is_empty() {
-                remove_delayed_locked(mut st, key)
-            }
+            remove_delayed_locked(mut st, key)
             if mode is .RateLimited {
                 let attempts = (st.failures.lookup(key) ?? 0u64) + 1u64
                 st.failures.insert(key.clone(), attempts)
@@ -313,7 +297,9 @@ pub fn WorkQueue.new<K: std.Eq + std.Hash + std.Clone + std.Portable>(
         ready_out: [],
         dirty: Set.new<K>(),
         processing: Set.new<K>(),
-        delayed: [],
+        delayed: Map.new<K, DelayedAt>(),
+        delayed_keys: Map.new<u64, K>(),
+        delayed_heap: std.BinaryHeap.new<DelayedAt>(),
         failures: Map.new<K, u64>(),
         bucket: TokenBucket.new(config.bucket_qps, config.bucket_burst),
         nonce: 0,
@@ -403,13 +389,8 @@ pub fn WorkQueue.pop<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Porta
                     poll_shut_down = true
                     .None
                 } else {
-                    if !st.delayed.is_empty() {
-                        let earliest = st.delayed[0].ready_at_ns
-                        for i in 1..st.delayed.len() {
-                            if st.delayed[i].ready_at_ns < earliest {
-                                earliest = st.delayed[i].ready_at_ns
-                            }
-                        }
+                    if earliest_delayed_locked(mut st) is .Some(at) {
+                        let earliest = at.ready_at_ns
                         if earliest > now_ns {
                             poll_wait_ns = .Some(earliest - now_ns)
                         } else {
@@ -498,15 +479,8 @@ pub fn WorkQueue.next_delayed_wait<K: std.Eq + std.Hash + std.Clone + std.Portab
 ) -> Option<std.time.Duration> needs { std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
     q.state.with_mutex { mut st =>
-        if st.delayed.is_empty() {
-            return .None
-        }
-        let earliest = st.delayed[0].ready_at_ns
-        for i in 1..st.delayed.len() {
-            if st.delayed[i].ready_at_ns < earliest {
-                earliest = st.delayed[i].ready_at_ns
-            }
-        }
+        let .Some(at) = earliest_delayed_locked(mut st) else { return .None }
+        let earliest = at.ready_at_ns
         let delta = if earliest > now_ns { earliest - now_ns } else { 0u64 }
         let clamped = std.num.min<u64>(delta, std.i64.MAX.to_u64())
         .Some(std.time.nanos(clamped))
@@ -522,8 +496,8 @@ pub fn WorkQueue.processing_len<K: std.Eq + std.Hash + std.Clone + std.Portable>
     }
 }
 
-/// Returns how many rate-limited requeues have been recorded for `key` since its last `ack` or
-/// `forget`.
+/// Returns how many rate-limited requeues have been recorded for `key` since its last `ack`,
+/// `forget` or `requeue_after`.
 pub fn WorkQueue.num_requeues<K: std.Eq + std.Hash + std.Clone + std.Portable>(
     q: WorkQueue<K>,
     key: K,
@@ -539,6 +513,8 @@ pub fn WorkQueue.shut_down<K: std.Eq + std.Hash + std.Clone + std.Portable>(q: W
     q.state.with_mutex { mut st =>
         st.shut_down = true
         st.delayed.clear()
+        st.delayed_keys.clear()
+        st.delayed_heap.clear()
         notify_locked(mut st)
     }
 }
@@ -610,8 +586,8 @@ pub fn WorkTicket.requeue<K: std.Eq + std.Hash + std.Clone + std.Portable>(
     }
 }
 
-/// Resolves `t` and schedules its key for re-delivery after `delay` without incrementing the
-/// failure backoff counter.
+/// Resolves `t` as succeeded and schedules its key for re-delivery after `delay`. Clears the key's
+/// backoff counter, so failures spread over a long time do not add up to a long wait.
 pub fn WorkTicket.requeue_after<K: std.Eq + std.Hash + std.Clone + std.Portable>(
     move t: WorkTicket<K>,
     delay: std.time.Duration,
@@ -619,7 +595,7 @@ pub fn WorkTicket.requeue_after<K: std.Eq + std.Hash + std.Clone + std.Portable>
     let now_ns = std.sys.Clock.now()
     let WorkTicket { key_val, attempt_count: _, state } = move t
     state.with_mutex { mut st =>
-        finish_ticket_locked(mut st, key_val, false, .After(delay), now_ns)
+        finish_ticket_locked(mut st, key_val, true, .After(delay), now_ns)
     }
     std.sync.Shared.release_mutex_with(move state) { move st =>
         release_queue_state(move st)

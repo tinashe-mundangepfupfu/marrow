@@ -402,3 +402,39 @@ test "AC-207 Api.Memory watch replay, live fan-out, bookmarks, 410 Gone compacti
     // WatchHandle.close unregistered the watcher cleanly.
     assert cluster.active_watcher_count() == 0
 }
+
+priv fn create_named(metadata: str) -> Result<str, Error> needs { Api } {
+    let gvr = Resource.gvr<TestWidget>()
+    let created = try Api.create(gvr, "default", "{\"metadata\":${metadata},\"spec\":{}}")
+    match move created {
+        .Ok(raw) => {
+            let doc = parse_json_val(raw) catch { err => return .Err(err) }
+            let meta = parse_doc_meta(doc) catch { err => return .Err(err) }
+            .Ok(meta.name.clone())
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+test "Api.Memory completes generateName with a unique valid suffix unless name is set" {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<TestWidget>(), ResourceOptions.namespaced_with_status())
+    defer cluster.close()
+
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        // An explicit name that the generator would otherwise pick next.
+        assert create_named("{\"name\":\"app.2\"}") == .Ok("app.2")
+        let first = create_named("{\"generateName\":\"app.\"}")?
+        let second = create_named("{\"generateName\":\"app.\"}")?
+        assert first.starts_with("app.") && first.len() > 4
+        assert second.starts_with("app.") && second.len() > 4
+        assert first != "app.2" && second != "app.2" && first != second
+        marrow.core.validate_dns1123_subdomain(first)?
+        assert get<TestWidget>("default", first)?.metadata.name == first
+
+        assert create_named("{\"name\":\"chosen\",\"generateName\":\"app.\"}") == .Ok("chosen")
+        assert create_named("{}").is_err()
+        assert create_named("{\"generateName\":\"Bad_\"}").is_err()
+    }
+}

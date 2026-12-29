@@ -406,7 +406,7 @@ priv fn is_host_adapter_or_binary(member_path: str, pkg: PackageManifest) -> boo
     if member_path.starts_with("cmd/") || member_path == "cmd" {
         return true
     }
-    if member_path.ends_with("_http") || member_path.ends_with("_ffitls") || member_path.ends_with("/manager") || member_path.ends_with("_manager") {
+    if member_path.ends_with("_http") || member_path.ends_with("_ffitls") || member_path.ends_with("_tls") || member_path.ends_with("/manager") || member_path.ends_with("_manager") {
         return true
     }
     false
@@ -499,7 +499,7 @@ priv fn run_doctor(dir: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process
                     .Fail,
                     "toolchain",
                     "workspace.blood declares an empty toolchain pin",
-                    "set toolchain: \"0.0.23\" in workspace.blood",
+                    "set toolchain: \"0.0.26\" in workspace.blood",
                 )
                 ""
             } else {
@@ -512,7 +512,7 @@ priv fn run_doctor(dir: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process
                 .Fail,
                 "toolchain",
                 "workspace.blood is missing a top-level toolchain pin",
-                "add 'toolchain: \"0.0.23\"' to workspace.blood",
+                "add 'toolchain: \"0.0.26\"' to workspace.blood",
             )
             ""
         }

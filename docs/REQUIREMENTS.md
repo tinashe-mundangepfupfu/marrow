@@ -1,7 +1,7 @@
 # Marrow — Product Requirements Document (PRD)
 
 > **Version:** 1.4 (Phases 1–6 Implemented — Final QA Exit Gate Audit)  
-> **Target Toolchain:** Blood `0.0.23` (pinned in root `workspace.blood`)  
+> **Target Toolchain:** Blood `0.0.26` (pinned in root `workspace.blood`)  
 > **Architecture Source:** [`PLAN.md`](../PLAN.md)  
 > **Phase 2 Detailed Spec:** [`PHASE2_REQUIREMENTS.md`](./PHASE2_REQUIREMENTS.md) (Signed Off)  
 > **Phase 3 Detailed Spec:** [`PHASE3_REQUIREMENTS.md`](./PHASE3_REQUIREMENTS.md) (Signed Off)  
@@ -60,7 +60,7 @@ Every phase and API decision MUST be evaluated against these non-negotiable DX t
   1. Inspects `package.blood` manifests (`marrow doctor`): verifies `pkg/core`, `pkg/schema`, and user reconciler packages declare `caps: []`, proving at compile time they cannot open sockets, read files, or spawn processes.
   2. Reviews emitted RBAC YAML derived directly from typed `needs { ... }` resource capabilities rather than unchecked developer comments.
   3. Confirms untrusted Kubernetes metadata (`labels`, `annotations`) and admission inputs use HashDoS-resistant maps (`std.SecureMap`).
-  4. Reviews explicit transport wiring: `Transport.BloodHttp` for local/dev clusters vs audited `Transport.FfiTls` (Phase 6) for hardened production clusters while Blood's native TLS remains pre-alpha.
+  4. Reviews explicit transport wiring: `Transport.BloodHttp` for local/dev clusters vs `Transport.FfiTls` (system libcurl, the default of managers) while Blood's native TLS remains pre-alpha.
 
 ---
 
@@ -230,7 +230,7 @@ All 5 Blood `v0.0.23` product/DX decisions were verified and resolved during Pha
 
 ---
 
-## 6. Toolchain Evolution & Upgradeability Policy (`0.0.23` → `1.0`)
+## 6. Toolchain Evolution & Upgradeability Policy (`0.0.26` → `1.0`)
 
 Because Blood is pre-1.0 (`0.x`) with no backward-compatibility guarantee across minor compiler or `pkg/*` releases, Marrow treats **toolchain upgradeability as a first-class product requirement**. Upgrading Blood MUST be a localized, mechanical drill inside Marrow's internal adapters—never a breaking rewrite for downstream operator authors.
 
@@ -240,7 +240,7 @@ Because Blood is pre-1.0 (`0.x`) with no backward-compatibility guarantee across
 |---|---|
 | **NFR-UPG-01** | **Anti-Corruption Facades:** Marrow MUST NEVER expose external or pre-alpha Blood `pkg/*` types (`yaml`, `http`, `http.tls`, `verify`, `metrics`, `otel`, `schedule`, `ratelimit`, `diff`, `watch`) or unstable `std` internal representations in `marrow.*` `pub` type signatures, function parameters, return types, or `fails` rows. Every external dependency sits behind an internal adapter module and a Marrow-owned `pub` type or `service`. Audited at every phase gate via `blood map --sig`. |
 | **NFR-UPG-02** | **Target-Future Syntax Day-One:** All Marrow packages MUST use Blood's canonical target-future syntax from day one: explicit `pub` or `priv` on every top-level item and struct field (zero bare items), canonical brace closures (`{ x => ... }`, `A -> B`), leading-dot variants (`.Some(x)`, `.None`), zero deprecated syntax (`let mut`, `copy struct`, `region`, `recur`, `/* */`, `@derive(Clone)`), and `0` `blood lint` findings. |
-| **NFR-UPG-03** | Root `workspace.blood` MUST hold the only toolchain pin. Of 14 members, 8 pure packages (`pkg/core`, `pkg/schema`, `pkg/cron`, `pkg/kube`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`) and all user reconciler packages MUST retain `caps: []`. Host capabilities stay in the 6 host or binary packages (`pkg/kube_http`, `pkg/kube_ffitls`, `pkg/ctrl_http`, `pkg/webhook_http`, `cmd/marrow`, `examples/cronjob_manager`). |
+| **NFR-UPG-03** | Root `workspace.blood` MUST hold the only toolchain pin. Of 16 members, 8 pure packages (`pkg/core`, `pkg/schema`, `pkg/cron`, `pkg/kube`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`) and all user reconciler packages MUST retain `caps: []`. Host capabilities stay in the 8 host or binary packages (`pkg/kube_http`, `pkg/kube_ffitls`, `pkg/ctrl_http`, `pkg/webhook_http`, `pkg/webhook_tls`, `cmd/marrow`, `examples/cronjob_manager`, `examples/cronjob_webhook`). |
 | **NFR-UPG-04** | **User-Operator Insulation:** `0` user operator files (`apply`/`cleanup` reconcilers, CRD/schema definitions, or `marrow.verify` tests) should require edits when upgrading across Blood `0.x` `pkg/*` breaking changes. Marrow absorbs upstream `pkg/*` and `std` churn inside localized internal adapter modules so operator authors upgrade by bumping Marrow + running `marrow doctor`. |
 | **NFR-UPG-05** | **Repeatable Upgrade Drill & Debt Tracking:** Maintain [`docs/UPGRADING_BLOOD.md`](./UPGRADING_BLOOD.md) as a repeatable step-by-step upgrade runbook and keep the **Blood Pre-1.0 Debt Register** (Section 6.3) current at every phase gate—retiring resolved workarounds and recording any new pre-1.0 constraints immediately. |
 
@@ -251,7 +251,7 @@ Before Product Owner sign-off on **Phases 2, 3, 4, 5, and 6**, **all four** stan
 | ID | Standing Phase Gate Check (Pass/Fail) |
 |---|---|
 | **AC-UPG-01** | Run `blood map --sig` for both `marrow.*` and `examples.cronjob.*`. Public signatures must expose no external package types (including `yaml.*`, `http.*`, `tls.*`, `verify.*`, `metrics.*`, `otel.*`, `schedule.*`, `ratelimit.*`), unstable internals (`std.crypto.*`, `std.ffi.*`, `SipKey`), or private FFI services (`CurlTls`). |
-| **AC-UPG-02** | Check all 14 manifests against NFR-UPG-03. Confirm a single workspace toolchain pin, 8 pure members, 6 host or binary members, and no host capabilities in user reconcilers. |
+| **AC-UPG-02** | Check all 16 manifests against NFR-UPG-03. Confirm a single workspace toolchain pin, 8 pure members, 8 host or binary members, and no host capabilities in user reconcilers. |
 | **AC-UPG-03** | **Future-Proof Syntax & Lint Check:** `blood check` and `blood lint` pass with `0` errors and `0` warnings across the workspace, with explicit `pub`/`priv` visibility and zero deprecated syntax forms. |
 | **AC-UPG-04** | **Debt Register Currency Check:** Any new Blood `0.x` workaround or pre-alpha limitation introduced in the phase is logged in Section 6.3 (`DEBT-NNN`) with its owner package, insulation layer, and retirement trigger; any resolved debt is marked retired. |
 
@@ -262,7 +262,7 @@ Before Product Owner sign-off on **Phases 2, 3, 4, 5, and 6**, **all four** stan
 | **DEBT-001** | `namespace` is a reserved keyword in Blood (`namespace foo.bar`), so struct fields cannot be named `namespace` without raw-identifier ergonomics friction. | Structs (`NamespacedName`, `ObjectMeta`, `RoleSpec`) use idiomatic field name `ns` with `@std.Json(rename: "namespace")` and YAML `"namespace:"` emission. | `pkg/core`, `pkg/schema` | **Active (Permanent DX choice)** — keep clean `ns` field unless a future Blood release warrants revisiting; wire compatibility is 100% preserved. |
 | **DEBT-002** | `std.SecureMap.new()` requires `std.sys.Random`, which violates `caps: []` hermeticity in pure core/reconciler packages. | Wrapped behind `marrow.core.StringMap`: uses `std.SecureMap.with_key` (`StringMap.new()` deterministic seed for `caps: []` code/tests) and `StringMap.with_seed_bytes([u8; 16])` for randomized Phase 2/5 network ingress. | `pkg/core`, `pkg/kube`, `pkg/kube_http`, `pkg/webhook` | **Active (`std.crypto.SipKey` public API watch item: Closed in Phase 2)** — `StringMap.with_seed(SipKey)` removed in Phase 2; only `StringMap.with_seed_bytes([u8; 16])` is public, giving zero `std.crypto.*` public exposure. Continue monitoring `std.SecureMap` stability across Blood `0.x -> 1.0`. |
 | **DEBT-003** | Blood `pkg/yaml` (`0.1.0`) is parser/re-emitter only and does not expose a public AST builder for deterministic block-style YAML generation. | Internal deterministic YAML emitter in `pkg/schema/yaml_emit.blood` over `std.bytes.Bytes`, with `yaml.parse` round-trip verification in `pkg/schema` tests (`pkg/yaml` never appears in `pub` signatures). | `pkg/schema` | **Active** — re-evaluate if `pkg/yaml` adds a public deterministic block-YAML builder before Blood `1.0`; zero public API impact either way. |
-| **DEBT-004** | Blood native TLS remains pre-alpha and unaudited. | Operators can provide `LibcurlDriver` with `FfiTls` for outbound Kubernetes requests and streaming watches. The private `CurlTls` service uses system libcurl. | `pkg/kube_http`, `pkg/kube_ffitls` | **Closed in v0.2 (IMP-02)** for outbound transport. Reassess the FFI dependency after a native TLS audit. This does not cover inbound webhook TLS. |
+| **DEBT-004** | Blood native TLS remains pre-alpha and unaudited. | Operators can provide `LibcurlDriver` with `FfiTls` for outbound Kubernetes requests and streaming watches. The private `CurlTls` service uses system libcurl. Inbound webhook HTTPS uses system OpenSSL 3 through `marrow.webhook.tls`, Linux only, in its own binary. | `pkg/kube_http`, `pkg/kube_ffitls`, `pkg/webhook_tls` | **Closed in v0.2 (IMP-02)** for outbound transport. **Worked around** for inbound webhooks: the C code is new and has had no outside audit. Reassess both FFI dependencies after a native TLS audit. |
 | **DEBT-005** | Blood `0.0.23` native TLS lacks client certificates and configurable verification. | `build_ffitls_config` supports client certificates, custom CA bundles and explicit `insecure-skip-tls-verify`. The latter disables both peer and hostname verification. `BloodHttp` still rejects client certificates and disabled verification. | `pkg/kube_http`, `pkg/kube_ffitls` | **Closed in v0.2 (IMP-02)** via libcurl. Reassess when native TLS supports equivalent configuration. |
 | **DEBT-006** | Simple generic traits pass on `0.0.23` and `0.0.25`. Trait operations still reject `needs` rows. | Modeled reconciler dispatch as `pub shareable service ReconcileHandler` with typed `handle_apply_json<T, S>` / `handle_cleanup_json<T>` bridges and pure `StatusResource` / `ObservedGeneration` / `HasConditions` traits—zero `dyn` and zero reflection. | `pkg/ctrl` | **Active** — revisit if Blood adds effect-polymorphic traits before `1.0`. |
 | **DEBT-007** | Declaring `std.sys.Clock` or `std.tasks.Tasks` directly on a `layer` in Blood `v0.0.23` charges `.Clock`/`.Scheduler` capabilities at `provide` sites under `caps: []` even when `SimClock`/`Tasks.Deterministic` are provided. | Kept `ApiMetrics`/`ApiLog`/`ApiTrace`/`ApiRetry` layers in `pkg/ctrl` free of `std.sys.Clock`/`std.tasks.Tasks`, using `std.tasks.fiber_now()` on VM / `std.perf.now_ns()` natively for duration timing, plus a `retry_with_backoff` free function for virtual-time backoff sleep. | `pkg/ctrl` | **Active** — revisit if Blood refines virtual-provider capability accounting on layers before `1.0`. |
@@ -282,7 +282,7 @@ All six items have code or documentation in the workspace. The [live v0.2 report
 | IMP-05 | `ApiRateLimit` provides optional client-side throttling. |
 | IMP-06 | `marrow verify` accepts engine, release and target options. `marrow doctor` recognizes binary entry points and the new packages. |
 
-The reference CronJob manager defaults to `BloodHttp`. Its `--ffi-tls` flag selects `FfiTls` and `LibcurlDriver` for direct HTTPS with kubeconfig support. The [v0.1 benchmark](./benchmark-report.html) predates these changes.
+Managers use `FfiTls` and `LibcurlDriver` for HTTPS by default, with kubeconfig support. `--blood-tls` selects `BloodHttp` for development. `--ffi-tls` is still accepted and refuses a server without HTTPS. The [v0.1 benchmark](./benchmark-report.html) predates these changes.
 
 #### Live acceptance review · 28 December 2026
 

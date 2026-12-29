@@ -208,6 +208,7 @@ test "EventRecorder Memory, Noop, and Live layers" {
         provide {
             std.tasks.SimClock,
             marrow.kube.Api.Memory(cluster),
+            std.Log.Null,
             EventRecorder.Live("widget-controller"),
         } {
             record_normal(w, "Created", "Created backing resources")
@@ -220,5 +221,86 @@ test "EventRecorder Memory, Noop, and Live layers" {
             assert raw_list.raw_json.contains("\"component\":\"widget-controller\"")
             assert raw_list.raw_json.contains("\"involvedObject\"")
         }
+    }
+}
+
+priv fn make_event_cluster() -> marrow.kube.MemoryCluster {
+    marrow.kube.MemoryCluster.new().with_resource(
+        marrow.core.Gvr.core("v1", "events"),
+        marrow.kube.ResourceOptions.namespaced(),
+    )
+}
+
+priv fn stored_events(cluster: marrow.kube.MemoryCluster) -> u64 fails { marrow.kube.Error } {
+    let raw = provide { marrow.kube.Api.Memory(cluster) } {
+        marrow.kube.Api.list(marrow.core.Gvr.core("v1", "events"), "default", marrow.kube.ListOptions.new())?
+    }
+    std.text.count(raw.raw_json, "\"involvedObject\"")
+}
+
+test "EventRecorder.Live lets the server name events, so instances do not collide" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let widget = make_widget("default", "alpha", "img:1", 1)
+        let event = make_event_for(.Normal, widget, "Synced", "ok")
+        // A name chosen here would repeat in every process that starts its counter at the same value.
+        let body = std.json.Value.parse(build_k8s_event_json("ctrl", event, "default")) catch {
+            err => {
+                std.test.fail_msg(err.format())
+                return
+            }
+        }
+        let meta = body.get("metadata")?
+        assert meta.get_view("name").is_none()
+        assert meta.get("generateName")?.as_str() == .Some("alpha.")
+
+        let cluster = make_event_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let logs = log_capture_new()
+        defer log_capture_close(move logs)
+        provide { marrow.kube.Api.Memory(cluster), CaptureLog(logs) } {
+            provide { EventRecorder.Live("pod-a") } { EventRecorder.record(event) }
+            provide { EventRecorder.Live("pod-b") } { EventRecorder.record(event) }
+        }
+        assert stored_events(cluster)? == 2
+        assert logs.state.with_mutex { mut st => st.warn_msgs.len() } == 0
+    }
+}
+
+test "EventRecorder.Live logs one warning when an event is rejected" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_event_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let logs = log_capture_new()
+        defer log_capture_close(move logs)
+        provide {
+            marrow.kube.Api.Memory(cluster),
+            marrow.kube.Api.Faults(marrow.kube.FaultPlan.new().on_op(.Create, 1, .Forbidden403)),
+            CaptureLog(logs),
+            EventRecorder.Live("ctrl"),
+        } {
+            record_warning(make_widget("default", "alpha", "img:1", 1), "Denied", "no")
+        }
+        assert stored_events(cluster)? == 0
+        let warnings = logs.state.with_mutex { mut st => st.warn_msgs.clone() }
+        assert warnings.len() == 1
+        assert warnings[0] == "event not recorded"
+    }
+}
+
+test "marrow_leader is a 0 or 1 gauge per controller" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let reg = MetricsRegistry.new()
+        defer MetricsRegistry.close(move reg)
+        assert !reg.render_prometheus().contains("marrow_leader")
+        reg.set_leader("zeta", false)
+        reg.set_leader("alpha", false)
+        assert reg.render_prometheus().contains("marrow_leader{controller=\"alpha\"} 0\nmarrow_leader{controller=\"zeta\"} 0\n")
+        reg.set_leader("alpha", true)
+        let text = reg.render_prometheus()
+        assert text.contains("# TYPE marrow_leader gauge\nmarrow_leader{controller=\"alpha\"} 1\n")
+        assert !text.contains("marrow_leader{controller=\"alpha\"} 0")
     }
 }

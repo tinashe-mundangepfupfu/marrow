@@ -196,14 +196,21 @@ pub fn ApiRateLimiter.close(move r: ApiRateLimiter) {
     }
 }
 
+/// Leader election has a deadline: a renewal that queues behind ordinary requests costs the lease.
+priv fn acquire_for(limiter: ApiRateLimiter, gvr: marrow.core.Gvr) fails { marrow.kube.Error } {
+    if gvr.group == "coordination.k8s.io" && gvr.resource == "leases" { return }
+    limiter.acquire()?
+}
+
 /// Composable opt-in client-side `marrow.kube.Api` rate-limiting middleware (`caps: []`).
 ///
 /// Acquires one token from `limiter` before every REST call (`get`, `list`, `create`, `update`,
 /// `patch`, `patch_status`, `update_status`, `apply`, `delete`, `watch`) while passing streaming
-/// `watch_next`, `watch_try_next`, and `watch_close` straight through unthrottled.
+/// `watch_next`, `watch_try_next`, and `watch_close` straight through unthrottled. Requests for
+/// `coordination.k8s.io` Leases also bypass `limiter`, so a busy controller keeps its leadership.
 pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.kube.Api } {
     fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.get(gvr, ns, name)?
     }
 
@@ -212,12 +219,12 @@ pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.
         ns: str,
         options: marrow.kube.ListOptions,
     ) -> marrow.kube.RawList fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.list(gvr, ns, options)?
     }
 
     fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.create(gvr, ns, body)?
     }
 
@@ -227,7 +234,7 @@ pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.
         name: str,
         body: str,
     ) -> str fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.update(gvr, ns, name, body)?
     }
 
@@ -238,7 +245,7 @@ pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.
         patch_type: marrow.core.PatchType,
         body: str,
     ) -> str fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.patch(gvr, ns, name, patch_type, body)?
     }
 
@@ -249,7 +256,7 @@ pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.
         patch_type: marrow.core.PatchType,
         body: str,
     ) -> str fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)?
     }
 
@@ -259,7 +266,7 @@ pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.
         name: str,
         body: str,
     ) -> str fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.update_status(gvr, ns, name, body)?
     }
 
@@ -270,7 +277,7 @@ pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.
         options: marrow.core.ApplyOptions,
         body: str,
     ) -> str fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.apply(gvr, ns, name, options, body)?
     }
 
@@ -280,7 +287,7 @@ pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.
         name: str,
         options: marrow.kube.DeleteOptions,
     ) -> () fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.delete(gvr, ns, name, options)?
     }
 
@@ -289,7 +296,7 @@ pub layer ApiRateLimit(limiter: ApiRateLimiter): marrow.kube.Api needs { marrow.
         ns: str,
         options: marrow.kube.WatchOptions,
     ) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
-        limiter.acquire()?
+        acquire_for(limiter, gvr)?
         marrow.kube.Api.watch(gvr, ns, options)?
     }
 

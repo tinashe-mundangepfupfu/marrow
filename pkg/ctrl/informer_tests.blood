@@ -315,7 +315,7 @@ test "Informer.run recovers from 410 Gone by relisting and pruning stale objects
             .with_ns("default")
             .with_reconnect_backoff(BackoffConfig.new(std.time.millis(5), std.time.millis(50)).with_jitter(0, 1))
 
-        provide { marrow.kube.Api.Memory(cluster) } {
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null } {
             // Initial sync sees both objects
             {
                 let init_inf = Informer.new<TestWidget>(cfg, Store.from_reader(reader))
@@ -354,5 +354,407 @@ test "Informer.run recovers from 410 Gone by relisting and pruning stale objects
                 assert joined_ok
             }
         }
+    }
+}
+
+/// What a scripted request does instead of reaching the in-memory API server.
+priv enum Scripted {
+    Pass,
+    Fail(marrow.kube.Error),
+    /// Opens a watch that ends cleanly at once.
+    EndAtOnce,
+    /// Opens a watch that stays idle for the given nanoseconds and then drops.
+    DropAfter(u64),
+    /// Opens a watch that delivers one event and then ends cleanly.
+    Deliver(marrow.kube.RawWatchEvent),
+}
+
+priv struct ScriptState {
+    lists: Vec<Scripted>,
+    watches: Vec<Scripted>,
+    list_ns: Vec<u64>,
+    watch_ns: Vec<u64>,
+    continue_tokens: Vec<str>,
+    pending: Option<marrow.kube.RawWatchEvent>,
+    drop_after_ns: u64,
+}
+
+priv struct ApiScript {
+    state: std.sync.Shared<std.sync.Mutex<ScriptState>>,
+}
+
+priv const SCRIPTED_WATCH_ID: u64 = 9_000_000_000u64
+
+priv fn api_script_new(lists: Vec<Scripted>, watches: Vec<Scripted>) -> ApiScript {
+    ApiScript {
+        state: std.sync.Shared.new_mutex<ScriptState>(ScriptState {
+            lists: lists.clone(),
+            watches: watches.clone(),
+            list_ns: [],
+            watch_ns: [],
+            continue_tokens: [],
+            pending: .None,
+            drop_after_ns: 0,
+        }),
+    }
+}
+
+priv fn api_script_close(move script: ApiScript) {
+    let ApiScript { state } = move script
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn scripted_status(code: u16) -> Scripted {
+    .Fail(marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(code, "scripted")))
+}
+
+/// Scripts the first LIST and watch requests; later ones reach the wrapped API.
+priv layer ScriptedReads(script: ApiScript): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.get(gvr, ns, name)? }
+    fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        let step: Scripted = script.state.with_mutex { mut st =>
+            let i = st.list_ns.len()
+            st.list_ns.push(std.tasks.fiber_now())
+            st.continue_tokens.push(options.continue_token.clone())
+            if i < st.lists.len() { st.lists[i].clone() } else { .Pass }
+        }
+        if step is .Fail(err) { fail err.clone() }
+        marrow.kube.Api.list(gvr, ns, options)?
+    }
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.create(gvr, ns, body)? }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update(gvr, ns, name, body)? }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch_status(gvr, ns, name, kind, body)? }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update_status(gvr, ns, name, body)? }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.apply(gvr, ns, name, options, body)? }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } { marrow.kube.Api.delete(gvr, ns, name, options)? }
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        let step: Scripted = script.state.with_mutex { mut st =>
+            let i = st.watch_ns.len()
+            st.watch_ns.push(std.tasks.fiber_now())
+            let next: Scripted = if i < st.watches.len() { st.watches[i].clone() } else { .Pass }
+            st.pending = if next is .Deliver(ev) { .Some(ev.clone()) } else { .None }
+            st.drop_after_ns = if next is .DropAfter(idle_ns) { idle_ns } else { 0u64 }
+            next
+        }
+        match step {
+            .Pass => marrow.kube.Api.watch(gvr, ns, options)?
+            .Fail(err) => fail err.clone()
+            .EndAtOnce | .DropAfter(_) | .Deliver(_) => marrow.kube.WatchHandle.from_raw_id(SCRIPTED_WATCH_ID)
+        }
+    }
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } {
+        if id != SCRIPTED_WATCH_ID { return marrow.kube.Api.watch_next(id)? }
+        let drop_after_ns = script.state.with_mutex { mut st => st.drop_after_ns }
+        if drop_after_ns > 0 {
+            let flag = std.sync.WaitFlag.new()
+            let _ = flag.wait_cancel(.Some(drop_after_ns))
+            std.sync.WaitFlag.close(move flag)
+            fail marrow.kube.Error.Transport(.StreamClosed { detail: "idle timeout" })
+        }
+        script.state.with_mutex { mut st => std.mem.replace(mut st.pending, .None) }
+    }
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_try_next(id)? }
+    fn watch_close(id: u64) {
+        if id != SCRIPTED_WATCH_ID { marrow.kube.Api.watch_close(id) }
+    }
+}
+
+@derive(std.Show)
+priv struct ScriptedRun {
+    ended_ok: bool,
+    synced: bool,
+    items: u64,
+    list_ns: Vec<u64>,
+    watch_ns: Vec<u64>,
+    continue_tokens: Vec<str>,
+    warnings: Vec<str>,
+    stop_ns: u64,
+}
+
+/// Runs an informer over three widgets for `secs` virtual seconds, creates a fourth widget, waits
+/// one more second and then cancels. An idle in-memory watch wakes only when its scope is cancelled,
+/// so `cancel_scope` is false only where the informer is not watching.
+priv fn run_scripted_informer(
+    lists: Vec<Scripted>,
+    watches: Vec<Scripted>,
+    page_size: u64,
+    secs: i64,
+    cancel_scope: bool,
+) -> ScriptedRun needs { std.tasks.Tasks, std.sys.Clock } fails { marrow.kube.Error } {
+    let cluster = marrow.kube.MemoryCluster.new().with_resource(
+        marrow.kube.Resource.gvr<TestWidget>(),
+        marrow.kube.ResourceOptions.namespaced_with_status(),
+    )
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    for i in 0..3 {
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "w${i}", "img", 1))?
+    }
+    let reader = StoreReader.new<TestWidget>()
+    defer StoreReader.close(move reader)
+    let script = api_script_new(lists, watches)
+    defer api_script_close(move script)
+    let logs = log_capture_new()
+    defer log_capture_close(move logs)
+    let ended_ok = false
+    let stop_ns = 0u64
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let cancel_tok = cancel_src.token()
+    provide { CaptureLog(logs), marrow.kube.Api.Memory(cluster), ScriptedReads(script) } {
+        scope {
+            let runner = fork {
+                let inf = Informer.new<TestWidget>(
+                    ReflectorConfig.new().with_ns("default").with_page_size(page_size),
+                    Store.from_reader(reader),
+                )
+                defer Informer.close(move inf)
+                (try inf.run(cancel_tok)).is_ok()
+            }
+            let _ = try std.tasks.sleep(std.time.seconds(secs))
+            let created = try marrow.kube.create<TestWidget>("default", make_widget("default", "late", "img", 1))
+            let _ = try std.tasks.sleep(std.time.seconds(1))
+            let asked_ns = std.sys.Clock.now()
+            cancel_src.cancel()
+            if cancel_scope { std.tasks.scope_token().cancel() }
+            ended_ok = runner.join_ok()
+            stop_ns = std.sys.Clock.now() - asked_ns
+            let _ = created?
+        }
+    }
+    script.state.with_mutex { mut st =>
+        ScriptedRun {
+            ended_ok: ended_ok,
+            synced: reader.has_synced(),
+            items: reader.len(),
+            list_ns: st.list_ns.clone(),
+            watch_ns: st.watch_ns.clone(),
+            continue_tokens: st.continue_tokens.clone(),
+            warnings: logs.state.with_mutex { mut l => l.warn_msgs.clone() },
+            stop_ns: stop_ns,
+        }
+    }
+}
+
+test "Informer survives 503 on the first three LIST requests" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let run = run_scripted_informer(
+            [scripted_status(503), scripted_status(503), scripted_status(503)], [], 0, 60, true,
+        )?
+        assert run.ended_ok
+        assert run.synced
+        assert run.items == 4
+        assert run.list_ns.len() == 4
+        assert run.warnings.len() == 3
+        // The delays start near 800 ms and double.
+        assert run.list_ns[1] - run.list_ns[0] >= 700_000_000u64
+        assert run.list_ns[3] - run.list_ns[2] >= 2_800_000_000u64
+    }
+}
+
+test "Informer survives 401, 403 and a TLS failure on LIST and on watch reopen" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let tls: Scripted = .Fail(marrow.kube.Error.Transport(.TlsError { detail: "expired" }))
+        let failures: Vec<Scripted> = [scripted_status(401), scripted_status(403), tls]
+        let run = run_scripted_informer(failures, failures, 0, 120, true)?
+        assert run.ended_ok
+        assert run.items == 4
+        assert run.list_ns.len() == 4
+        assert run.watch_ns.len() == 4
+    }
+}
+
+test "Informer restarts the LIST from page 1 after 410 on page 2" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let run = run_scripted_informer([.Pass, scripted_status(410)], [], 2, 60, true)?
+        assert run.ended_ok
+        assert run.items == 4
+        assert run.continue_tokens.len() == 4
+        assert !run.continue_tokens[1].is_empty()
+        assert run.continue_tokens[2].is_empty()
+        assert !run.continue_tokens[3].is_empty()
+    }
+}
+
+test "Informer backs off when watches end at once" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let ends: Vec<Scripted> = []
+        for _ in 0..20 { ends.push(.EndAtOnce) }
+        let run = run_scripted_informer([], ends, 0, 600, true)?
+        assert run.ended_ok
+        assert run.items == 4
+        let first_minute = 0u64
+        for i in 0..run.watch_ns.len() {
+            if run.watch_ns[i] - run.watch_ns[0] < 60_000_000_000u64 { first_minute += 1 }
+        }
+        assert first_minute <= 12
+        // Never quieter than the 30 s maximum.
+        for i in 1..run.watch_ns.len() {
+            assert run.watch_ns[i] - run.watch_ns[i - 1] <= 30_000_000_000u64
+        }
+        assert run.watch_ns.len() == 21
+    }
+}
+
+test "Informer lists again after a watch event it cannot decode" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let bad = marrow.kube.RawWatchEvent.modified(
+            "{\"metadata\":{\"namespace\":\"default\",\"name\":\"w1\"},\"spec\":{\"replicas\":\"many\"}}",
+            "99",
+        )
+        let run = run_scripted_informer([], [.Deliver(bad)], 0, 60, true)?
+        assert run.ended_ok
+        assert run.items == 4
+        assert run.list_ns.len() == 2
+        assert run.warnings.len() == 1
+    }
+}
+
+test "Decode failures name the object that does not decode" {
+    let list_json = "{\"items\":[{\"apiVersion\":\"demo.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"namespace\":\"a\",\"name\":\"ok\"}},{\"apiVersion\":\"demo.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"namespace\":\"b\",\"name\":\"bad\"},\"spec\":{\"replicas\":\"many\"}}]}"
+    assert undecodable_item_key<TestWidget>(list_json) == .Some("b/bad")
+    let err = name_undecodable(marrow.kube.Error.decode("RawList.decode", "boom"), .Some("b/bad"))
+    assert std.text.show(err).contains("b/bad")
+}
+
+test "Informer backs off when every watch after a LIST answers 410" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let gone: Vec<Scripted> = []
+        for _ in 0..6 { gone.push(scripted_status(410)) }
+        let run = run_scripted_informer([], gone, 0, 120, true)?
+        assert run.ended_ok
+        assert run.items == 4
+        // The first relist is immediate; the following ones wait longer each time.
+        assert run.list_ns[1] - run.list_ns[0] < 100_000_000u64
+        assert run.list_ns[6] - run.list_ns[0] >= 20_000_000_000u64
+    }
+}
+
+test "Informer reconnects quickly when a proxy keeps dropping idle watches" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let drops: Vec<Scripted> = []
+        for _ in 0..12 { drops.push(.DropAfter(60_000_000_000u64)) }
+        let run = run_scripted_informer([], drops, 0, 900, true)?
+        assert run.ended_ok
+        assert run.watch_ns.len() == 13
+        for i in 1..run.watch_ns.len() {
+            assert run.watch_ns[i] - run.watch_ns[i - 1] <= 61_000_000_000u64
+        }
+    }
+}
+
+test "Cancelling the token stops an informer that is waiting to retry" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let down: Vec<Scripted> = []
+        for _ in 0..50 { down.push(scripted_status(503)) }
+        let run = run_scripted_informer(down, [], 0, 100, false)?
+        assert run.ended_ok
+        assert !run.synced
+        assert run.stop_ns <= 1_000_000_000u64
+    }
+}
+
+test "A held informer queues nothing until its start, then every object that still exists" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "old", "img", 1))?
+        let queue = WorkQueue.new<marrow.core.NamespacedName>(RateLimiterConfig.default())
+        defer WorkQueue.close(move queue)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let cancel_tok = cancel_src.token()
+        let start_src = std.tasks.CancelSource.new()
+        defer start_src.close()
+        let start_tok = start_src.token()
+        let (held, started, later) = (99u64, 0u64, 0u64)
+        let (ended_ok, churn_ok) = (false, true)
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null } {
+            scope {
+                let runner = fork {
+                    let inf = Informer.new<TestWidget>(ReflectorConfig.new(), Store.new<TestWidget>())
+                        .with_queue(queue, Predicate.always<TestWidget>())
+                    defer Informer.close(move inf)
+                    (try inf.run_held(cancel_tok, start_tok)).is_ok()
+                }
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                // Names never repeat, so queued keys would add up for as long as the standby waits.
+                for i in 0..40 {
+                    let made = try marrow.kube.create<TestWidget>("default", make_widget("default", "tmp-${i}", "img", 1))
+                    let gone = try marrow.kube.delete<TestWidget>("default", "tmp-${i}", marrow.kube.DeleteOptions.new())
+                    if made is .Err(_) || gone is .Err(_) { churn_ok = false }
+                }
+                let kept = try marrow.kube.create<TestWidget>("default", make_widget("default", "kept", "img", 1))
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                held = queue.len()
+                start_src.cancel()
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                started = queue.len()
+                let late = try marrow.kube.create<TestWidget>("default", make_widget("default", "late", "img", 1))
+                if kept is .Err(_) || late is .Err(_) { churn_ok = false }
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                later = queue.len()
+                cancel_src.cancel()
+                std.tasks.scope_token().cancel()
+                ended_ok = runner.join_ok()
+            }
+        }
+        assert churn_ok
+        assert held == 0
+        assert started == 2
+        assert later == 3
+        assert ended_ok
+    }
+}
+
+/// Runs an informer against scripted watches and returns its contact age after `secs`.
+priv fn contact_age_after(watches: Vec<Scripted>, secs: i64) -> str needs { std.tasks.Tasks } {
+    let cluster = make_lease_cluster()
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let script = api_script_new([], watches)
+    defer api_script_close(move script)
+    let metrics = MetricsRegistry.new()
+    defer MetricsRegistry.close(move metrics)
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let cancel_tok = cancel_src.token()
+    let text = ""
+    provide { marrow.kube.Api.Memory(cluster), ScriptedReads(script), std.Log.Null } {
+        scope {
+            let runner = fork {
+                let inf = Informer.new<TestWidget>(ReflectorConfig.new(), Store.new<TestWidget>())
+                    .with_metrics(metrics)
+                defer Informer.close(move inf)
+                (try inf.run(cancel_tok)).is_ok()
+            }
+            let _ = try std.tasks.sleep(std.time.seconds(secs))
+            text = metrics.render_prometheus()
+            cancel_src.cancel()
+            std.tasks.scope_token().cancel()
+            let _ = runner.join_ok()
+        }
+    }
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let prefix = "marrow_informer_last_contact_age_seconds{group=\"demo.marrow.io\",resource=\"widgets\"} "
+        let found: Option<str> = try std.text.strip_prefix(lines[i], prefix)
+        if found is .Some(age) { return age.clone() }
+    }
+    "absent"
+}
+
+test "The contact age restarts with each accepted watch and grows while watches are refused" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // An idle but healthy resource: the server ends each watch after 60 s and accepts the next.
+        let idle: Vec<Scripted> = []
+        for _ in 0..12 { idle.push(.DropAfter(60_000_000_000u64)) }
+        let healthy = std.num.parse_f64(contact_age_after(idle, 600))?
+        assert healthy < 62.0
+
+        let refused: Vec<Scripted> = []
+        for _ in 0..60 { refused.push(scripted_status(403)) }
+        let stale = std.num.parse_f64(contact_age_after(refused, 600))?
+        assert stale >= 599.0
     }
 }

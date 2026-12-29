@@ -6,3 +6,4 @@
 !examples/**/*.blood
 !pkg/kube_ffitls/c/*.c
 !pkg/kube_ffitls/c/*.h
+!pkg/webhook_tls/c/*.c

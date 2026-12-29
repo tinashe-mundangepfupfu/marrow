@@ -1,30 +1,30 @@
 # Package your own operator
 
-Use this one-time generator in a Marrow checkout for a project with namespaced APIs and no admission webhooks. It uses the project's own CRDs and permissions from `marrow gen manifests`. The reference controller's Job and event rules are excluded. Grant additional permissions only after reviewing the controller's actual API calls.
+`marrow init` and `marrow create api` give you a complete operator: a manager, a Dockerfile, and a README with every command up to a running Pod on kind. Follow that README first. `scripts/e2e-scaffold.sh` runs the same commands in a disposable cluster.
 
-**The starter manager prints a message and exits.** Wire your reconciler to a live manager and supply its container image before installing anything. The example below renders locally with a placeholder image.
+This page covers `scripts/scaffold-deployment.py`, the step that writes `deploy/config` (Kustomize) and `deploy/chart` (Helm). It supports namespaced APIs. The CRD and the permissions come from your own code through `marrow gen manifests`; the permissions of the CronJob example are left out.
 
-From the Marrow checkout, with Python 3, kubectl, Helm and a built Marrow CLI:
+Run it in a project whose `vendor/` and `package.lock` exist, with `MARROW` set to the Marrow checkout, `PROJECT` to your project, and `marrow` on your `PATH`:
 
 ```sh
-CLI="$PWD/bin/marrow"
-PROJECT="$(mktemp -d)"
-"$CLI" init --name widget-op --domain acme.test --dir "$PROJECT"
-"$CLI" create api --group apps --version v1 --kind Widget --dir "$PROJECT"
-"$CLI" gen manifests --dir "$PROJECT"
-
-python3 scripts/scaffold-deployment.py --dir "$PROJECT" --cli "$CLI" \
-  --image registry.acme.test/widget:dev
+marrow gen manifests --dir "$PROJECT"
+python3 "$MARROW/scripts/scaffold-deployment.py" --dir "$PROJECT" \
+  --image registry.acme.test/widget:dev --leader-elect
 kubectl kustomize "$PROJECT/deploy/config"
 helm lint "$PROJECT/deploy/chart"
-helm template widget "$PROJECT/deploy/chart" --namespace widget-op-system --include-crds
 ```
 
-The generator checks the input manifests against the CLI before creating `deploy/`. It refuses to overwrite an existing deployment. To refresh after changing API definitions, rerun `gen manifests`, keep the previous `deploy/` in a separate location, regenerate, and review the diff before restoring customizations.
+`--leader-elect` runs two replicas, of which one reconciles while the other stands by with its data loaded.
 
-The generated Deployment expects a non-root image that accepts `--ffi-tls`, `--ns` and `--probe-addr`, uses the mounted service account, and serves `/healthz`, `/readyz` and `/metrics` on port 8081. Adapt the templates and runtime dependencies to your manager. The default namespace is the project name with `-system` appended. Helm uses the release namespace.
+The generated permissions are a Role in the operator's own namespace. `get` and `update` on leases apply only to the lease `<name>-leader`. RBAC cannot limit `create` by name, so the operator may create other leases in that namespace. For a cluster-scoped API, `marrow gen manifests` writes a ClusterRole without lease rights to `config/rbac/role.yaml` and the lease rules as a Role to `config/rbac/leader-role.yaml`.
 
-After reviewing the manifests and replacing the placeholder with your own tagged image, choose **one** installation path and set `CONTEXT` to an explicit Kubernetes context.
+The generator checks the manifests against your code before it writes. It refuses to overwrite an existing `deploy/`. After a change to the API, move `deploy/` aside, generate it again, and review the difference before you restore your own changes.
+
+The Deployment passes `--ffi-tls`, `--ns` and `--probe-addr`, runs as a non-root user, uses the mounted service account, and probes `/healthz` and `/readyz` on port 8081. The default namespace is the project name with `-system` appended. Helm uses the release namespace.
+
+If the project has admission webhooks, the image contains their server as `/webhook`, but the generator does not install it. See [Admission webhooks over HTTPS](WEBHOOKS.md).
+
+After reviewing the manifests and pushing your image, choose **one** installation path and set `CONTEXT` to an explicit Kubernetes context.
 
 ```sh
 kubectl --context "$CONTEXT" apply -k "$PROJECT/deploy/config"

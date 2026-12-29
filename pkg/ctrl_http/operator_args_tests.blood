@@ -10,6 +10,7 @@ test "OperatorArgs parses operator overrides and derives the leader lease" {
     let args = cli.parse_versioned<OperatorArgs>("example", "1.0", [
         "--server", "https://cluster", "--ffi-tls", "--ns", "batch",
         "--probe-addr", "127.0.0.1:8082", "--resync-secs", "60",
+        "--concurrency", "4", "--reconcile-timeout-secs", "120",
         "--qps", "5", "--burst", "10", "--no-cache", "--leader-elect",
     ]) catch {
         err => {
@@ -23,6 +24,8 @@ test "OperatorArgs parses operator overrides and derives the leader lease" {
         .with_ns("batch")
         .with_probe_addr("127.0.0.1:8082")
         .with_resync_secs(60u64)
+        .with_concurrency(4u64)
+        .with_reconcile_timeout_secs(120u64)
         .with_rate_limit(5u64, 10u64)
         .with_cache(false)
         .with_leader_elect("batch", "example-leader", "")

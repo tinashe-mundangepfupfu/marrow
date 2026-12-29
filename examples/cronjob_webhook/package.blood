@@ -1,0 +1,12 @@
+Package {
+    name: "marrow_example_cronjob_webhook"
+    entry: "examples.cronjob.webhook_server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "marrow_webhook", caps: [] }
+        Dep { name: "marrow_webhook_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "marrow_webhook_tls", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "marrow_ctrl_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "marrow_example_cronjob", caps: [] }
+    ]
+}

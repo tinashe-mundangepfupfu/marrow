@@ -161,32 +161,46 @@ pub fn LeaseConfig.validate(config: LeaseConfig) fails { Error } {
 
 priv const LEASE_NS_PER_SEC: u64 = 1_000_000_000u64
 
-priv fn secs_to_rfc3339(secs: u64) -> str {
+/// Formats whole epoch seconds as a Kubernetes `metav1.MicroTime`. The API server requires exactly
+/// six fractional digits and rejects a plain RFC 3339 timestamp.
+priv fn secs_to_micro_time(secs: u64) -> str {
     let max_secs = (std.i64.MAX / 1_000_000_000i64).to_u64()
     let clamped = std.num.min<u64>(secs, max_secs)
     let ts = std.time.Timestamp { ns: (clamped * LEASE_NS_PER_SEC).to_i64() }
-    std.time.format_rfc3339(ts)
+    let whole = std.time.format_rfc3339(ts)
+    let seconds = std.text.strip_suffix(whole, "Z") ?? whole.clone()
+    "${seconds}.000000Z"
 }
 
-priv fn rfc3339_to_secs(raw: str) -> Option<u64> {
-    let parsed = try std.time.parse_rfc3339(raw)
-    match parsed {
-        .Ok(ts) => {
-            if ts.ns <= 0 {
-                .Some(0u64)
-            } else {
-                .Some((ts.ns / 1_000_000_000i64).to_u64())
-            }
-        }
-        .Err(_) => .None
+/// A candidate's local record of when it last saw the `Lease` change.
+///
+/// Expiry is measured from this observation on the candidate's own monotonic clock. The holder's
+/// `renewTime` is never compared with local time, so clock skew between nodes cannot make a live
+/// lease look expired. Keep one value across the attempts of a candidate.
+@derive(std.Eq, std.Show)
+pub struct LeaseObservation {
+    priv resource_version: str = "",
+    priv observed_secs: u64 = 0,
+}
+
+/// Constructs an empty `LeaseObservation` for a candidate that has not seen the `Lease` yet.
+pub fn LeaseObservation.new() -> LeaseObservation {
+    LeaseObservation { resource_version: "", observed_secs: 0 }
+}
+
+priv fn observe_lease_expired(
+    mut seen: LeaseObservation,
+    existing: Lease,
+    monotonic_secs: u64,
+    fallback_duration: u64,
+) -> bool {
+    if seen.resource_version != existing.metadata.resource_version {
+        seen.resource_version = existing.metadata.resource_version.clone()
+        seen.observed_secs = monotonic_secs
+        return false
     }
-}
-
-priv fn is_lease_expired(spec: LeaseSpec, now_secs: u64, fallback_duration: u64) -> bool {
-    let dur = spec.lease_duration_seconds ?? fallback_duration
-    let .Some(renew_str) = spec.renew_time else { return true }
-    let .Some(renew_secs) = rfc3339_to_secs(renew_str) else { return true }
-    now_secs >= renew_secs && (now_secs - renew_secs) >= dur
+    let dur = existing.spec.lease_duration_seconds ?? fallback_duration
+    monotonic_secs >= seen.observed_secs && monotonic_secs - seen.observed_secs >= dur
 }
 
 /// Linear leadership token proving this replica currently holds a `coordination.k8s.io/v1` `Lease`.
@@ -201,22 +215,27 @@ pub linear struct LeaseGuard {
     priv acquire_time: str,
 }
 
-/// Attempts to acquire or take over the `Lease` described by `config` at epoch timestamp `now_secs`.
+/// Attempts to acquire or take over the `Lease` described by `config`.
+///
+/// `now_secs` is the wall-clock epoch time written to the `Lease`. `monotonic_secs` is compared only
+/// with earlier attempts recorded in `seen`.
 ///
 /// - Creates the `Lease` if absent (returning `.None` on `409 AlreadyExists` race loss).
 /// - Updates the `Lease` using optimistic concurrency (`resourceVersion`) if held by us, unheld,
-///   or expired (`now_secs >= renew_secs + lease_duration_seconds`), incrementing
+///   or expired (unchanged for `leaseDurationSeconds` since `seen` first recorded it), incrementing
 ///   `lease_transitions` when taking over from a different holder.
 /// - Returns `.None` if held by another unexpired holder or on `409 Conflict`.
 pub fn LeaseGuard.try_acquire(
     config: LeaseConfig,
+    mut seen: LeaseObservation,
     now_secs: u64,
+    monotonic_secs: u64,
 ) -> Option<LeaseGuard> needs { marrow.kube.Api } fails { Error } {
     config.validate()?
     let existing_opt = marrow.kube.get_opt<Lease>(config.ns, config.name) catch {
         err => fail Error.from_api(err)
     }
-    let now_rfc = secs_to_rfc3339(now_secs)
+    let now_rfc = secs_to_micro_time(now_secs)
 
     let .Some(existing) = existing_opt else {
         let lease = Lease {
@@ -257,7 +276,7 @@ pub fn LeaseGuard.try_acquire(
     }
     let is_unheld = existing_holder.is_empty()
     let is_ours = existing_holder == config.holder_identity
-    let expired = is_lease_expired(existing.spec, now_secs, config.lease_duration_seconds)
+    let expired = observe_lease_expired(mut seen, existing, monotonic_secs, config.lease_duration_seconds)
 
     if !is_unheld && !is_ours && !expired {
         return .None
@@ -311,11 +330,16 @@ pub fn LeaseGuard.try_acquire(
     }
 }
 
+/// Conflicting writes tolerated within one `LeaseGuard.renew` before it reports the conflict.
+priv const MAX_RENEW_ATTEMPTS: u64 = 3u64
+
 /// Renews `g` at epoch timestamp `now_secs` using optimistic concurrency (`resourceVersion`).
 ///
-/// Returns `true` on success (advancing `g`'s stored `resourceVersion`). On `409 Conflict`,
-/// `404 NotFound`, or external holder takeover, marks `g.valid = false` and returns `false`.
-/// Transient API errors (`503`, `429`, transport failures) propagate via `fails { Error }`.
+/// Returns `true` on success. Only a different holder or an absent `Lease` ends leadership: `g`
+/// becomes invalid and the result is `false`. A newer `resourceVersion` with our own identity is
+/// adopted, because it is what an earlier renewal leaves behind when its reply was lost. A
+/// `409 Conflict` is read again and retried. Repeated conflicts and other API errors (`503`,
+/// `429`, transport failures) fail with `Error`, and the caller's renew deadline decides.
 pub fn LeaseGuard.renew(
     mut g: LeaseGuard,
     now_secs: u64,
@@ -324,54 +348,52 @@ pub fn LeaseGuard.renew(
         return false
     }
 
-    let existing_opt = marrow.kube.get_opt<Lease>(g.cfg.ns, g.cfg.name) catch {
-        err => fail Error.from_api(err)
-    }
-    let .Some(existing) = existing_opt else {
-        g.valid = false
-        return false
-    }
-    if existing.metadata.resource_version != g.rv {
-        g.valid = false
-        return false
-    }
-    let current_holder = match existing.spec.holder_identity {
-        .Some(h) => h.clone()
-        .None => ""
-    }
-    if current_holder != g.cfg.holder_identity {
-        g.valid = false
-        return false
-    }
-
-    let now_rfc = secs_to_rfc3339(now_secs)
-    let updated = Lease {
-        api_version: "coordination.k8s.io/v1",
-        kind: "Lease",
-        metadata: existing.metadata.clone(),
-        spec: LeaseSpec {
-            holder_identity: .Some(g.cfg.holder_identity.clone()),
-            lease_duration_seconds: .Some(g.cfg.lease_duration_seconds),
-            acquire_time: .Some(g.acquire_time.clone()),
-            renew_time: .Some(move now_rfc),
-            lease_transitions: .Some(g.transitions),
-        },
-    }
-
-    let save_res = try marrow.kube.update<Lease>(updated)
-    match save_res {
-        .Ok(saved) => {
-            g.rv = saved.metadata.resource_version.clone()
-            true
+    let attempt = 0u64
+    while true {
+        attempt += 1
+        let existing_opt = marrow.kube.get_opt<Lease>(g.cfg.ns, g.cfg.name) catch {
+            err => fail Error.from_api(err)
         }
-        .Err(err) => {
-            if err.is_conflict() || err.is_not_found() {
-                g.valid = false
-                return false
+        let .Some(existing) = existing_opt else {
+            g.valid = false
+            return false
+        }
+        if (existing.spec.holder_identity ?? "") != g.cfg.holder_identity {
+            g.valid = false
+            return false
+        }
+        g.rv = existing.metadata.resource_version.clone()
+        g.transitions = existing.spec.lease_transitions ?? g.transitions
+
+        let updated = Lease {
+            api_version: "coordination.k8s.io/v1",
+            kind: "Lease",
+            metadata: existing.metadata.clone(),
+            spec: LeaseSpec {
+                holder_identity: .Some(g.cfg.holder_identity.clone()),
+                lease_duration_seconds: .Some(g.cfg.lease_duration_seconds),
+                acquire_time: .Some(g.acquire_time.clone()),
+                renew_time: .Some(secs_to_micro_time(now_secs)),
+                lease_transitions: .Some(g.transitions),
+            },
+        }
+
+        let save_res = try marrow.kube.update<Lease>(updated)
+        match save_res {
+            .Ok(saved) => {
+                g.rv = saved.metadata.resource_version.clone()
+                return true
             }
-            fail Error.from_api(err)
+            .Err(err) => {
+                // The next read tells a takeover or deletion apart from a harmless change.
+                let changed = err.is_conflict() || err.is_not_found()
+                if !changed || attempt >= MAX_RENEW_ATTEMPTS {
+                    fail Error.from_api(err)
+                }
+            }
         }
     }
+    false
 }
 
 /// Borrows the holder identity configured on `g`.
@@ -394,19 +416,16 @@ pub fn LeaseGuard.is_valid(g: LeaseGuard) -> bool {
     g.valid
 }
 
-/// Consumes `g` and, if still valid and held at our `resourceVersion`, clears `holderIdentity`
-/// on the `Lease` on a best-effort basis so a standby replica can take over immediately.
+/// Consumes `g` and, if still valid and held by us, clears `holderIdentity` on the `Lease` on a
+/// best-effort basis so a standby replica can take over immediately.
 /// Never fails or panics during shutdown.
 pub fn LeaseGuard.release(move g: LeaseGuard) needs { marrow.kube.Api } {
-    let LeaseGuard { cfg, rv, transitions, valid, acquire_time } = move g
+    let LeaseGuard { cfg, rv: _, transitions, valid, acquire_time } = move g
     if !valid {
         return
     }
     let cur_res = try marrow.kube.get_opt<Lease>(cfg.ns, cfg.name)
     let .Ok(.Some(existing)) = cur_res else { return }
-    if existing.metadata.resource_version != rv {
-        return
-    }
     let current_holder = match existing.spec.holder_identity {
         .Some(h) => h.clone()
         .None => ""
@@ -420,7 +439,8 @@ pub fn LeaseGuard.release(move g: LeaseGuard) needs { marrow.kube.Api } {
         metadata: existing.metadata.clone(),
         spec: LeaseSpec {
             holder_identity: .None,
-            lease_duration_seconds: .Some(0u64),
+            // The API server rejects a duration below one second.
+            lease_duration_seconds: .Some(1u64),
             acquire_time: .Some(acquire_time),
             renew_time: existing.spec.renew_time.clone(),
             lease_transitions: .Some(transitions),

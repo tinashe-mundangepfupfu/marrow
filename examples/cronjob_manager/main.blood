@@ -2,14 +2,41 @@ namespace examples.cronjob.manager
 
 priv const NAME: str = "marrow-cronjob"
 
-priv fn is_active_cronjob(cj: examples.cronjob.CronJob) -> bool { !cj.spec.suspend }
+/// The common operator flags, and which TLS client talks to the API server.
+priv struct ManagerArgs {
+    priv operator: marrow.ctrl.http.OperatorArgs,
+    priv blood_tls: bool,
+}
+
+impl cli.Command for ManagerArgs {
+    fn header() -> cli.Header { cli.Command.header<marrow.ctrl.http.OperatorArgs>() }
+
+    fn spec(mut s: cli.Spec, cmd: cli.CmdId) {
+        cli.Command.spec<marrow.ctrl.http.OperatorArgs>(mut s, cmd)
+        let _ = cli.arg(mut s, cmd, "blood_tls", .Flag, cli.Attrs {
+            role: .Flag { long: "blood-tls" },
+            help: "Development only: use Blood's own TLS, which is not audited, instead of libcurl.",
+            opts: cli.ArgOptions { conflicts: ["ffi_tls"] },
+        })
+    }
+
+    fn decode(m: cli.Matches, cmd: cli.CmdId) -> ManagerArgs fails { cli.Usage } {
+        ManagerArgs {
+            operator: cli.Command.decode<marrow.ctrl.http.OperatorArgs>(m, cmd)?,
+            blood_tls: cli.count_hits(m, cmd, "blood_tls") > 0,
+        }
+    }
+}
+
+/// Suspended objects wait for a change, so the optional periodic resync skips them.
+priv fn should_resync(obj: examples.cronjob.CronJob) -> bool { !obj.spec.suspend }
 
 priv fn run_controller(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
     marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
-    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
     provide { marrow.ctrl.EventRecorder.Live(NAME), examples.cronjob.CronJobReconciler } {
-        try marrow.ctrl.http.run_runtime_with_child<examples.cronjob.CronJob, examples.cronjob.Job>(rt, is_active_cronjob)
+        try marrow.ctrl.http.run_runtime_with_child<examples.cronjob.CronJob, examples.cronjob.Job>(rt, should_resync)
     }
 }
 
@@ -21,7 +48,7 @@ priv fn run_operator(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.
     defer marrow.ctrl.MetricsRegistry.close(move metrics)
     let limiter = rt.limiter()
     defer marrow.ctrl.ApiRateLimiter.close(move limiter)
-    provide { marrow.kube.Api.Live, marrow.ctrl.ApiMetrics(metrics), marrow.ctrl.ApiRateLimit(limiter) } {
+    provide { marrow.ctrl.http.StderrLog, marrow.kube.Api.Live, marrow.ctrl.ApiMetrics(metrics), marrow.ctrl.ApiRateLimit(limiter) } {
         if rt.config().enable_cache {
             let cache = rt.raw_cache()
             defer marrow.ctrl.RawCache.close(move cache)
@@ -34,27 +61,31 @@ priv fn run_operator(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.
     }
 }
 
-priv fn dispatch(args: marrow.ctrl.http.OperatorArgs) -> u8 needs {
+priv fn dispatch(args: ManagerArgs) -> u8 needs {
     marrow.kube.http.FfiTlsDriver,
     std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
     std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots,
     std.tasks.Tasks,
 } {
-    if args.print_crd {
+    if args.operator.print_crd {
         return marrow.ctrl.http.print_manifest(NAME, try examples.cronjob.crd_spec().to_yaml())
     }
-    if args.print_rbac {
+    if args.operator.print_rbac {
         return marrow.ctrl.http.print_manifest(NAME, try examples.cronjob.rbac_spec().to_yaml())
     }
 
-    let rt = marrow.ctrl.http.OperatorRuntime.new(args.config(NAME))
+    let rt = marrow.ctrl.http.OperatorRuntime.new(args.operator.config(NAME)) catch {
+        err => { std.sys.Stdio.eprintln("${NAME}: ${std.text.show(err)}"); return 1u8 }
+    }
     defer marrow.ctrl.http.OperatorRuntime.close(move rt)
     let cluster = rt.cluster_config()
-    let run_res: Result<(), marrow.ctrl.Error> = if args.ffi_tls {
-        if !cluster.server_url.starts_with("https://") {
-            std.sys.Stdio.eprintln("marrow-cronjob: --ffi-tls requires an HTTPS server. Check KUBECONFIG or --server.")
-            return 1u8
-        }
+    // Without HTTPS there is no TLS client to choose, for example behind `kubectl proxy`.
+    let https = cluster.server_url.starts_with("https://")
+    if args.operator.ffi_tls && !https {
+        std.sys.Stdio.eprintln("${NAME}: --ffi-tls requires an HTTPS server. Check KUBECONFIG or --server.")
+        return 1u8
+    }
+    let run_res: Result<(), marrow.ctrl.Error> = if https && !args.blood_tls {
         let config = marrow.kube.ffitls.build_ffitls_config(cluster)
         provide { marrow.kube.http.FfiTls(config) } {
             run_operator(rt)
@@ -64,15 +95,13 @@ priv fn dispatch(args: marrow.ctrl.http.OperatorArgs) -> u8 needs {
             run_operator(rt)
         } catch { err => .Err(marrow.ctrl.Error.from_api(marrow.kube.Error.Transport(err))) }
     }
-    if run_res is .Err(err) { std.sys.Stdio.eprintln("marrow-cronjob: ${std.text.show(err)}"); return 1u8 }
+    if run_res is .Err(err) { std.sys.Stdio.eprintln("${NAME}: ${std.text.show(err)}"); return 1u8 }
     0u8
 }
 
-/// Entrypoint for the live Marrow `CronJob` operator manager binary.
+/// Entrypoint of the `CronJob` operator manager.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, marrow.kube.ffitls.LibcurlDriver } {
-        cli.run_as<marrow.ctrl.http.OperatorArgs>("marrow-cronjob-manager", examples.cronjob.version()) { args =>
-            dispatch(args)
-        }
+        cli.run_as<ManagerArgs>("${NAME}-manager", examples.cronjob.version()) { args => dispatch(args) }
     }
 }

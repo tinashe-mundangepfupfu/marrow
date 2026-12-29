@@ -226,6 +226,10 @@ priv fn inject_ffitls_auth_headers(
     out
 }
 
+priv fn ffitls_token_source(config: FfiTlsConfig) -> TokenSource needs { std.sys.Clock } {
+    token_source_new(config.cluster)
+}
+
 /// Audited-TLS `marrow.kube.Transport` adapter layer delegating HTTP/Watch execution to a
 /// pluggable `FfiTlsDriver` (`AC-606`, `DEBT-004`/`DEBT-005` production bridge).
 ///
@@ -233,23 +237,34 @@ priv fn inject_ffitls_auth_headers(
 /// headers when not explicitly provided on the request, passes full `FfiTlsConfig` (including
 /// `ca_pem`, `ClientCert`, `min_tls_version`, and ALPN settings) to `FfiTlsDriver`, and drops in
 /// directly underneath `marrow.kube.Api.Live`.
+///
+/// When the bearer token came from `cluster.token_file`, the file is read again at most once a
+/// minute, and at once after a 401, which is then retried a single time. A failed or empty read
+/// keeps the last good token.
 pub layer FfiTls(
     config: FfiTlsConfig,
-): marrow.kube.Transport needs { FfiTlsDriver } fails { marrow.kube.TransportError } {
+): marrow.kube.Transport needs { FfiTlsDriver, std.sys.Fs, std.sys.Clock } fails { marrow.kube.TransportError } {
     let validated: () = validate_ffitls_config(config)?
+    let token: TokenSource = ffitls_token_source(config)
+    defer token_source_close(move token)
 
     fn request(
         req: marrow.kube.HttpRequest,
     ) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
-        let prepared = inject_ffitls_auth_headers(config, req)
-        FfiTlsDriver.execute(config, prepared)?
+        let sent = authorize(token, req)
+        let resp = FfiTlsDriver.execute(config, inject_ffitls_auth_headers(config, sent.req))?
+        if !should_retry_auth(token, sent, resp.status) { return resp }
+        FfiTlsDriver.execute(config, authorize(token, req).req)?
     }
 
     fn open_stream(
         req: marrow.kube.HttpRequest,
     ) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
-        let prepared = inject_ffitls_auth_headers(config, req)
-        FfiTlsDriver.open_stream(config, prepared)?
+        let sent = authorize(token, req)
+        let opened = FfiTlsDriver.open_stream(config, inject_ffitls_auth_headers(config, sent.req))?
+        if !should_retry_auth(token, sent, opened.status()) { return move opened }
+        FfiTlsDriver.close_stream(opened.into_stream().into_raw_id())
+        FfiTlsDriver.open_stream(config, authorize(token, req).req)?
     }
 
     fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {

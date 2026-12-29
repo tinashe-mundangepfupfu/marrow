@@ -501,3 +501,33 @@ test "AC-605: CronJobReconciler formally proves all 5 universal invariants under
         assert verdict.counterexample().is_none()
     }
 }
+
+test "reconciling one CronJob never decodes Jobs of other owners" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_test_cluster("2026-01-01T00:00:30Z")
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let events = marrow.ctrl.MemoryEvents.new()
+        defer marrow.ctrl.MemoryEvents.close(move events)
+        let seeded = cluster.seed<CronJob>("default", CronJob.new("default", "mine", "0 0 1 1 *"))?
+        let cache = marrow.ctrl.RawCache.new()
+        defer marrow.ctrl.RawCache.close(move cache)
+        let job_gvr = marrow.kube.Resource.gvr<Job>()
+        cache.mark_synced(job_gvr, "")
+        let own = build_child_job(seeded, 60u64)
+        cache.upsert(job_gvr, own.metadata.key(), std.json.encode(own), "5")
+        // This one cannot be decoded as a Job, so any reconcile that lists every Job fails on it.
+        cache.upsert(
+            job_gvr,
+            marrow.core.NamespacedName.new("default", "foreign"),
+            "{\"metadata\":{\"name\":\"foreign\",\"namespace\":\"default\",\"ownerReferences\":[{\"uid\":\"someone-else\"}]},\"spec\":7}",
+            "6",
+        )
+        provide { marrow.kube.Api.Memory(cluster), marrow.ctrl.ApiCached(cache) } {
+            assert (try marrow.kube.list<Job>("default", marrow.kube.ListOptions.new())).is_err()
+            let owned = list_owned_jobs(seeded)?
+            assert owned.len() == 1
+            assert owned[0].metadata.name == own.metadata.name
+        }
+    }
+}

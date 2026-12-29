@@ -1,0 +1,150 @@
+namespace marrow.webhook.tls
+
+priv const CERT_PATH: str = "/tls/tls.crt"
+priv const KEY_PATH: str = "/tls/tls.key"
+
+priv fn cert_pem(tag: str) -> str { "-----BEGIN CERTIFICATE-----\n${tag}\n-----END CERTIFICATE-----\n" }
+
+priv fn key_pem(tag: str) -> str { "-----BEGIN PRIVATE KEY-----\n${tag}\n-----END PRIVATE KEY-----\n" }
+
+priv fn write_pair(cert: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(CERT_PATH, cert_pem(cert))?
+    std.sys.write_text(KEY_PATH, key_pem(key))?
+}
+
+/// Records log lines as `level message`.
+priv layer LinesLog(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _ctx: Option<std.log.SpanContext>,
+        _msg: str,
+        _fields: [std.log.Field],
+    ) {
+        let line = level.as_str()
+        lines.with_mutex { mut l => l.push(line.clone()) }
+    }
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+}
+
+/// Stands in for OpenSSL: a pair matches when both files carry the same tag.
+priv fn apply_matching(mut bundle: marrow.webhook.http.CertBundle) -> Option<str> {
+    let tag = bundle.cert_pem.replace("CERTIFICATE", "PRIVATE KEY")
+    if std.crypto.ct_eq(std.bytes.of_str(tag), bundle.key_pem) {
+        .None
+    } else {
+        .Some("private key does not match the certificate")
+    }
+}
+
+/// A watcher that has the pair `one` in service, as `serve` leaves it after startup.
+priv fn serving_one() -> Rotation needs { std.sys.Fs } fails { std.sys.IoError, marrow.webhook.Error } {
+    std.sys.Fs.make_dir_all("/tls")?
+    write_pair("one", "one")?
+    let reloader = marrow.webhook.http.CertReloader.new(CERT_PATH, KEY_PATH)
+    assert reloader.next()?.is_some()
+    reloader.accept(1u64)
+    Rotation { reloader: move reloader, reported: "" }
+}
+
+test "a half-rotated pair stays out of service, is logged once, and the completed pair is taken" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.MemFs, LinesLog(lines) } {
+        let rotation = serving_one()?
+        look_once(mut rotation, apply_matching)
+        assert lines.with_mutex { l => l.is_empty() }
+
+        write_pair("two", "one")?
+        for _ in 0..3 { look_once(mut rotation, apply_matching) }
+        assert lines.with_mutex { l => l.clone() } == ["warn"]
+
+        write_pair("two", "two")?
+        for _ in 0..3 { look_once(mut rotation, apply_matching) }
+        assert lines.with_mutex { l => l.clone() } == ["warn", "info"]
+
+        // A file that disappears is reported once as well and does not end the watch.
+        std.sys.Fs.remove(KEY_PATH)?
+        for _ in 0..3 { look_once(mut rotation, apply_matching) }
+        write_pair("three", "three")?
+        look_once(mut rotation, apply_matching)
+        assert lines.with_mutex { l => l.clone() } == ["warn", "info", "warn", "info"]
+    }
+}
+
+test "a refused pair is retried without another change to the files" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.MemFs, LinesLog(lines) } {
+        let rotation = serving_one()?
+        write_pair("two", "two")?
+        // For example a certificate whose validity period starts a little later.
+        look_once(mut rotation) { mut _bundle => .Some("certificate is not valid before noon") }
+        look_once(mut rotation) { mut _bundle => .None }
+        assert lines.with_mutex { l => l.clone() } == ["warn", "info"]
+    }
+}
+
+test "an expiring certificate is reported when it nears its end, once it ends, and every 6 hours" {
+    assert !expires_soon(30 * SECONDS_PER_DAY, 90 * SECONDS_PER_DAY)
+    assert expires_soon(6 * SECONDS_PER_DAY, 90 * SECONDS_PER_DAY)
+    assert !expires_soon(3_600, 36_000 - 1)
+    assert expires_soon(3_600, 36_000)
+
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { LinesLog(lines) } {
+        let health = Health { counts: [], next_report: 0u64, expiry_level: 0u8, next_reminder: 0u64 }
+        let lifetime = 90 * SECONDS_PER_DAY
+        warn_about_expiry(mut health, 30 * SECONDS_PER_DAY, lifetime, 0u64)
+        assert lines.with_mutex { l => l.is_empty() }
+        for now in 1..100 { warn_about_expiry(mut health, SECONDS_PER_DAY, lifetime, now) }
+        assert lines.with_mutex { l => l.clone() } == ["warn"]
+        for now in 100..200 { warn_about_expiry(mut health, -5, lifetime, now) }
+        assert lines.with_mutex { l => l.clone() } == ["warn", "error"]
+        warn_about_expiry(mut health, -5, lifetime, 100u64 + EXPIRY_REMINDER_NS)
+        assert lines.with_mutex { l => l.clone() } == ["warn", "error", "error"]
+        // Renewed, and the next certificate is warned about at once again.
+        warn_about_expiry(mut health, lifetime, lifetime, 101u64 + EXPIRY_REMINDER_NS)
+        warn_about_expiry(mut health, SECONDS_PER_DAY, lifetime, 102u64 + EXPIRY_REMINDER_NS)
+        assert lines.with_mutex { l => l.clone() } == ["warn", "error", "error", "warn"]
+    }
+}
+
+test "only totals that grew are reported" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { LinesLog(lines) } {
+        report_counts([5u64, 0u64, 0u64, 0u64, 2u64, 0u64], [5u64, 0u64, 0u64, 0u64, 2u64, 0u64], "")
+        assert lines.with_mutex { l => l.is_empty() }
+        report_counts([5u64, 0u64, 0u64, 0u64, 2u64, 0u64], [6u64, 0u64, 0u64, 0u64, 9u64, 0u64], "http request from 10.0.0.1")
+        assert lines.with_mutex { l => l.len() } == 2u64
+    }
+}
+
+test "startup errors name the file they are about and never its content" {
+    let at = Endpoint { cert_path: CERT_PATH, key_path: KEY_PATH, bind_addr: "0.0.0.0:9443" }
+    let cert = std.text.show(native_error(SUBJECT_CERT, "certificate has expired", at))
+    assert cert.contains(CERT_PATH) && cert.contains("expired") && !cert.contains(KEY_PATH)
+    let key = std.text.show(native_error(SUBJECT_KEY, "not PEM", at))
+    assert key.contains(KEY_PATH) && !key.contains(CERT_PATH)
+    let pair = std.text.show(native_error(SUBJECT_PAIR, "does not match", at))
+    assert pair.contains(KEY_PATH) && pair.contains(CERT_PATH)
+    assert std.text.show(native_error(SUBJECT_BIND, "address in use", at)).contains("0.0.0.0:9443")
+}
+
+test "report_text stops at the terminating NUL" {
+    assert report_text(['o', 'k', 0u8, 'x']) == "ok"
+    assert report_text([0u8, 0u8]) == ""
+    assert report_text([]) == ""
+}

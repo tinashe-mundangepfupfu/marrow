@@ -333,6 +333,7 @@ test "reconcile_one_timed enforces timeout and Controller.run_workers drains on 
         provide {
             marrow.kube.Api.Memory(cluster),
             SlowReconcileHandler(std.time.millis(1)),
+            std.Log.Null,
         } {
             let cancel_src = std.tasks.CancelSource.new()
             defer cancel_src.close()

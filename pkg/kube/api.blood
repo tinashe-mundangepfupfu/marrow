@@ -245,6 +245,14 @@ priv fn effective_ns<T: Resource>(ns: str) -> str {
     if Resource.is_namespaced<T>() { ns.clone() } else { "" }
 }
 
+priv fn decode_list<T: Resource + std.Json>(raw: RawList, options: ListOptions) -> marrow.core.ObjectList<T> fails { Error } {
+    let decoded = raw.decode<T>()?
+    if !options.owner_uid.is_empty() {
+        decoded.items.retain { item => Resource.meta(item).is_owned_by(options.owner_uid) }
+    }
+    decoded
+}
+
 /// Fetches a typed resource `T` by namespace and name via `Api`.
 pub fn get<T: Resource + std.Json>(ns: str, name: str) -> T needs { Api } fails { Error } {
     let raw = Api.get(Resource.gvr<T>(), effective_ns<T>(ns), name)?
@@ -272,9 +280,12 @@ pub fn get_opt<T: Resource + std.Json>(ns: str, name: str) -> Option<T> needs { 
 }
 
 /// Lists typed resources `T` matching `options` via `Api`.
+///
+/// `options.owner_uid` is applied here to the decoded items, so every `Api` layer gives the same
+/// answer whether or not it can narrow the list itself.
 pub fn list<T: Resource + std.Json>(ns: str, options: ListOptions) -> marrow.core.ObjectList<T> needs { Api } fails { Error } {
     let raw = Api.list(Resource.gvr<T>(), effective_ns<T>(ns), options)?
-    raw.decode<T>()?
+    decode_list<T>(raw, options)?
 }
 
 /// Creates a typed resource `T` in `ns` via `Api`.
@@ -374,7 +385,7 @@ pub fn read_get_opt<T: Resource + std.Json>(ns: str, name: str) -> Option<T> nee
 /// Lists typed resources `T` using only the narrow `ReadApi` capability.
 pub fn read_list<T: Resource + std.Json>(ns: str, options: ListOptions) -> marrow.core.ObjectList<T> needs { ReadApi } fails { Error } {
     let raw = ReadApi.list(Resource.gvr<T>(), effective_ns<T>(ns), options)?
-    raw.decode<T>()?
+    decode_list<T>(raw, options)?
 }
 
 /// Creates a typed resource `T` using only the narrow `WriteApi` capability.

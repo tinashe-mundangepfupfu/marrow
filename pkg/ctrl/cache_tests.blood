@@ -427,6 +427,7 @@ test "IMP-01 Controller.run_workers honors per-CR RequeueAfter delays without dr
         provide {
             marrow.kube.Api.Memory(cluster),
             PerCrRequeueHandler(tracker),
+            std.Log.Null,
         } {
             let cancel_src = std.tasks.CancelSource.new()
             defer cancel_src.close()
@@ -512,4 +513,150 @@ test "IMP-01 selector-bound informers never publish a partial scope or mutate sh
             }
         }
     }
+}
+
+priv fn owned_widget(ns: str, name: str, owners: Vec<str>) -> TestWidget {
+    let w = make_widget(ns, name, "v1", 1)
+    for i in 0..owners.len() {
+        w.metadata.owner_references.push(marrow.core.OwnerReference.controller_of(
+            marrow.core.Gvk.new("demo.marrow.io", "v1", "Parent"), "parent", owners[i],
+        ))
+    }
+    w
+}
+
+priv fn owned_names(ns: str, uid: str) -> Vec<str> needs { marrow.kube.Api } fails { marrow.kube.Error } {
+    let got = marrow.kube.list<TestWidget>(ns, marrow.kube.ListOptions.new().with_owner(uid))?
+    let out: Vec<str> = []
+    for i in 0..got.items.len() { out.push(got.items[i].metadata.name.clone()) }
+    out
+}
+
+/// Names the cache itself hands out for `uid`, before `marrow.kube.list` filters again.
+priv fn indexed_names(cache: RawCache, ns: str, uid: str) -> Vec<str> fails { marrow.kube.Error } {
+    let .Some(raw) = raw_cache_try_list(cache, marrow.kube.Resource.gvr<TestWidget>(), ns, uid) else {
+        return ["unsynced"]
+    }
+    let got = raw.decode<TestWidget>()?
+    let out: Vec<str> = []
+    for i in 0..got.items.len() { out.push(got.items[i].metadata.name.clone()) }
+    out
+}
+
+priv fn put_widget(cache: RawCache, w: TestWidget, rv: str) {
+    let stored = w.clone()
+    stored.metadata.resource_version = rv.clone()
+    cache.upsert(marrow.kube.Resource.gvr<TestWidget>(), w.metadata.key(), std.json.encode(stored), rv)
+}
+
+/// Compact JSON keeps 1,000 objects within the VM engine's step budget.
+priv fn owned_widget_json(name: str, uid: str) -> str {
+    "{\"apiVersion\":\"demo.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"$name\",\"namespace\":\"ns\",\"resourceVersion\":\"5\",\"ownerReferences\":[{\"apiVersion\":\"v1\",\"kind\":\"P\",\"name\":\"p\",\"uid\":\"$uid\"}]}}"
+}
+
+test "owner index returns exactly the owned objects of 1,000, cached and uncached" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let items: Vec<(marrow.core.NamespacedName, str)> = []
+        let body = std.bytes.Bytes.new()
+        body.push_str("{\"metadata\":{\"resourceVersion\":\"9\"},\"items\":[")
+        for i in 0..1000 {
+            let name = "w-${1000 + i}"
+            let raw = owned_widget_json(name, "uid-${i % 200}")
+            if i > 0 { body.push_byte(',') }
+            body.push_str(raw)
+            items.push((marrow.core.NamespacedName.new("ns", name), move raw))
+        }
+        body.push_str("]}")
+        let script = marrow.kube.ScriptedTransport.new()
+        defer marrow.kube.ScriptedTransport.close(move script)
+        // The server knows no owner filter: it always answers with all 1,000 objects.
+        script.push_response(marrow.kube.HttpResponse.new(200, body.to_str()?))
+        let cache = RawCache.new()
+        defer RawCache.close(move cache)
+
+        let expected = ["w-1007", "w-1207", "w-1407", "w-1607", "w-1807"]
+        provide { marrow.kube.Transport.Scripted(script), marrow.kube.Api.Live, ApiCached(cache) } {
+            assert owned_names("ns", "uid-7")? == expected
+            assert cache.hits() == 0
+
+            cache.replace_all(gvr, "", move items, "9")
+            // Not decodable as a widget, so a list that reads more than the owned objects fails.
+            cache.upsert(gvr, marrow.core.NamespacedName.new("ns", "w-0"), "{\"metadata\":{\"name\":\"w-0\"},\"spec\":7}", "9")
+            assert owned_names("ns", "uid-7")? == expected
+            assert owned_names("", "uid-7")? == expected
+            assert owned_names("other", "uid-7")?.is_empty()
+            assert owned_names("ns", "uid-200")?.is_empty()
+            for owner in 0..200 {
+                assert indexed_names(cache, "ns", "uid-$owner")? == [
+                    "w-${1000 + owner}", "w-${1200 + owner}", "w-${1400 + owner}",
+                    "w-${1600 + owner}", "w-${1800 + owner}",
+                ]
+            }
+
+            // A changed ownerReference moves the object, here through the write-through path.
+            script.push_response(marrow.kube.HttpResponse.new(
+                200, owned_widget_json("w-1207", "uid-8").replace("\"5\"", "\"10\""),
+            ))
+            let _ = marrow.kube.patch<TestWidget>("ns", "w-1207", .Merge, "{}")?
+            assert indexed_names(cache, "ns", "uid-7")? == ["w-1007", "w-1407", "w-1607", "w-1807"]
+            assert indexed_names(cache, "ns", "uid-8")? == ["w-1008", "w-1207", "w-1208", "w-1408", "w-1608", "w-1808"]
+
+            // Combined with a server-side option the cache must not answer.
+            script.push_response(marrow.kube.HttpResponse.new(200, "{\"metadata\":{},\"items\":[]}"))
+            let labelled = marrow.kube.ListOptions.new().with_owner("uid-7").with_label_selector("a=b")
+            assert marrow.kube.list<TestWidget>("ns", labelled)?.items.is_empty()
+        }
+        assert script.recorded_requests().len() == 3
+    }
+}
+
+test "owner index follows rejected writes, deletions, extra owners and relists" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.kube.Resource.gvr<TestWidget>()
+        let cache = RawCache.new()
+        defer RawCache.close(move cache)
+        cache.mark_synced(gvr, "")
+
+        put_widget(cache, owned_widget("ns", "b", ["u1", "u2", "u1"]), "10")
+        put_widget(cache, owned_widget("ns", "a", ["u1"]), "11")
+        assert indexed_names(cache, "", "u1")? == ["a", "b"]
+        assert indexed_names(cache, "", "u2")? == ["b"]
+
+        // A late write with an older version is rejected, so the index must not move either.
+        put_widget(cache, owned_widget("ns", "b", ["u3"]), "9")
+        assert indexed_names(cache, "", "u2")? == ["b"]
+        assert indexed_names(cache, "", "u3")?.is_empty()
+
+        put_widget(cache, owned_widget("ns", "b", ["u2"]), "12")
+        assert indexed_names(cache, "", "u1")? == ["a"]
+
+        // Deletion clears every owner, and the tombstone keeps a late write out of the index.
+        cache.delete(gvr, marrow.core.NamespacedName.new("ns", "b"), "13")
+        put_widget(cache, owned_widget("ns", "b", ["u2"]), "12")
+        assert indexed_names(cache, "", "u2")?.is_empty()
+
+        // A namespaced relist replaces that namespace only.
+        put_widget(cache, owned_widget("other", "c", ["u1"]), "14")
+        let relisted = owned_widget("ns", "d", ["u1"])
+        cache.replace_all(gvr, "ns", [(relisted.metadata.key(), std.json.encode(relisted))], "20")
+        assert indexed_names(cache, "", "u1")? == ["d", "c"]
+        assert indexed_names(cache, "ns", "u1")? == ["d"]
+        cache.replace_all(gvr, "", [], "21")
+        assert indexed_names(cache, "", "u1")?.is_empty()
+        cache.state.with_mutex { mut st =>
+            // Owners without objects are dropped, or every deleted parent would leak an entry.
+            if st.by_gvr.get_view(gvr) is .Some(bucket) { assert bucket.by_owner.is_empty() }
+        }
+    }
+}
+
+test "owner scan reads escaped, null and foreign-shaped metadata" {
+    assert owner_uids("{\"metadata\":{\"ownerReferences\":[{\"name\":\"p\",\"uid\":\"a\\u002db\"},{\"uid\":\"\"}]}}") == ["a-b"]
+    assert owner_uids("{\"spec\":{\"ownerReferences\":[{\"uid\":\"x\"}]},\"metadata\":{\"ownerReferences\":null}}").is_empty()
+    assert owner_uids("{\"metadata\":null}").is_empty()
+    assert owner_uids("{\"metadata\":{\"ownerReferences\":[7]}}").is_empty()
+    assert owner_uids("not json").is_empty()
 }

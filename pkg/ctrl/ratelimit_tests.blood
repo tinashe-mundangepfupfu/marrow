@@ -217,3 +217,33 @@ test "IMP-05 flat middleware stack Api.Memory + ApiRateLimit + ApiCached + ApiMe
         assert reg.api_request_count("create", "widgets", "429") == 1
     }
 }
+
+test "Lease requests do not wait for an exhausted rate limiter" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "w", "v1", 1))?
+        let limiter = ApiRateLimiter.new(ApiRateLimitConfig.new(1u64, 1u64))
+        defer ApiRateLimiter.close(move limiter)
+        let cfg = LeaseConfig.new("default", "limited", "pod-a")
+
+        provide { marrow.kube.Api.Memory(cluster), ApiRateLimit(limiter) } {
+            let _ = marrow.kube.get<TestWidget>("default", "w")?
+            let started_ns = std.sys.Clock.now()
+            {
+                let seen = LeaseObservation.new()
+                let opt = LeaseGuard.try_acquire(cfg, mut seen, 1000u64, 0u64)?
+                let .Some(guard) = move opt else { assert false; return }
+                defer LeaseGuard.release(move guard)
+                for i in 0..5 { assert guard.renew(1000u64 + i)? }
+            }
+            assert std.sys.Clock.now() - started_ns < 100_000_000u64
+            assert limiter.allowed_count() == 1
+            assert limiter.throttled_count() == 0
+
+            // Other requests are still limited.
+            let _ = marrow.kube.get<TestWidget>("default", "w")?
+            assert limiter.throttled_count() == 1
+        }
+    }
+}

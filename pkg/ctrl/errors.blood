@@ -110,6 +110,20 @@ pub fn Error.is_retryable(e: Error) -> bool {
     }
 }
 
+/// Returns `true` when a failed reconcile must be requeued with backoff.
+///
+/// Every failure is requeued unless it is explicitly terminal. Conflicts, quota or permission
+/// denials, and decode failures can all clear without producing a watch event for the object, so
+/// dropping the key would strand it. Use `Error.permanent` to opt out from a reconciler.
+pub fn Error.should_requeue(e: Error) -> bool {
+    match e {
+        .Reconcile { retryable, .. } => retryable
+        .InvalidConfig { .. } => false
+        .QueueShutDown => false
+        _ => true
+    }
+}
+
 /// Returns `true` when `e` wraps a Kubernetes `404 NotFound` API error.
 pub fn Error.is_not_found(e: Error) -> bool {
     match e {

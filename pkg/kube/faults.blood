@@ -40,6 +40,8 @@ pub enum FaultKind {
     TooManyRequests429 { retry_after_seconds: u64 },
     /// Inject a `503 ServiceUnavailable` error with optional `retry_after_seconds`.
     ServiceUnavailable503 { retry_after_seconds: Option<u64> },
+    /// Inject a `403 Forbidden` error, as returned for denied permissions and exceeded quotas.
+    Forbidden403,
     /// Drop a watch stream with `TransportError.StreamClosed`.
     WatchDrop,
     /// Deliver the next watch event twice consecutively.
@@ -333,6 +335,10 @@ priv fn fault_to_error(kind: FaultKind, op: ApiOp) -> Error {
             "injected 429 TooManyRequests fault on ${std.text.show(op)}",
             .Some(retry_after_seconds),
         ))
+        .Forbidden403 => Error.Status(marrow.core.StatusError.from_http_status(
+            403,
+            "injected 403 Forbidden fault",
+        ))
         .ServiceUnavailable503 { retry_after_seconds } => Error.Status(marrow.core.StatusError.service_unavailable(
             "injected 503 ServiceUnavailable fault on ${std.text.show(op)}",
             retry_after_seconds,
@@ -426,7 +432,7 @@ priv fn faulted_watch_next(
 
     if decide_fault(rt, .WatchNext, true) is .Some(kind) {
         match kind {
-            .WatchDrop | .Gone410 | .Conflict409 | .TooManyRequests429 { .. } | .ServiceUnavailable503 { .. } => {
+            .WatchDrop | .Gone410 | .Conflict409 | .Forbidden403 | .TooManyRequests429 { .. } | .ServiceUnavailable503 { .. } => {
                 fail fault_to_error(kind, .WatchNext)
             }
             .WatchDuplicate => {
