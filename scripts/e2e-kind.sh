@@ -396,12 +396,25 @@ webhooks_reloaded() {
         k logs "$pod" | grep 'certificate reloaded' > /dev/null || return 1
     done
 }
-# Prints "connected" when another Pod reaches the webhook, else "blocked".
+# Prints "connected" when another Pod reaches the webhook, else "blocked". It uses the address of the
+# Service, because a name that does not resolve yet would look blocked too.
 probe_webhook() {
+    local address
+    address=$(k get service "$hook" -o jsonpath='{.spec.clusterIP}')
+    [[ -n "$address" ]] || die "the webhook Service has no address"
     k run "$1" --image="$IMG" --restart=Never --command -- \
-        timeout 8 openssl s_client -connect "$hook.$ns.svc:443" >/dev/null
+        timeout 8 openssl s_client -connect "$address:443" >/dev/null
     k wait --for=jsonpath='{.status.containerStatuses[0].state.terminated}' "pod/$1" --timeout=40s >/dev/null
     if [[ "$(k logs "$1")" == *'BEGIN CERTIFICATE'* ]]; then echo connected; else echo blocked; fi
+}
+# Removing a NetworkPolicy takes effect a moment later, so try a few times.
+probe_connects() {
+    local i
+    for i in 1 2 3 4 5; do
+        [[ "$(probe_webhook "probe-control-$i")" != connected ]] || return 0
+        sleep 2
+    done
+    return 1
 }
 hook_upgrade() {
     helm upgrade "$name" "${package[0]}" "${opts[@]}" --set-string "webhook.caBundle=$(base64_line "$1")"
@@ -417,7 +430,7 @@ check_webhooks() {
     step 'NetworkPolicy keeps other Pods out'
     [[ "$(probe_webhook probe-denied)" == blocked ]] || die "a Pod outside allowFrom reached the webhook"
     k delete networkpolicy "$hook"
-    [[ "$(probe_webhook probe-control)" == connected ]] || die "the probe cannot connect at all, so it proves nothing"
+    probe_connects || die "the probe cannot connect at all, so it proves nothing"
 
     step 'Rolling restart without a rejected write'
     k rollout restart "deployment/$hook"
@@ -474,6 +487,8 @@ YAML
     kind load docker-image --name "$cluster" "$next"
 fi
 k version
+# kind waits for the control plane only. Both replicas would land on the first worker that is ready.
+k wait --for=condition=Ready nodes --all --timeout=120s
 kind load docker-image --name "$cluster" "$IMG"
 
 if [[ $scenario != installer ]]; then
