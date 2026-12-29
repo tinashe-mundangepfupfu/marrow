@@ -436,7 +436,7 @@ priv fn run_watch<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable 
     move inf: marrow.ctrl.Informer<T>,
     stop: std.tasks.CancelSource,
     failure: std.sync.Mutex<Option<marrow.ctrl.Error>>,
-) needs { marrow.kube.Api, std.tasks.Tasks } {
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } {
     if runtime.cfg.enable_cache {
         inf = inf.with_raw_cache(runtime.raw_cache.share())
     }
@@ -444,6 +444,10 @@ priv fn run_watch<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable 
     let res = try inf.run(stop.token())
     if res is .Err(err) {
         if !stop.is_cancelled() {
+            std.Log.error("informer stopped", [
+                std.log.Field.Str("resource", marrow.kube.Resource.gvr<T>().resource),
+                std.log.Field.Str("error", std.text.show(err)),
+            ])
             failure.with { mut slot => slot = .Some(err.clone()) }
             stop.cancel()
         }
@@ -462,7 +466,7 @@ priv fn run_watches<
     watch_child: bool,
     stop: std.tasks.CancelSource,
     failure: std.sync.Mutex<Option<marrow.ctrl.Error>>,
-) needs { marrow.kube.Api, std.tasks.Tasks } {
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } {
     let ns = runtime.cfg.ns.clone()
     let stop_tok = stop.token()
     scope {

@@ -381,7 +381,7 @@ pub fn run_managed_logged(
 priv fn run_informer<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     informer: Informer<T>,
     cancel: std.tasks.CancelToken,
-) needs { marrow.kube.Api, std.tasks.Tasks } fails { Error } {
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } fails { Error } {
     let done_src = std.tasks.CancelSource.new()
     defer done_src.close()
     let done = done_src.token()
@@ -395,7 +395,12 @@ priv fn run_informer<T: marrow.kube.Resource + std.Json + std.Clone + std.Storab
                 done_src.cancel()
                 stopper.join_ok()
             }
-            informer.run(cancel)?
+            informer.run(cancel) catch {
+                err => {
+                    std.Log.error("informer stopped", [std.log.Field.Str("error", std.text.show(err))])
+                    fail err
+                }
+            }
             done_src.cancel()
             stopper.join_ok()
         }
