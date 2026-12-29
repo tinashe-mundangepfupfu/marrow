@@ -466,7 +466,9 @@ def request_budget():
             except (OSError, ssl.SSLError, http.client.HTTPException) as error:
                 return repr(error)
         sizes = [15_000_000] * 24 + [12_000_000, 3_000_000, 900_000, 100_000] * 10
-        with ThreadPoolExecutor(20) as pool:
+        # A request that waits over 10 s for its turn gets 408. Instrumented code is slow enough for
+        # that with 20 clients; 6 still ask for more than the budget.
+        with ThreadPoolExecutor(6 if MODE in ("asan", "tsan") else 20) as pool:
             answers = list(pool.map(answer, sizes))
         assert answers == [200] * len(sizes), answers
         assert "exhausted" not in server.log(), server.log()
