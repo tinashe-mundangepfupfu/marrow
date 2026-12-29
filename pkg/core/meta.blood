@@ -1,5 +1,33 @@
 namespace marrow.core
 
+/// One entry of `metadata.managedFields`: the fields that one manager owns through one kind of
+/// request.
+@derive(std.Eq, std.Show, std.Default, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ManagedFieldsEntry {
+    /// Name of the manager, for example the `fieldManager` of a Server-Side Apply request.
+    @std.Json(omit_empty)
+    pub manager: str = "",
+    /// `"Apply"` or `"Update"`.
+    @std.Json(omit_empty)
+    pub operation: str = "",
+    /// API version that the field names in `fields_v1` belong to.
+    @std.Json(omit_empty)
+    pub api_version: str = "",
+    /// RFC 3339 timestamp of the last change to this entry.
+    @std.Json(omit_empty)
+    pub time: Option<str> = .None,
+    /// Format of `fields_v1`. Kubernetes defines only `"FieldsV1"`.
+    @std.Json(omit_empty)
+    pub fields_type: str = "",
+    /// The owned fields as JSON text, exactly as the API server sent it (`"fieldsV1"`).
+    @std.Json(rename: "fieldsV1", raw, omit_empty)
+    pub fields_v1: str = "",
+    /// Subresource used for the change, for example `"status"`. Empty for the object itself.
+    @std.Json(omit_empty)
+    pub subresource: str = "",
+}
+
 /// Kubernetes `metav1.ObjectMeta` carrying identity, resource version, lifecycle timestamps,
 /// HashDoS-safe `labels`/`annotations`, finalizers, and owner references.
 @derive(std.Eq, std.Show)
@@ -26,41 +54,24 @@ pub struct ObjectMeta {
     pub finalizers: Vec<str> = [],
     /// Dependent owner references (`ownerReferences`).
     pub owner_references: Vec<OwnerReference> = [],
+    /// Prefix for a name that the server completes when `name` is empty (`generateName`).
+    pub generate_name: str = "",
+    /// Seconds a deleted object may take to stop (`deletionGracePeriodSeconds`). Set by the server
+    /// together with `deletion_timestamp`.
+    pub deletion_grace_period_seconds: Option<i64> = .None,
+    /// Which manager owns which fields (`managedFields`). Set by the server.
+    pub managed_fields: Vec<ManagedFieldsEntry> = [],
+    /// Legacy field (`selfLink`). Current servers no longer set it.
+    pub self_link: str = "",
 }
 
 impl std.Default for ObjectMeta {
-    fn default() -> ObjectMeta {
-        ObjectMeta {
-            name: "",
-            ns: "",
-            uid: "",
-            resource_version: "",
-            generation: 0,
-            creation_timestamp: .None,
-            deletion_timestamp: .None,
-            labels: StringMap.new(),
-            annotations: StringMap.new(),
-            finalizers: [],
-            owner_references: [],
-        }
-    }
+    fn default() -> ObjectMeta { ObjectMeta {} }
 }
 
 /// Constructs an `ObjectMeta` for a namespaced object.
 pub fn ObjectMeta.named(ns: str, name: str) -> ObjectMeta {
-    ObjectMeta {
-        name: name.clone(),
-        ns: ns.clone(),
-        uid: "",
-        resource_version: "",
-        generation: 0,
-        creation_timestamp: .None,
-        deletion_timestamp: .None,
-        labels: StringMap.new(),
-        annotations: StringMap.new(),
-        finalizers: [],
-        owner_references: [],
-    }
+    ObjectMeta { name: name.clone(), ns: ns.clone() }
 }
 
 /// Constructs an `ObjectMeta` for a cluster-scoped object (`ns: ""`).
@@ -290,6 +301,26 @@ impl std.Json for ObjectMeta {
             std.json.put(mut out, mut at, "\"ownerReferences\":")
             std.Json.to_json(x.owner_references, mut out, mut at)
         }
+        if !x.generate_name.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"generateName\":")
+            std.json.put_str(mut out, mut at, x.generate_name)
+        }
+        if x.deletion_grace_period_seconds is .Some(seconds) {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"deletionGracePeriodSeconds\":")
+            std.Json.to_json(seconds, mut out, mut at)
+        }
+        if !x.managed_fields.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"managedFields\":")
+            std.Json.to_json(x.managed_fields, mut out, mut at)
+        }
+        if !x.self_link.is_empty() {
+            put_comma_if(mut out, mut at, mut wrote)
+            std.json.put(mut out, mut at, "\"selfLink\":")
+            std.json.put_str(mut out, mut at, x.self_link)
+        }
         std.json.put(mut out, mut at, "}")
     }
 
@@ -407,6 +438,34 @@ impl std.Json for ObjectMeta {
                 if !json_is_null_at(bytes, mut at) {
                     let v: Vec<OwnerReference> = std.Json.from_json_at(bytes, mut at, depth + 1)?
                     meta.owner_references = move v
+                }
+            } else if key == "generateName" {
+                if (seen & 2048) != 0 { fail std.json.Bad { at: k_pos, field: .Some("generateName"), expected: "unique field", found: .Other } }
+                seen = seen | 2048
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.generate_name = move v
+                }
+            } else if key == "deletionGracePeriodSeconds" {
+                if (seen & 4096) != 0 { fail std.json.Bad { at: k_pos, field: .Some("deletionGracePeriodSeconds"), expected: "unique field", found: .Other } }
+                seen = seen | 4096
+                if !json_is_null_at(bytes, mut at) {
+                    let v: i64 = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.deletion_grace_period_seconds = .Some(v)
+                }
+            } else if key == "managedFields" {
+                if (seen & 8192) != 0 { fail std.json.Bad { at: k_pos, field: .Some("managedFields"), expected: "unique field", found: .Other } }
+                seen = seen | 8192
+                if !json_is_null_at(bytes, mut at) {
+                    let v: Vec<ManagedFieldsEntry> = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.managed_fields = move v
+                }
+            } else if key == "selfLink" {
+                if (seen & 16384) != 0 { fail std.json.Bad { at: k_pos, field: .Some("selfLink"), expected: "unique field", found: .Other } }
+                seen = seen | 16384
+                if !json_is_null_at(bytes, mut at) {
+                    let v: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+                    meta.self_link = move v
                 }
             } else {
                 std.json.skip_value_at(bytes, mut at, depth + 1)?
