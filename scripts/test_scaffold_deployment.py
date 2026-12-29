@@ -139,7 +139,7 @@ def check_manifests_follow_code(cli, project, init, api):
     assert "maximum: 7\n" in crd.read_text() and "image:\n" in crd.read_text()
     run(*gen, "--check")
 
-    events = "        .rule(marrow.schema.PolicyRule.for_gvr(events, [.Create, .Patch]))\n"
+    events = "        .rule(marrow.schema.PolicyRule.for_gvr(events, [.Create]))\n"
     replace(types, events, "")
     replace(types, '    let events = marrow.core.Gvr.core("v1", "events")\n', "")
     assert "drifted: " + str(role) in fails(*gen, "--check")
