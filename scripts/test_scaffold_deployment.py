@@ -140,8 +140,6 @@ def check_manifests_follow_code(cli, project, init, api):
     replace(types, '    pub message: str = "",\n',
             '    pub message: str = "",\n    /// Image to run.\n    pub image: str = "",\n')
     replace(types, ".max_len(1024)", ".max_len(77)")
-    replace(types, '        .opt("message"',
-            '        .opt("image", marrow.schema.Schema.string())\n        .opt("message"')
     before = snapshot(project)
     assert "drifted: " + str(crd) in fails(*gen, "--check")
     assert snapshot(project) == before, "--check must not write"

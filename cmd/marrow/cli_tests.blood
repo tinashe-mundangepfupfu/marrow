@@ -375,8 +375,10 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
 
         assert_true(types_src.split("std.Json, marrow.schema.TypeSchema)").len() == 3)
         let schema_src = must_read_text("/ws/pkg/reconciler/cron_job_schema_tests.blood")
-        assert_true(schema_src.contains("check_type<CronJobSpec>(cron_job_spec_schema()) catch"))
-        assert_true(schema_src.contains("check_type<CronJobStatus>(cron_job_status_schema()) catch"))
+        assert_true(schema_src.contains("cron_job_crd().validate() catch"))
+        // A field is written once: the schema functions name none that they do not change.
+        assert_true(types_src.contains("Schema.of<CronJobSpec>()") && types_src.contains("Schema.of<CronJobStatus>()"))
+        assert_true(!types_src.contains(".opt(") && !types_src.contains(".req("))
 
         let (c3, out3, err3) = run_with_args([
             "create", "webhook", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--defaulting", "--validating", "--dir", "/ws",
@@ -909,6 +911,35 @@ test "gen_reports_a_failed_or_missing_manifest_program_and_writes_nothing" {
         let (code, _, err) = run_with_args(["gen", "manifests", "--dir", "/ws"])
         assert_true(code == 1)
         assert_true(err.contains("no cmd/manifests program"))
+    }
+}
+
+priv layer FakeProcessLargeCrd: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let large = std.text.repeat("x", 262_144)
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "{\"files\":[{\"path\":\"crd/a.yaml\",\"content\":\"${large}\"},{\"path\":\"crd/b.yaml\",\"content\":\"b\"}]}",
+            stderr: "",
+            timed_out: false,
+            elapsed_ms: 1,
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/usr/local/bin/marrow" }
+    fn pid() -> u32 { 42 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "gen_manifests_names_a_crd_that_needs_server_side_apply" {
+    provide { std.sys.MemFs, FakeProcessLargeCrd } {
+        must_run(init_args())
+        must_run(api_args())
+        let (code, out, _) = run_with_args(["gen", "manifests", "--dir", "/ws"])
+        assert_true(code == 0)
+        assert_true(out.contains("crd/a.yaml is too large for 'kubectl apply'; add --server-side"))
+        assert_true(!out.contains("crd/b.yaml is too large"))
     }
 }
 

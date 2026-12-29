@@ -39,6 +39,13 @@ priv fn check_round_trip<T: std.Json>(text: str) needs { std.test.Asserts } fail
     if !found.is_empty() { std.test.fail_msg(found) }
 }
 
+/// Like `check_round_trip`, for a type that can be part of a spec. The schema of `T` must accept
+/// `text`: the API server drops a field that the schema does not have.
+priv fn check_type_json<T: std.Json + marrow.schema.TypeSchema>(text: str) needs { std.test.Asserts } fails { std.json.Bad } {
+    check_round_trip<T>(text)?
+    marrow.schema.Schema.of<T>().default_json(text).validate() catch { err => std.test.fail_msg("${err}") }
+}
+
 test "the comparison finds lost, added, changed and reordered values" {
     let want = "{\"a\":[1,{\"b\":0}],\"c\":\"\"}"
     assert json_difference(want, "{\"c\":\"\",\"a\":[1,{\"b\":0}]}")? == ""

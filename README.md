@@ -289,6 +289,7 @@ Nine packages declare `caps: []`. They isolate the domain logic from the eight h
 ## Documentation
 
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Install, replicas, metrics, memory and releases
+- [`docs/SCHEMAS.md`](docs/SCHEMAS.md) — CRD schemas from Blood types, and how they compare with Kubebuilder's markers
 - [`docs/WEBHOOKS.md`](docs/WEBHOOKS.md) — Admission webhooks over HTTPS
 - [`PLAN.md`](PLAN.md) — Architecture vision and 6-phase roadmap
 - [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) — Product Requirements, DX Charter, Toolchain Evolution Policy, and Blood Pre-1.0 Debt Register

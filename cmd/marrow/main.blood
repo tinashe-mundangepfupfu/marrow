@@ -224,6 +224,9 @@ priv fn handle_gen(
     for i in 0..report.unchanged.len() {
         write_line("  unchanged ${report.unchanged[i]}")
     }
+    for i in 0..report.large.len() {
+        write_line("  note: ${report.large[i]} is too large for 'kubectl apply'; add --server-side")
+    }
     write_line("Generated manifests: ${report.written.len()} updated, ${report.unchanged.len()} unchanged")
     0
 }

@@ -1,0 +1,36 @@
+namespace marrow.k8s
+
+test "a spec can contain the types of a pod" {
+    // What the types alone do not say comes from the API definition.
+    let schema = marrow.schema.Schema.of<PodTemplateSpec>()
+        .at("spec.containers") { move f =>
+            assert f.list_type == .Some(.Map)
+            assert f.list_map_keys == ["name"]
+            f
+        }
+        .at("spec.containers[].ports[].protocol") { move f =>
+            assert f.default_json == .Some("\"TCP\"")
+            f
+        }
+        .at("spec.containers[].resources.limits.*") { move f =>
+            assert f.int_or_string
+            assert !f.pattern.is_empty()
+            f
+        }
+        .at("spec.containers[].livenessProbe.httpGet.port") { move f =>
+            assert f.int_or_string
+            f
+        }
+        .at("spec.imagePullSecrets[].name") { move f =>
+            assert f.default_json == .Some("\"\"")
+            f
+        }
+    schema.validate() catch { err => std.test.fail_msg("${err}") }
+}
+
+test "a pod template leaves room for other fields in a CRD" {
+    // `kubectl apply` stores the CRD as JSON in an annotation of at most 262144 bytes.
+    let version = marrow.schema.CrdVersion.new("v1", marrow.schema.Schema.of<PodTemplateSpec>())
+    let text = marrow.schema.CrdSpec.new("example.com", "App", "apps").version(version).to_yaml()?
+    std.test.assert_msg(marrow.schema.crd_json_size(text) < 100_000, "a PodTemplateSpec has ${marrow.schema.crd_json_size(text)} bytes")
+}

@@ -214,7 +214,7 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
     out.push("marrow verify\n")
     out.push("marrow doctor\n")
     out.push("```\n\n")
-    out.push("- To add a field, add it to the `Spec` type and to the `_spec_schema()` function in the `_types.blood` file.\n")
+    out.push("- To add a field, add it to the `Spec` type in the `_types.blood` file. The CRD, the webhook and the operator follow it. A pattern or a CEL rule goes into the `_spec_schema()` function there. `$$MARROW/docs/SCHEMAS.md` lists all rules.\n")
     out.push("- To add another API, run `marrow create api` again with another `--kind`.\n\n")
 
     out.push("## Run on kind\n\n")

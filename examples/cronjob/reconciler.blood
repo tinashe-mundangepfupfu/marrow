@@ -222,10 +222,11 @@ pub layer CronJobReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Ap
             let now_secs = now_ns / 1_000_000_000u64
 
             // 1. Validate schedule expression first.
-            let sched = match try marrow.cron.Schedule.parse(obj.spec.schedule) {
+            let expression: str = obj.spec.schedule.clone()
+            let sched = match try marrow.cron.Schedule.parse(expression) {
                 .Ok(s) => s
                 .Err(err) => {
-                    let msg = "invalid cron schedule '${obj.spec.schedule}': ${std.text.show(err)}"
+                    let msg = "invalid cron schedule '${expression}': ${std.text.show(err)}"
                     emit_cronjob_event(.Warning, obj, "InvalidSchedule", msg, now_rfc3339)
                     let _ = status.set_ready(false, "InvalidSchedule", msg, now_rfc3339)
                     return .Done

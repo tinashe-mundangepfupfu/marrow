@@ -78,23 +78,13 @@ priv fn push_label_lines(mut out: str) {
 }
 
 priv fn render_api_schema_tests_blood(slug: str, api: ApiEntry) -> str {
-    let kind = api.kind
-    let snake = camel_to_snake(kind)
+    let snake = camel_to_snake(api.kind)
     let out: str = ""
-
     out.push("namespace ${slug}.reconciler\n\n")
-    out.push("// The API server drops a field that the type has and the schema does not, without an error.\n\n")
-    out.push("test \"${snake}_spec_matches_its_schema\" {\n")
-    out.push("    marrow.schema.check_type<${kind}Spec>(${snake}_spec_schema()) catch {\n")
-    out.push("        err => std.test.fail_msg(\"$${err}\")\n")
-    out.push("    }\n")
-    out.push("}\n\n")
-    out.push("test \"${snake}_status_matches_its_schema\" {\n")
-    out.push("    marrow.schema.check_type<${kind}Status>(${snake}_status_schema()) catch {\n")
-    out.push("        err => std.test.fail_msg(\"$${err}\")\n")
-    out.push("    }\n")
+    out.push("// Fails for a rule of a type that a CRD cannot contain, and for a wrong path in `.at(..)`.\n")
+    out.push("test \"${snake}_crd_is_valid\" {\n")
+    out.push("    ${snake}_crd().validate() catch { err => std.test.fail_msg(\"$${err}\") }\n")
     out.push("}\n")
-
     out
 }
 

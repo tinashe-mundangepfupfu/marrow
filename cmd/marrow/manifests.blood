@@ -59,7 +59,12 @@ priv struct GenReport {
     priv unchanged: Vec<str> = [],
     priv drifted: Vec<str> = [],
     priv missing: Vec<str> = [],
+    /// CRDs that `kubectl apply` refuses without `--server-side`.
+    priv large: Vec<str> = [],
 }
+
+/// `kubectl apply` stores the whole object in an annotation, and annotations are limited to this.
+priv const MAX_ANNOTATION_BYTES: u64 = 262_144
 
 priv fn gen_report_has_drift(r: GenReport) -> bool {
     !r.drifted.is_empty() || !r.missing.is_empty()
@@ -260,6 +265,9 @@ priv fn generate_or_check_manifests(
             continue
         }
         let target = join_path(out_root, f.path)
+        if f.path.starts_with("crd/") && marrow.schema.crd_json_size(f.content) > MAX_ANNOTATION_BYTES {
+            report.large.push(target.clone())
+        }
         let exists = path_exists(target)?
         if check_only {
             if !exists {

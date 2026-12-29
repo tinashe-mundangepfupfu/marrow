@@ -4,5 +4,6 @@ Package {
     deps: [
         Dep { name: "marrow_core", caps: [] }
         Dep { name: "marrow_kube", caps: [] }
+        Dep { name: "marrow_schema", caps: [] }
     ]
 }
