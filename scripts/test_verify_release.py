@@ -91,14 +91,25 @@ class ReleaseGate(unittest.TestCase):
 
     def test_every_ci_job_is_required(self):
         text = Path(__file__).parents[1].joinpath(".github/workflows/ci.yml").read_text()
-        scenarios = re.search(r"^        scenario: \[(.+)\]$", text, re.M).group(1).split(", ")
-        names = set()
-        for name in re.findall(r"^    name: (.+)$", text, re.M):
-            names |= {name.replace("${{ matrix.scenario }}", scenario) for scenario in scenarios}
-        # A job without a name would escape the check above.
-        jobs = re.findall(r"^  [a-z-]+:\n(?=    )", text[text.index("\njobs:"):], re.M)
-        self.assertEqual(len(names), len(jobs) + len(scenarios) - 1)
-        self.assertEqual(gate["JOBS"], names)
+        # A job without a name keeps its key here, so it cannot escape the comparison.
+        blocks = re.split(r"^  ([a-z-]+):\n(?=    )", text[text.index("\njobs:"):], flags=re.M)[1:]
+        names = []
+        for key, block in zip(blocks[::2], blocks[1::2]):
+            name = re.search(r"^    name: (.+)$", block, re.M)
+            expanded = [name[1] if name else key]
+            for axis, values in re.findall(r"^        (\w+): \[(.+)\]$", block, re.M):
+                self.assertIn(f"matrix.{axis} ", expanded[0], key)
+                expanded = [n.replace(f"${{{{ matrix.{axis} }}}}", v) for n in expanded for v in values.split(", ")]
+            names += expanded
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(gate["JOBS"], set(names))
+
+    def test_a_missing_architecture_is_noticed(self):
+        for arch in ("amd64", "arm64"):
+            jobs = [job for job in self.jobs if arch not in job["name"]]
+            self.assertEqual(len(self.jobs) - len(jobs), 6)
+            with patch.object(self, "jobs", jobs):
+                self.assertRaisesRegex(SystemExit, "missing successful jobs", self.verify)
 
     def test_each_job_must_succeed(self):
         for job in self.jobs:
