@@ -7,7 +7,7 @@
 # Each scenario uses its own cluster, so they can run in parallel.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export IMG=${IMG:-ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.4.0}
+export IMG=${IMG:-ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.4.1}
 case ${1:-all} in
     all) for part in installer helm webhook; do scripts/e2e-kind.sh "$part"; done; exit ;;
     installer|helm|webhook) scenario=$1 ;;

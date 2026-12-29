@@ -37,7 +37,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: webhook
-          image: ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.4.0
+          image: ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.4.1
           imagePullPolicy: IfNotPresent
           command:
             - /webhook
