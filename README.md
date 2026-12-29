@@ -11,11 +11,32 @@
 Marrow lets you run the same reconciler against an in-memory Kubernetes API and a live cluster. In a test, you can advance the clock, inject a write conflict, and check that a retry creates exactly one Job.
 
 > [!WARNING]
-> Marrow is pre-alpha and targets Blood `0.0.26`. Blood’s built-in TLS is unaudited. Keep `BloodHttp` for development. The optional libcurl driver supports outbound mTLS. It does not handle inbound webhook TLS. [Read the transport limitations](docs/REQUIREMENTS.md#63-blood-pre-10-debt-register).
+> Marrow is pre-alpha and targets Blood `0.0.26`. Blood’s built-in TLS is unaudited. Managers therefore use libcurl by default. [Read what is not ready](#what-works-and-what-is-not-ready).
+
+## What works and what is not ready
+
+This list is about the main branch. **The published v0.3.0 has none of the reliability work**: no leader election in its manifests, no webhook HTTPS and no recovery from many API errors. To try the current state, [build it locally](#deploy-to-kind).
+
+Works, and is tested on disposable kind clusters:
+
+- Two replicas with leader election: handover on shutdown and after a freeze, rolling updates, and a broken version that stalls its own rollout. [Details](docs/DEPLOYMENT.md#replicas-and-leader-election)
+- Recovery without a restart by hand from rejected writes, dropped watches, rotated tokens and an unreachable API server.
+- Admission webhooks over HTTPS with certificate reload, on Linux. [Details](docs/WEBHOOKS.md)
+- Manifests and roles generated from your own code.
+
+Not ready:
+
+- Blood is pre-1.0, so a compiler upgrade can break your code.
+- The C code for webhook HTTPS is new. Nobody outside the project has audited it.
+- Tested up to 5,000 CronJobs with 10,000 Jobs, against a fake API server. The longest soak test ran 5 minutes, so slow leaks and behavior over days are unknown.
+- One primary and one owned resource type per process.
+- Release images are Linux AMD64 only.
+
+Breaking change since v0.3.0: the manifests run two replicas with leader election.
 
 ## Install the CronJob operator
 
-[Marrow v0.3.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.3.0) runs on **Linux AMD64** nodes. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
+[Marrow v0.3.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.3.0) runs on **Linux AMD64** nodes. It lacks the changes [listed above](#what-works-and-what-is-not-ready). You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
 
 Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
 
@@ -48,6 +69,7 @@ kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
 ### Prerequisites
 - [Blood `0.0.26`](https://github.com/anomalyco/blood/releases) (`blood --version`)
 - Clang 16+ and libcurl development headers (on Ubuntu, install `clang libcurl4-openssl-dev`)
+- OpenSSL 3 development headers to build the webhook server, Linux only (`libssl-dev`)
 - Python 3 and the OpenSSL command-line tools for the loopback mTLS tests (on Ubuntu, install `python3 openssl`)
 
 ### Build the CLI
@@ -67,7 +89,7 @@ blood build marrow.cli.main -o ./marrow
 <summary>Run the full workspace checks and all eight deterministic VM suites</summary>
 
 ```sh
-# Type-check, lint, and run tests across all 14 workspace packages
+# Type-check, lint, and run tests across all 16 workspace packages
 blood check
 blood lint
 blood test
@@ -87,24 +109,18 @@ blood test --engine vm examples/cronjob
 
 ### Scaffold an operator
 
-Run these commands from the repository root in Bash or Zsh. The generated workspace uses local copies of six Marrow packages.
+Run these commands from the repository root in Bash or Zsh:
 
 ```sh
-./marrow init --domain example.io --name my-operator --dir ./my-operator
-./marrow create api --group batch --version v1 --kind CronJob --dir ./my-operator
-./marrow create webhook --group batch --version v1 --kind CronJob --defaulting --validating --dir ./my-operator
-./marrow gen manifests --dir ./my-operator
-./marrow gen manifests --dir ./my-operator --check
-
-# Add the framework packages and resolve their Blood dependencies
-mkdir -p my-operator/vendor
-cp -R pkg/{core,schema,kube,ctrl,verify,webhook} my-operator/vendor/
-cp LICENSE my-operator/vendor/
-(cd my-operator && blood pkg lock)
-./marrow doctor --dir ./my-operator
+export MARROW="$PWD" PATH="$PWD:$PATH"
+marrow init --domain example.io --name my-operator --dir ../my-operator
+cd ../my-operator
+marrow create api --group apps --version v1 --kind Widget
 ```
 
-The generated manager prints a startup message and exits. Its README covers building and packaging. For a working controller, see the [CronJob manager](examples/cronjob_manager/main.blood).
+Then follow `README.md` in the new project. It has every command up to a running operator on kind, in the order that works: copy the framework packages, `blood pkg lock`, `marrow gen manifests`, `marrow verify`, build the image, deploy. The manifests come from your own code, so they can only be generated after the packages are in place.
+
+`marrow create webhook --group apps --version v1 --kind Widget --defaulting --validating` adds admission webhooks. [Serve them over HTTPS](docs/WEBHOOKS.md).
 
 ## Verify a reconciler
 
@@ -142,12 +158,14 @@ Build the manager and use a kubeconfig whose current context targets the intende
 
 ```sh
 blood build examples.cronjob.manager.main -o /tmp/marrow-cronjob-manager
-/tmp/marrow-cronjob-manager --ffi-tls --ns default
+/tmp/marrow-cronjob-manager --ns default
 ```
 
-The manager defaults to `BloodHttp`. The `--ffi-tls` flag selects libcurl and requires HTTPS. Omit `--server` to retain kubeconfig credentials and CA settings. The manager requests 60-second watches. Idle reads yield every second so the informer can check cancellation without reopening a watch. The native driver times out after 90 seconds without data.
+The manager uses libcurl for HTTPS. `--blood-tls` selects Blood's own unaudited TLS for development. `--ffi-tls` makes the manager refuse a server without HTTPS. Omit `--server` to retain kubeconfig credentials and CA settings. The manager requests 60-second watches. Idle reads yield every second so the informer can check cancellation without reopening a watch. The native driver times out after 90 seconds without data.
 
-Active CronJobs requeue at their next scheduled UTC tick. Suspended CronJobs wait for changes. Periodic resync is off by default. Use `--resync-secs 2` to opt into the previous two-second resync. The metrics endpoint exposes reconcile and API duration histograms, memory, threads, open descriptors and cumulative process CPU seconds.
+Active CronJobs requeue at their next scheduled UTC tick. Suspended CronJobs wait for changes. Periodic resync is off by default. Use `--resync-secs 2` to opt into the previous two-second resync. Two objects are reconciled at the same time (`--concurrency`), each for at most 30 seconds (`--reconcile-timeout-secs`). With `--leader-elect`, several managers can run and one works.
+
+The metrics endpoint exposes reconcile and API duration histograms, leadership, the time since the API server last answered, memory, threads, open descriptors and cumulative process CPU seconds. [Which ones to alert on](docs/DEPLOYMENT.md#replicas-and-leader-election)
 
 ## Deploy to kind
 
@@ -158,7 +176,7 @@ blood pkg fetch
 make test-e2e IMG=marrow-cronjob:dev
 ```
 
-This builds the Linux image, loads it directly into kind and checks both the Kustomize installer and the Helm chart. Each test waits for a real scheduled Job, checks permissions and probes, then deletes its own cluster. No registry login is needed.
+This builds the Linux image, loads it directly into kind and checks the Kustomize installer, the Helm chart and the admission webhooks, each in its own cluster that it deletes afterwards. Allow about 25 minutes. No registry login is needed.
 
 [Deploy to an existing cluster](docs/DEPLOYMENT.md) · [Helm values](charts/marrow-cronjob) · [Package your own controller](docs/SCAFFOLD_DEPLOYMENT.md)
 
@@ -182,7 +200,7 @@ The v0.1 column is a historical baseline. The v0.2 run recorded **202 API reques
 
 ## Packages
 
-Eight packages declare `caps: []`. They isolate the domain logic from the six host adapters and binaries that provide network, filesystem and process access.
+Eight packages declare `caps: []`. They isolate the domain logic from the eight host adapters and binaries that provide network, filesystem and process access.
 
 | Capability-free packages | What they do |
 |---|---|
@@ -195,11 +213,13 @@ Eight packages declare `caps: []`. They isolate the domain logic from the six ho
 | Host adapters and binaries | What they do |
 |---|---|
 | [HTTP](pkg/kube_http) · [Native TLS](pkg/kube_ffitls) | Discover cluster settings and stream watches over Blood HTTP or libcurl. |
-| [Operator runtime](pkg/ctrl_http) · [Webhook server](pkg/webhook_http) | Serve health probes, Prometheus metrics and webhook routes. |
-| [Marrow CLI](cmd/marrow) · [CronJob manager](examples/cronjob_manager) | Scaffold projects, check manifest drift, run verification and start the reference operator. |
+| [Operator runtime](pkg/ctrl_http) · [Webhook routes](pkg/webhook_http) · [Webhook HTTPS](pkg/webhook_tls) | Serve health probes, Prometheus metrics and webhook routes, the last over HTTPS with OpenSSL. |
+| [Marrow CLI](cmd/marrow) · [CronJob manager](examples/cronjob_manager) · [CronJob webhooks](examples/cronjob_webhook) | Scaffold projects, check manifest drift, run verification and start the reference operator and its webhook server. |
 
 ## Documentation
 
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Install, replicas, metrics, memory and releases
+- [`docs/WEBHOOKS.md`](docs/WEBHOOKS.md) — Admission webhooks over HTTPS
 - [`PLAN.md`](PLAN.md) — Architecture vision and 6-phase roadmap
 - [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) — Product Requirements, DX Charter, Toolchain Evolution Policy, and Blood Pre-1.0 Debt Register
 - [`docs/PHASE2_REQUIREMENTS.md`](docs/PHASE2_REQUIREMENTS.md) · [`docs/PHASE3_REQUIREMENTS.md`](docs/PHASE3_REQUIREMENTS.md) · [`docs/PHASE4_6_REQUIREMENTS.md`](docs/PHASE4_6_REQUIREMENTS.md) — Detailed phase specs and acceptance criteria
