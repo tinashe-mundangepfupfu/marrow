@@ -472,33 +472,116 @@ test "AC-604: Suspend suppresses spawning, invalid schedule marks Ready=False, d
 // AC-605: Formal marrow.verify Proof (All 5 Universal Invariants, Native + VM)
 // ---------------------------------------------------------------------------
 
-test "AC-605: CronJobReconciler formally proves all 5 universal invariants under marrow.verify" {
+priv fn cronjob_proof_spec() -> marrow.verify.ModelSpec {
     let initial = std.json.encode(CronJob.new("default", "demo", "*/5 * * * *"))
     let v2 = "{\"schedule\":\"*/10 * * * *\",\"concurrencyPolicy\":\"Forbid\",\"suspend\":false,\"successfulJobsHistoryLimit\":2,\"failedJobsHistoryLimit\":1,\"jobImage\":\"alpine:3.20\",\"jobCommand\":[\"echo\",\"v2\"]}"
     let v3 = "{\"schedule\":\"@hourly\",\"concurrencyPolicy\":\"Replace\",\"suspend\":true,\"successfulJobsHistoryLimit\":3,\"failedJobsHistoryLimit\":1,\"jobImage\":\"busybox:latest\",\"jobCommand\":[]}"
 
-    let spec = marrow.verify.ModelSpec.new(
+    marrow.verify.ModelSpec.new(
         "cronjob-controller",
         marrow.kube.Resource.gvr<CronJob>(),
         marrow.core.NamespacedName.new("default", "demo"),
         initial,
     )
         .with_child_gvr(marrow.kube.Resource.gvr<Job>())
+        .with_required_use(marrow.kube.Resource.gvr<Job>(), .Create)
+        .with_role(rbac_spec().rules)
         .with_spec_variants([v2, v3])
+}
 
-    let cfg = marrow.verify.Config.quick()
+priv fn cronjob_proof_config() -> marrow.verify.Config {
+    marrow.verify.Config.quick()
         .with_trials(10u64)
         .with_max_steps(8u64)
         .with_seed(0x0c0ffee0u64)
         // Include one full five-minute cycle, then check all five invariants at rest.
         .with_periodic_horizon(std.time.seconds(300))
         .with_invariants(marrow.verify.InvariantSuite.all())
+}
 
+test "AC-605: CronJobReconciler formally proves all 5 universal invariants under marrow.verify" {
     provide { marrow.verify.Runtime, CronJobReconciler } {
-        let verdict = marrow.verify.verify_model<CronJob>(spec, cfg)
+        let verdict = marrow.verify.verify_model<CronJob>(cronjob_proof_spec(), cronjob_proof_config())
         verdict.assert_proved()
-        assert verdict.is_proved()
-        assert verdict.counterexample().is_none()
+        assert verdict.used(marrow.kube.Resource.gvr<Job>(), .Create)
+    }
+}
+
+/// Every attempt to create a Job fails.
+priv layer BrokenJobCreation: marrow.kube.Api needs { marrow.kube.Api } {
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        if gvr != marrow.kube.Resource.gvr<Job>() { return marrow.kube.Api.create(gvr, ns, body)? }
+        fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(500, "Job creation is broken"))
+    }
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        marrow.kube.Api.get(gvr, ns, name)?
+    }
+    fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        marrow.kube.Api.list(gvr, ns, options)?
+    }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
+        marrow.kube.Api.update(gvr, ns, name, body)?
+    }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } {
+        marrow.kube.Api.patch(gvr, ns, name, patch_type, body)?
+    }
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } {
+        marrow.kube.Api.patch_status(gvr, ns, name, patch_type, body)?
+    }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
+        marrow.kube.Api.update_status(gvr, ns, name, body)?
+    }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { marrow.kube.Error } {
+        marrow.kube.Api.apply(gvr, ns, name, options, body)?
+    }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } {
+        marrow.kube.Api.delete(gvr, ns, name, options)?
+    }
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        marrow.kube.Api.watch(gvr, ns, options)?
+    }
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_next(id)? }
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_try_next(id)? }
+    fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
+}
+
+test "AC-605: the proof refutes a CronJobReconciler that cannot create Jobs" {
+    provide { marrow.verify.Runtime, BrokenJobCreation, CronJobReconciler } {
+        let mutant = marrow.verify.expect_violation<CronJob>(
+            "Job creation always fails",
+            .Convergence,
+            cronjob_proof_spec(),
+            cronjob_proof_config(),
+        )
+        assert mutant.caught
+    }
+}
+
+test "AC-605: a proof in which no Job was ever due fails" {
+    let suspended = CronJob.new("default", "demo", "*/5 * * * *")
+    suspended.spec.suspend = true
+    let spec = cronjob_proof_spec().with_spec_variants([])
+    spec.initial_json = std.json.encode(suspended)
+    provide { marrow.verify.Runtime, CronJobReconciler } {
+        let verdict = marrow.verify.verify_model<CronJob>(spec, cronjob_proof_config())
+        let .Unexercised { missing, .. } = verdict else { assert false; return }
+        assert missing.contains("create on jobs.batch")
+    }
+}
+
+test "the proof names a right that the role of the CronJob operator lacks" {
+    let rules = rbac_spec().rules
+    for i in 0..rules.len() {
+        if rules[i].resources == ["jobs"] { rules[i].verbs.retain { verb => verb != .Delete } }
+    }
+    provide { marrow.verify.Runtime, CronJobReconciler } {
+        let mutant = marrow.verify.expect_violation<CronJob>(
+            "role without delete on Jobs",
+            .DeclaredRole,
+            cronjob_proof_spec().with_role(rules),
+            cronjob_proof_config(),
+        )
+        assert mutant.verdict.render().contains("the declared role does not allow delete on jobs.batch")
     }
 }
 

@@ -108,7 +108,7 @@ priv fn render_api_types_blood(slug: str, api: ApiEntry) -> str {
 
     out.push("namespace ${slug}.reconciler\n\n")
     out.push("/// Desired state specification for `${kind}`.\n")
-    out.push("@derive(std.Eq, std.Show, std.Json)\n")
+    out.push("@derive(std.Eq, std.Show, std.Json, marrow.schema.TypeSchema)\n")
     out.push("pub struct ${kind}Spec {\n")
     out.push("    /// Desired replica count for this `${kind}`.\n")
     out.push("    pub replicas: u32 = 1,\n")
@@ -119,7 +119,7 @@ priv fn render_api_types_blood(slug: str, api: ApiEntry) -> str {
     out.push("}\n\n")
 
     out.push("/// Observed state status subresource for `${kind}`.\n")
-    out.push("@derive(std.Eq, std.Show, std.Json)\n")
+    out.push("@derive(std.Eq, std.Show, std.Json, marrow.schema.TypeSchema)\n")
     out.push("pub struct ${kind}Status {\n")
     out.push("    /// Last `.metadata.generation` observed by the reconciler.\n")
     out.push("    @std.Json(rename: \"observedGeneration\")\n")
@@ -302,6 +302,27 @@ priv fn render_api_verify_tests_blood(slug: str, api: ApiEntry) -> str {
     out.push("        .with_invariants(marrow.verify.InvariantSuite.all())\n")
     out.push("    provide { marrow.verify.Runtime, ${kind}Reconciler } {\n")
     out.push("        marrow.verify.verify_model<${kind}>(spec, cfg).assert_proved()\n")
+    out.push("    }\n")
+    out.push("}\n")
+
+    out
+}
+
+priv fn render_api_schema_tests_blood(slug: str, api: ApiEntry) -> str {
+    let kind = api.kind
+    let snake = camel_to_snake(kind)
+    let out: str = ""
+
+    out.push("namespace ${slug}.reconciler\n\n")
+    out.push("// The API server drops a field that the type has and the schema does not, without an error.\n\n")
+    out.push("test \"${snake}_spec_matches_its_schema\" {\n")
+    out.push("    marrow.schema.check_type<${kind}Spec>(${snake}_spec_schema()) catch {\n")
+    out.push("        err => std.test.fail_msg(\"$${err}\")\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out.push("test \"${snake}_status_matches_its_schema\" {\n")
+    out.push("    marrow.schema.check_type<${kind}Status>(${snake}_status_schema()) catch {\n")
+    out.push("        err => std.test.fail_msg(\"$${err}\")\n")
     out.push("    }\n")
     out.push("}\n")
 
@@ -554,6 +575,7 @@ priv fn scaffold_create_api(opts: CreateApiOptions) -> (ApiEntry, Vec<str>) need
     let written = write_scaffold_files([
         generated_file("${base}_types.blood", render_api_types_blood(slug, entry)),
         generated_file("${base}_reconciler.blood", render_api_reconciler_blood(slug, entry)),
+        generated_file("${base}_schema_tests.blood", render_api_schema_tests_blood(slug, entry)),
         generated_file("${base}_verify_tests.blood", render_api_verify_tests_blood(slug, entry)),
     ], updated_project_files(opts.dir, before, cfg)?, opts.force)?
 
