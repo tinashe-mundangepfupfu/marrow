@@ -237,7 +237,7 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
     let kubectl = "kubectl --context kind-${name} -n ${ns}"
     out.push("Generate `deploy/`, with a Kustomize directory and a Helm chart that run two replicas with leader election. An existing `deploy/` is never overwritten: move it aside to generate it again.\n\n")
     if has_webhooks {
-        out.push("The webhook server needs a certificate. The commands below create a self-signed one for a first try. If your cluster has cert-manager, use \"Webhooks with cert-manager\" at the end instead.\n\n")
+        out.push("The webhook server needs a certificate. The commands below create a self-signed one for a first try. With cert-manager, continue at \"Webhooks with cert-manager\" at the end instead.\n\n")
     }
     let certs = if has_webhooks { " --webhook-certs secret" } else { "" }
     out.push("```sh\n")
@@ -309,16 +309,33 @@ priv fn push_webhook_registration(mut out: str, name: str, kubectl: str) {
     out.push("kubectl --context kind-${name} apply -k deploy/registration\n")
 }
 
-/// Not run by `scripts/e2e-scaffold.sh`, which has no cert-manager.
+/// The release of cert-manager that `scripts/ci-tools.sh` pins and `scripts/e2e-scaffold.sh` tests.
+priv const CERT_MANAGER_URL: str = "https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml"
+
 priv fn push_webhook_cert_manager(mut out: str, name: str, kubectl: str) {
     out.push("\n## Webhooks with cert-manager\n\n")
-    out.push("cert-manager must run in the cluster before the first `kubectl` command. It creates and renews the certificate.\n\n")
+    out.push("cert-manager creates the certificate and renews it. These steps replace those above from \"Generate `deploy/`\" to the registration of the webhooks. If `deploy/` exists, move it aside.\n\n")
     out.push("```sh\n")
     out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --webhook-certs cert-manager\n")
+    out.push("```\n\n")
+    out.push("Create a cluster with cert-manager. In a cluster that already has it, you need only the image.\n\n")
+    out.push("```sh\n")
+    out.push("kind create cluster --name ${name} --wait 120s\n")
+    out.push("kind load docker-image ${name}:dev --name ${name}\n")
+    out.push("kubectl --context kind-${name} apply -f ${CERT_MANAGER_URL}\n")
+    out.push("kubectl --context kind-${name} -n cert-manager wait --for=condition=Available deployment --all --timeout=180s\n")
+    out.push("```\n\n")
+    out.push("Install the operator and wait for the certificate. If the first command reports that calling the webhook of cert-manager failed, run it again after a few seconds.\n\n")
+    out.push("```sh\n")
     out.push("kubectl --context kind-${name} apply -k deploy/config\n")
     out.push("${kubectl} wait --for=condition=Ready certificate/${name}-webhook --timeout=120s\n")
+    out.push("${kubectl} rollout status deployment/${name} --timeout=180s\n")
+    out.push("```\n\n")
+    out.push("Register the webhooks with the CA of that certificate.\n\n")
+    out.push("```sh\n")
     out.push("${kubectl} get secret ${name}-webhook-tls -o jsonpath='{.data.ca\\.crt}' | base64 -d | openssl x509 -out deploy/registration/ca.crt\n")
     push_webhook_registration(mut out, name, kubectl)
     out.push("```\n\n")
+    out.push("To remove the operator, first run `kubectl delete -k deploy/registration`.\n\n")
     out.push("For the Helm chart in `deploy/chart`, production certificates, upgrades and removal, see `docs/WEBHOOKS.md` in the Marrow checkout.\n")
 }

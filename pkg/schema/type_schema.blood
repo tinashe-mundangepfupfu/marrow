@@ -202,14 +202,17 @@ priv fn apply_note(node: std.json.Value, note: FieldNote) -> std.json.Value {
     if !note.alias.is_empty() { out = with_key(out, ALIAS_KEY, text_value(note.alias)) }
     if note.refined.is_empty() { return out }
     let kind = if out.get_view("type") is .Some(name) { name.as_str() ?? "" } else { "" }
+    if out.get_view("format") is .Some(format) && format.as_str() == .Some("float") { kind = "float" }
     if translate_rule(note.rule, kind) is .Some(bounds) {
         for i in 0..bounds.len() { out = tighten(out, bounds[i]) }
         return out
     }
     let hint = if note.rule.is_empty() {
         "Blood hides rules that call a method; for a length, write std.text.char_count(self) <= 63"
+    } else if kind == "float" {
+        "Marrow translates self compared with a whole number, and < or > only for f64, because an f32 is rounded"
     } else {
-        "Marrow translates self, or std.text.char_count(self), compared with a whole number, and && between them"
+        "Marrow translates self, or std.text.char_count(self), compared with a whole number up to 2^53, and && between them"
     }
     let rule = if note.rule.is_empty() { "" } else { " (${note.rule})" }
     out = with_key(out, PROBLEM_KEY, text_value("the rule of ${note.refined}${rule} cannot be written in a CRD by Marrow"))
@@ -230,7 +233,7 @@ priv fn tighten(node: std.json.Value, bound: Bound) -> std.json.Value {
 }
 
 /// Sets the default of every optional property to what `written` has for it. A field that is left
-/// out when it is empty is not in `written`, and gets no default.
+/// out when it is empty is not in `written`, and loses the default that Blood's deriver gave it.
 priv fn with_defaults(node: std.json.Value, written: std.json.Value) -> std.json.Value {
     let .Some(props) = node.get_view("properties") else { return node.clone() }
     let .Object { keys, values } = props else { return node.clone() }
@@ -245,7 +248,7 @@ priv fn with_defaults(node: std.json.Value, written: std.json.Value) -> std.json
                 continue
             }
         }
-        out.push(keys[i], values[i])
+        out.push(keys[i], without_key(values[i], "default"))
     }
     with_key(node, "properties", std.json.ObjectBuilder.finish(move out))
 }
@@ -348,7 +351,7 @@ pub fn json_node(text: str) -> std.json.Value {
 
 impl TypeSchema for bool { fn json_schema() -> std.json.Value { json_node(r#"{"type":"boolean"}"#) } }
 impl TypeSchema for str { fn json_schema() -> std.json.Value { json_node(r#"{"type":"string"}"#) } }
-impl TypeSchema for f32 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"number"}"#) } }
+impl TypeSchema for f32 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"number","format":"float"}"#) } }
 impl TypeSchema for f64 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"number"}"#) } }
 impl TypeSchema for u8 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","minimum":0,"maximum":255}"#) } }
 impl TypeSchema for u16 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","minimum":0,"maximum":65535}"#) } }

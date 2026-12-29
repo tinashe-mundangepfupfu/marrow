@@ -186,6 +186,23 @@ YAML
     then die "invalid CronJob accepted"; fi
     grep -q 'failedJobsHistoryLimit' "$tmp/invalid"
 
+    # The API server stores the defaults of the type, and accepts a status without times.
+    k create -f - <<YAML
+apiVersion: batch.example.io/v1
+kind: CronJob
+metadata: {name: sparse}
+spec: {schedule: "0 0 1 1 *"}
+YAML
+    k wait --for=condition=Ready "$crd/sparse" --timeout=60s
+    k get "$crd/sparse" -o json | python3 -I -c '
+import json, sys
+found = json.load(sys.stdin)
+wanted = {"schedule": "0 0 1 1 *", "concurrencyPolicy": "Allow", "suspend": False, "successfulJobsHistoryLimit": 3,
+          "failedJobsHistoryLimit": 1, "jobImage": "busybox:latest"}
+if found["spec"] != wanted: sys.exit("FAIL: defaults " + str(found["spec"]))
+if "lastScheduleTime" in found["status"]: sys.exit("FAIL: status " + str(found["status"]))'
+    k delete "$crd/sparse" --timeout=60s
+
     # Use the already loaded runtime image for the child too. No registry pull. Keep every Job, so
     # that check_ticks can count them.
     k create -f - <<YAML

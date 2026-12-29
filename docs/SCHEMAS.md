@@ -34,7 +34,7 @@ The type and every struct and enum in it need `std.Json` and `marrow.schema.Type
 | Names, types, nested objects, lists, maps | The fields and `@std.Json(rename, rename_all, flatten, transparent)` |
 | `enum` | An enum without data. If every variant has data, an object with exactly one property |
 | `description` | The doc comment of the field, otherwise that of its type |
-| `minimum`, `maximum`, `format` | The integer type and refinements. The format is `int32` if every allowed value fits |
+| `minimum`, `maximum`, `format` | The integer type and refinements. The format is `int32` if every allowed value fits, and `float` for an `f32` |
 | `minLength`, `maxLength` | Refinements of the text length |
 | `required` | A field without a default that is no `Option`. If the spec has one, the spec itself is required |
 | `nullable` | An `Option` without `omit_empty`, because it is written as `null` |
@@ -42,16 +42,17 @@ The type and every struct and enum in it need `std.Json` and `marrow.schema.Type
 
 ## Refinements
 
-The CRD and the operator refuse the same values, because both rules come from the type.
+The CRD and the operator refuse the same values, because both rules come from the type. The API server is stricter in two places: it refuses a `u64` above 9223372036854775807, and it compares an `f32` before the operator rounds it.
 
 | Rule | In the CRD |
 |---|---|
 | `self >= 1`, `self > 0`, `self <= 50`, `self < 51`, `self == 7`, also with the number first | `minimum`, `maximum` |
-| The same on `f32` and `f64` with whole numbers, for example `self > 0.0` | `minimum`, `maximum`, with `exclusiveMinimum` for `>` |
+| The same on `f64` with whole numbers, for example `self > 0.0` | `minimum`, `maximum`, with `exclusiveMinimum` for `>` |
+| `>=`, `<=` and `==` on `f32` with whole numbers | `minimum`, `maximum` |
 | `std.text.char_count(self) <= 63` | `maxLength`, `minLength` |
 | Several of these joined with `&&` | All of them |
 
-Everything else is an error: `\|\|`, `!=`, `!`, `%`, calculations, fractions such as `0.5`, named constants such as `self <= MAX` (Blood shows the name, not the value), and functions of your own. Blood hides a rule that calls a method, such as `self.len() <= 63` or `self.starts_with("a")`. `len` would also be wrong: it counts bytes, and Kubernetes counts characters.
+Everything else is an error: whole numbers beyond 2^53, which the API server would round, `\|\|`, `!=`, `!`, `%`, calculations, fractions such as `0.5`, named constants such as `self <= MAX` (Blood shows the name, not the value), and functions of your own. Blood hides a rule that calls a method, such as `self.len() <= 63` or `self.starts_with("a")`. `len` would also be wrong: it counts bytes, and Kubernetes counts characters.
 
 For such a rule, say the same thing yourself and confirm it. Marrow cannot check that the two agree.
 
@@ -80,6 +81,8 @@ A default of the type goes into the CRD if the type would write it into JSON. Th
 - `.at("replicas") { move f => f.without_defaults() }` keeps a default out. The operator still uses it, and a new version of the operator can change it for all objects that do not set the field.
 - `.require("image")` makes a field required although the type has a default.
 - Use `Schema.of<WebStatus>().without_defaults()` for a status. Only the operator writes it.
+
+A field with `.immutable()` should have no default. Otherwise an object that does not set the field stores the default, and nobody can set it later. For an empty text, use `@std.Json(omit_empty)`.
 
 A default that breaks a rule of its own field is an error, because the API server refuses such a CRD.
 
@@ -121,4 +124,13 @@ A CRD with one `PodTemplateSpec` has about 65 kB. `marrow gen manifests` tells y
 
 ## What Marrow does not check
 
-Marrow applies the rules of the API server for structural schemas. It does not compile CEL rules or patterns, and does not estimate the cost of a CEL rule. The API server refuses an expensive one; set `max_len`, `max_items` and `max_properties` on what the rule reads. A default is not compared with a pattern or a CEL rule.
+Marrow applies the rules of the API server for structural schemas. The rest you see when you apply the CRD. `kubectl apply --dry-run=server` shows it without changing anything.
+
+- **The cost of a CEL rule.** The API server estimates it from the largest value that the schema allows, and refuses the CRD with `estimated rule cost exceeds budget`. A simple rule on one text passes, also without a length limit. A rule that compares or searches text in a list or map without limits does not, nor does one with a loop in a loop. Set `max_len`, `max_items` and `max_properties` on everything that the rule reads:
+
+  ```blood
+  .at("hosts[]") { move f => f.max_len(253) }
+  .at("hosts") { move f => f.max_items(20).cel("self.all(x, self.exists_one(y, y == x))", "no duplicates") }
+  ```
+- **CEL rules and patterns** are not compiled. Patterns are Go regular expressions, which have no lookahead.
+- **A default** is not compared with a pattern or a CEL rule. The API server refuses the CRD if the default breaks the pattern.

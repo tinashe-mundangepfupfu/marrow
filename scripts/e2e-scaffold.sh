@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Follow the README of a freshly generated project, from `marrow init` to a running operator, in a
 # disposable kind cluster. The commands come from the README itself, so a broken README fails here.
-# Then add webhooks and follow the README again in a second cluster, with a certificate in a Secret.
-# Last, install the same project with its Helm chart in another namespace. cert-manager is not tested.
+# In the same cluster, compare CRDs made from Blood types with what an operator decodes.
+# Then add webhooks and follow the README again in a second cluster, with a certificate in a Secret,
+# and install the same project with its Helm chart in another namespace.
+# Last, do both with cert-manager in a third cluster, and renew the certificates during writes.
 #   scripts/e2e-scaffold.sh [marrow CLI]   (default: build one; 5 to 10 minutes)
+# CERT_MANAGER is the cert-manager.yaml that ci-tools.sh pins (default: fetch it).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MARROW=$PWD
@@ -28,6 +31,7 @@ cleanup() {
             k logs -l "app.kubernetes.io/name=$name" --prefix --tail=60 || true
             k logs -l "app.kubernetes.io/name=$name-webhook" --prefix --tail=60 || true
             k get validatingwebhookconfigurations,mutatingwebhookconfigurations || true
+            k get certificates.cert-manager.io,pods --all-namespaces || true
             k get events --sort-by=.metadata.creationTimestamp | tail -20 || true
         fi
         kind delete cluster --name "$name" --kubeconfig "$KUBECONFIG" || rc=1
@@ -43,18 +47,30 @@ trap 'exit 143' TERM
 mkdir "$tmp/bin"
 if (( $# == 1 )); then cp "$1" "$tmp/bin/marrow"; else blood build marrow.cli.main -o "$tmp/bin/marrow"; fi
 export PATH="$tmp/bin:$PATH"
+if [[ -z ${CERT_MANAGER:-} ]]; then
+    RUNNER_TEMP="$tmp" GITHUB_PATH=/dev/null GITHUB_ENV="$tmp/env" scripts/ci-tools.sh cert-manager
+    CERT_MANAGER=$(sed -n 's/^CERT_MANAGER=//p' "$tmp/env")
+fi
+cert_manager_url=$(grep -o 'https://[^"]*/cert-manager.yaml' scripts/ci-tools.sh)
 
-# Run the one shell block of the project's README that contains $1, exactly as written.
+# Run the one shell block of the project's README that contains $1, exactly as written. $section is
+# "main" or the part about cert-manager. The file that ci-tools.sh checked stands for its URL.
 steps=0
+section=main
 readme() {
     echo "== [${SECONDS}s] README: $1"
-    python3 - "$project/README.md" "$1" > "$tmp/step.sh" <<'PY'
+    python3 - "$project/README.md" "$1" "$section" "$cert_manager_url" "$CERT_MANAGER" > "$tmp/step.sh" <<'PY'
 import re, sys
-text = open(sys.argv[1]).read().split("\n## Webhooks with cert-manager\n")[0]
-found = [block for block in re.findall(r"^```sh\n(.*?)^```$", text, re.M | re.S) if sys.argv[2] in block]
+path, wanted, section, url, local = sys.argv[1:]
+main, _, cert_manager = open(path).read().partition("\n## Webhooks with cert-manager\n")
+text = main if section == "main" else cert_manager
+found = [block for block in re.findall(r"^```sh\n(.*?)^```$", text, re.M | re.S) if wanted in block]
 if len(found) != 1:
-    raise SystemExit(f"expected one README block with {sys.argv[2]!r}, found {len(found)}")
-print(found[0], end="")
+    raise SystemExit(f"expected one README block with {wanted!r}, found {len(found)}")
+block = found[0].replace(url, local)
+if "https://" in block:
+    raise SystemExit("the README names another cert-manager than ci-tools.sh")
+print(block, end="")
 PY
     (cd "$project" && perl -e 'alarm shift; exec @ARGV' 600 bash -euo pipefail "$tmp/step.sh")
     steps=$((steps + 1))
@@ -134,6 +150,10 @@ k delete configmap/first-widget
 eventually 30 message_is first 'hello from the spec'
 k patch "$crd/first" --type merge -p '{"spec":{"message":"a new message"}}'
 eventually 30 message_is first 'a new message'
+
+check 'CRDs made from Blood types, also that of this project'
+(cd "$MARROW" && blood build marrow.e2e.schemas.main -o "$tmp/schemas")
+python3 "$MARROW/scripts/e2e-schemas/check.py" "kind-$name" "$tmp/schemas"
 
 check 'one leader, and reconciles are counted'
 eventually 30 one_leader
@@ -228,15 +248,28 @@ if k apply -f "$project/deploy/registration/validating.yaml"; then
 fi
 [[ -z "$(configurations)" ]]
 
+# Submit Widgets without a pause until stop_writes, which fails when the API server refused one.
+start_writes() { # namespace
+    rm -f "$tmp/stop" "$tmp/written" "$tmp/blocked"
+    (while [[ -d "$tmp" && ! -e "$tmp/stop" ]]; do
+        if answer=$(try_widget hello "${1:-$ns}"); then echo >> "$tmp/written"; else echo "$answer" >> "$tmp/blocked"; fi
+    done) &
+    writer=$!
+}
+stop_writes() {
+    sleep 3
+    touch "$tmp/stop"
+    wait "$writer"
+    [[ ! -e "$tmp/blocked" ]] || { sort "$tmp/blocked" | uniq -c >&2; echo 'writes failed' >&2; exit 1; }
+    echo "$(wc -l < "$tmp/written" | tr -d ' ') writes, none failed"
+}
+
 check 'registering blocks no write'
-(while [[ -d "$tmp" && ! -e "$tmp/registered" ]]; do try_widget hello >/dev/null || echo failed >> "$tmp/blocked"; done) &
-writer=$!
+start_writes
 readme 'apply -k deploy/registration'
 eventually 30 defaulted
 eventually 30 rejected
-touch "$tmp/registered"
-wait "$writer"
-[[ ! -e "$tmp/blocked" ]] || { echo "$(wc -l < "$tmp/blocked") writes failed while registering" >&2; exit 1; }
+stop_writes
 
 check 'reject and default stored objects, and leave other namespaces alone'
 if answer=$(widget bad forbidden 2>&1); then echo 'accepted a forbidden Widget' >&2; exit 1; fi
@@ -264,13 +297,13 @@ k delete deployment "$name" "$name-webhook"
 check 'the Helm chart in another namespace'
 hns="$name-helm"
 kubectl --context "kind-$name" create namespace "$hns"
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$name-webhook" \
-    -addext "subjectAltName=DNS:$name-webhook.$hns.svc" -keyout "$tmp/helm.key" -out "$tmp/helm.crt" 2>/dev/null
-k --namespace "$hns" create secret tls "$name-webhook-tls" --cert="$tmp/helm.crt" --key="$tmp/helm.key"
 chart() {
     helm upgrade --install "$name" "$project/deploy/chart" --kube-context "kind-$name" --namespace "$hns" \
         --skip-crds --wait --timeout 3m "$@"
 }
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$name-webhook" \
+    -addext "subjectAltName=DNS:$name-webhook.$hns.svc" -keyout "$tmp/helm.key" -out "$tmp/helm.crt" 2>/dev/null
+k --namespace "$hns" create secret tls "$name-webhook-tls" --cert="$tmp/helm.crt" --key="$tmp/helm.key"
 registered=(--set webhook.register=true --set-string "webhook.caBundle=$(base64 < "$tmp/helm.crt" | tr -d '\n')")
 if answer=$(chart "${registered[@]}" 2>&1); then echo 'registered before the server was ready' >&2; exit 1; fi
 grep 'is ready, so registering the webhooks would block writes' <<< "$answer"
@@ -279,8 +312,97 @@ chart --set webhook.register=false
 chart "${registered[@]}"
 eventually 30 defaulted "$hns"
 eventually 30 rejected "$hns"
-helm uninstall "$name" --kube-context "kind-$name" --namespace "$hns" --wait --timeout 2m
-[[ -z "$(configurations)" ]]
-[[ "$(try_widget forbidden "$hns")" == forbidden ]]
+remove_chart() {
+    helm uninstall "$name" --kube-context "kind-$name" --namespace "$hns" --wait --timeout 2m
+    [[ -z "$(configurations)" ]]
+    [[ "$(try_widget forbidden "$hns")" == forbidden ]]
+}
+remove_chart
+kind delete cluster --name "$name" --kubeconfig "$KUBECONFIG"
+
+section=cert-manager
+steps=0
+mv "$project/deploy" "$project/deploy-with-secret"
+readme 'scaffold-deployment.py'
+readme 'kind create cluster'
+# The README says to try again. Here, wait until cert-manager answers, so that it is run once.
+cert_manager_answers() {
+    k --namespace default create --dry-run=server -f - >/dev/null 2>&1 <<'YAML'
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: trial}
+spec: {selfSigned: {}}
+YAML
+}
+eventually 60 cert_manager_answers
+readme 'apply -k deploy/config'
+
+check 'cert-manager: registering blocks no write'
+[[ "$(try_widget forbidden)" == forbidden ]]
+start_writes
+readme 'apply -k deploy/registration'
+eventually 30 defaulted
+eventually 30 rejected
+stop_writes
+total=$(sed '1,/^## Webhooks with cert-manager$/d' "$project/README.md" | grep -c '^```sh$')
+(( steps == total )) || { echo "ran $steps of the $total README blocks about cert-manager" >&2; exit 1; }
+if answer=$(widget bad forbidden 2>&1); then echo 'accepted a forbidden Widget' >&2; exit 1; fi
+widget greeting ''
+[[ "$(k get "$crd/greeting" -o jsonpath='{.spec.message}')" == 'Hello from greeting' ]]
+k wait --for=condition=Ready "$crd/greeting" --timeout=60s
+
+check 'cert-manager: renew the serving certificate during writes'
+# What `cmctl renew` does. Arguments: certificate, namespace.
+renew() {
+    local before
+    before=$(k --namespace "$2" get secret "$(secret_of "$1")" -o jsonpath='{.data.tls\.crt}')
+    k --namespace "$2" patch certificate "$1" --subresource=status --type=json -p "[{\"op\":\"add\",
+        \"path\":\"/status/conditions/-\", \"value\":{\"type\":\"Issuing\",\"status\":\"True\",\"reason\":\"ManuallyTriggered\",
+        \"message\":\"e2e\",\"lastTransitionTime\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}]"
+    eventually 60 renewed "$1" "$2" "$before"
+}
+secret_of() { if [[ "$1" == *-ca ]]; then echo "$1"; else echo "$1-tls"; fi; }
+renewed() { [[ "$(k --namespace "$2" get secret "$(secret_of "$1")" -o jsonpath='{.data.tls\.crt}')" != "$3" ]]; }
+every_server_reloaded() {
+    local pod
+    for pod in $(k get pods -l "app.kubernetes.io/name=$name-webhook" -o name); do
+        k logs "$pod" | grep 'certificate reloaded' >/dev/null || return 1
+    done
+}
+start_writes
+renew "$name-webhook" "$ns"
+# The kubelet needs up to a minute or two to update the mounted Secret.
+eventually 240 every_server_reloaded
+stop_writes
+rejected
+
+check 'cert-manager: uninstall'
+k delete "$crd/greeting" --timeout=60s
+kubectl --context "kind-$name" delete -k "$project/deploy/registration"
+eventually 30 writes_pass
+kubectl --context "kind-$name" delete -k "$project/deploy/config" --timeout=120s
+
+check 'cert-manager: the Helm chart, also after a new CA'
+kubectl --context "kind-$name" apply -f "$project/deploy/config/$crd.yaml"
+kubectl --context "kind-$name" wait --for=condition=Established "crd/$crd" --timeout=60s
+kubectl --context "kind-$name" create namespace "$hns"
+chart --set webhook.register=false
+helm_ca() { k --namespace "$hns" get secret "$name-webhook-tls" -o jsonpath='{.data.ca\.crt}'; }
+registered=(--set webhook.register=true --set-string "webhook.caBundle=$(helm_ca)")
+start_writes "$hns"
+chart "${registered[@]}"
+eventually 30 defaulted "$hns"
+eventually 30 rejected "$hns"
+renew "$name-webhook-ca" "$hns"
+renew "$name-webhook" "$hns"
+trusts_both() {
+    [[ "$(k get "validatingwebhookconfiguration/$name-validating-webhook-configuration-$hns" \
+        -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d | grep -c 'BEGIN CERTIFICATE')" == 2 ]]
+}
+eventually 60 trusts_both
+chart "${registered[@]}"
+trusts_both
+stop_writes
+remove_chart
 
 echo "PASS: the generated README leads to a running operator with webhooks (${SECONDS}s)"

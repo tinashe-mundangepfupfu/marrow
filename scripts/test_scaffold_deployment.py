@@ -281,6 +281,8 @@ def check_server(objects, ns, certs):
         assert kind in CONFIGURATIONS | {"Namespace"} or objects[kind, name]["metadata"]["namespace"] == ns, name
 
     assert webhook["replicas"] == 2 and objects["PodDisruptionBudget", HOOK]["spec"]["minAvailable"] == 1
+    # Whoever waits for the rollout also waits until the control plane can reach the new Pods.
+    assert webhook["minReadySeconds"] == 5
     assert container["image"] == manager["template"]["spec"]["containers"][0]["image"] == IMAGE
     ports = {port["name"]: port["containerPort"] for port in container["ports"]}
     assert ports == {"https": 9443, "health": 8081}
@@ -515,6 +517,16 @@ def check_first_registration(chart, scratch):
             FakeApi.objects[f"/apis/admissionregistration.k8s.io/v1/{kind.lower()}s/{name}"] = {
                 "apiVersion": "admissionregistration.k8s.io/v1", "kind": kind, "metadata": owned(name)}
         run(*register, env=env)
+        # cert-manager added its next CA. Helm would fail if the chart asked for another value.
+        given, live = CA_VALUE[1].split("=", 1)[1], base64.b64encode(CA + CA).decode()
+        registered = [item for path, item in FakeApi.objects.items() if "/admissionregistration" in path]
+        for injected in (False, True):
+            for item in registered:
+                item["webhooks"] = [{"clientConfig": {"caBundle": live}}]
+                if injected:
+                    item["metadata"]["annotations"]["cert-manager.io/inject-ca-from"] = f"team-a/{HOOK}"
+            found = set(re.findall(r'caBundle: "(.+)"', run(*register, env=env)))
+            assert found == {live if injected else given}, found
     finally:
         server.shutdown()
 
@@ -528,6 +540,9 @@ def check_webhook_readme(project):
     for required in (f"rollout status deployment/{HOOK} ", "apply -k deploy/registration\n",
                      "--webhook-certs secret\n", "--webhook-certs cert-manager\n"):
         assert required in readme, required
+    urls = re.findall(r"https://\S+/cert-manager\.yaml", readme)
+    pinned = re.findall(r"https://\S+/cert-manager\.yaml", (ROOT / "scripts/ci-tools.sh").read_text())
+    assert len(urls) == 1 and urls == pinned, (urls, pinned)
     for block in re.findall(r"^```sh\n(.*?)^```$", readme, re.M | re.S):
         if "deploy/registration\n" in block:
             assert block.index(f"rollout status deployment/{HOOK}") < block.index("apply -k deploy/registration")

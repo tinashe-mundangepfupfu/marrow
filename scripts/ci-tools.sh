@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Install pinned tools on a disposable Linux runner (AMD64 or ARM64) and add them to the PATH of later steps.
-#   scripts/ci-tools.sh blood|kind|helm|cosign ...
+#   scripts/ci-tools.sh blood|kind|helm|cosign|cert-manager ...
 # The only place with these versions and digests, except the Dockerfile, which pins Blood itself.
 # The digests are the ones that each project publishes with its release: AMD64 first, then ARM64.
 set -euo pipefail
 case $(uname -m) in
     x86_64) arch=amd64 blood_arch=x86_64 ;;
-    aarch64) arch=arm64 blood_arch=arm64 ;;
+    aarch64|arm64) arch=arm64 blood_arch=arm64 ;;
     *) echo "no pinned tools for $(uname -m)" >&2; exit 1 ;;
 esac
 tools=$(mktemp -d "$RUNNER_TEMP/tools.XXXXXXXX")
@@ -38,6 +38,12 @@ for tool in "$@"; do
                 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe \
                 c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977
             chmod +x "$tools/cosign" ;;
+        cert-manager)
+            # One file for every architecture. It names its images by version, without a digest.
+            digest=31988d40b809e2a07393c3fbcb954601bc262fb50e2c6bfb394f8acf57a348fd
+            fetch cert-manager.yaml "https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml" \
+                "$digest" "$digest"
+            echo "CERT_MANAGER=$tools/cert-manager.yaml" >> "$GITHUB_ENV" ;;
         *) echo "unknown tool $tool" >&2; exit 2 ;;
     esac
 done
