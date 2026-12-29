@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
-IMG ?= ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.3.0
+IMG ?= ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.4.0
 CONTEXT ?=
 NAMESPACE ?= marrow-system
 MANAGER ?= bin/manager

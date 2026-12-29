@@ -15,7 +15,7 @@ Marrow lets you run the same reconciler against an in-memory Kubernetes API and 
 
 ## What works and what is not ready
 
-This list is about the main branch. **The published v0.3.0 has none of the reliability work**: no leader election in its manifests, no webhook HTTPS and no recovery from many API errors. To try the current state, [build it locally](#deploy-to-kind).
+This list is about v0.4.0 ([release notes](docs/releases/v0.4.0.md)). v0.3.0 has none of the reliability work.
 
 Works, and is tested on disposable kind clusters:
 
@@ -36,7 +36,7 @@ Breaking change since v0.3.0: the manifests run two replicas with leader electio
 
 ## Install the CronJob operator
 
-[Marrow v0.3.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.3.0) runs on **Linux AMD64** nodes. It lacks the changes [listed above](#what-works-and-what-is-not-ready). You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
+[Marrow v0.4.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.0) is a pre-release for **Linux AMD64** nodes. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
 
 Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
 
@@ -45,7 +45,7 @@ Check your target with `kubectl config current-context`, then choose **one** met
 ```sh
 helm upgrade --install marrow-cronjob \
   oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --namespace marrow-system --create-namespace \
   --wait --timeout 3m
 ```
@@ -53,7 +53,7 @@ helm upgrade --install marrow-cronjob \
 ### kubectl
 
 ```sh
-kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.3.0/install.yaml
+kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.4.0/install.yaml
 ```
 
 ### Verify the installation
@@ -62,7 +62,7 @@ kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/downl
 kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
 ```
 
-[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.3.0/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
+[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.4.0/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
 
 ## Quickstart
 

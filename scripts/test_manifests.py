@@ -73,6 +73,26 @@ class Manager(unittest.TestCase):
         self.assertNotIn("512Mi", pod)
 
 
+class Version(unittest.TestCase):
+    def test_one_version_everywhere(self):
+        source = (ROOT / "pkg/core/lib.blood").read_text()
+        version = re.search(r'version\(\) -> str \{ "([^"]+)" \}', source).group(1)
+        for name, expected in (
+                ("pkg/cron/lib.blood", f'"{version}"'),
+                ("charts/marrow-cronjob/Chart.yaml", f'\nversion: {version}\nappVersion: "{version}"\n'),
+                ("config/base/deployment.yaml", f"/marrow-cronjob:{version}\n"),
+                ("config/webhook/deployment.yaml", f"/marrow-cronjob:{version}\n"),
+                ("config/gitops/argocd.yaml", f'targetRevision: "{version}"'),
+                ("config/gitops/flux.yaml", f'tag: "{version}"'),
+                ("Makefile", f"/marrow-cronjob:{version}\n"),
+                ("scripts/e2e-kind.sh", f"/marrow-cronjob:{version}}}"),
+                ("README.md", f"  --version {version} "),
+                ("docs/DEPLOYMENT.md", f"  --version {version} "),
+                (f"docs/releases/v{version}.md", f"  --version {version} ")):
+            with self.subTest(name=name):
+                self.assertIn(expected, (ROOT / name).read_text())
+
+
 class Webhook(unittest.TestCase):
     NAME = "marrow-cronjob-webhook"
 

@@ -86,19 +86,17 @@ Admission webhooks are optional and off by default. They run as a separate Deplo
 
 ## Release and GitOps
 
-The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main and passing CI. Follow the [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. The CI job needs package write permission, a signing OIDC token and release write permission only for publication.
+The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main, signed by GitHub, and passing CI. The tag itself may be unsigned. Follow the [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. The CI job needs package write permission, a signing OIDC token and release write permission only for publication.
 
-The workflow pushes a Linux AMD64 image with provenance and SBOM by digest only, signs it, pulls it back and runs all kind scenarios with it. Only when they pass does it tag the image version, push and sign the OCI Helm chart and stage a draft marked as a pre-release. After a failed run the registry holds an untagged image and no new version. ARM64 is only for local builds. Before announcing it, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
+The workflow pushes a Linux AMD64 image with provenance and SBOM by digest only, signs it, pulls it back and runs all kind scenarios with it. Only when they pass does it tag the image version, push and sign the OCI Helm chart and stage a draft marked as a pre-release. When the tests fail, the registry holds an untagged image and no new version. A failed run can be repeated from the Actions page as long as main has not moved and no draft exists. Delete an unpublished draft before you repeat it. ARM64 is only for local builds. Before announcing it, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/heads/main \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.4.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
 sha256sum -c SHA256SUMS
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.3.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
+  --version 0.4.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
 ```
-
-This is the identity that signed v0.3.0. Later releases are signed from their tag, so use `release.yml@refs/tags/vX.Y.Z` for them.
 
 Choose one deployment owner. [Flux](../config/gitops/flux.yaml) uses an OCIRepository and HelmRelease. [Argo CD](../config/gitops/argocd.yaml) requires the GHCR chart repository configured for Helm OCI, an existing CRD installed separately with `make install`, and a manual sync. Both examples pin the chart version. Review CRD changes separately on upgrade.

@@ -7,7 +7,7 @@
 # Each scenario uses its own cluster, so they can run in parallel.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export IMG=${IMG:-ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.3.0}
+export IMG=${IMG:-ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.4.0}
 case ${1:-all} in
     all) for part in installer helm webhook; do scripts/e2e-kind.sh "$part"; done; exit ;;
     installer|helm|webhook) scenario=$1 ;;
@@ -494,6 +494,8 @@ installer)
     k apply -f dist/install.yaml
     k apply -f dist/install.yaml
     check_installed
+    # The optional webhook manifests share this image. The webhook scenario runs them through Helm.
+    k apply --dry-run=server -f dist/webhook.yaml
     check_recovery
     check_scheduling
     start_ha_checks
