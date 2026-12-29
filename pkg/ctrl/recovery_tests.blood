@@ -406,3 +406,41 @@ test "A manager keeps working when a Lease reply is lost" {
         }
     }
 }
+
+test "Attaching a finalizer clears the failures counted before it" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = marrow.kube.MemoryCluster.new().with_resource(
+            marrow.kube.Resource.gvr<TestWidget>(),
+            marrow.kube.ResourceOptions.namespaced_with_status(),
+        )
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "app", "v1", 1))?
+        let events = MemoryEvents.new()
+        defer MemoryEvents.close(move events)
+        let state = widget_handler_state_new(.Some("demo.marrow.io/finalizer"), false, false)
+        defer widget_handler_state_close(move state)
+        let cfg = ControllerConfig.new("finalizer").with_queue_config(RateLimiterConfig.fast_for_tests())
+        let ctrl = Controller.new<TestWidget>(cfg)
+        defer Controller.close(move ctrl)
+        let queue = ctrl.queue()
+        defer WorkQueue.close(move queue)
+        let key = marrow.core.NamespacedName.new("default", "app")
+        ctrl.enqueue(key)
+        provide {
+            std.sys.Clock.Test,
+            marrow.kube.Api.Memory(cluster),
+            marrow.kube.Api.Faults(marrow.kube.FaultPlan.new().on_op(.Patch, 1, .Conflict409)),
+            EventRecorder.Memory(events),
+            WidgetReconcileHandler(state),
+        } {
+            assert (try ctrl.step_once()).is_err()
+            assert queue.num_requeues(key) == 1
+            std.sys.Clock.TestControl.advance(std.time.seconds(1))
+            let report = ctrl.step_once()?
+            assert report is .Some(r) && r.action == .FinalizerAdded
+            assert queue.num_requeues(key) == 0
+            assert queue.ready_len() == 1
+        }
+    }
+}
