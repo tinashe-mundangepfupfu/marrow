@@ -1,0 +1,77 @@
+namespace marrow.webhook.http
+
+priv fn echo_ok(_body: str) -> Result<str, marrow.webhook.Error> { .Ok("{}") }
+
+priv fn echo_router() -> Router {
+    let r = Router.new()
+    r.add_route("/echo", echo_ok)
+    r
+}
+
+/// Sends `raw` to loopback `port` and returns everything the server answers.
+priv fn exchange(port: u16, raw: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(raw))?
+    std.sys.Net.shutdown_write(fd)?
+    let out = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut out)? > 0u64 {}
+    out.to_str()?
+}
+
+priv fn post(body_bytes: u64) -> str {
+    let body = "x".repeat(body_bytes)
+    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body_bytes}\r\nConnection: close\r\n\r\n${body}"
+}
+
+test "serve_webhooks refuses a configured certificate instead of serving it as plain HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let src = std.tasks.CancelSource.new()
+        defer src.close()
+        // Cancelled up front, so a server that wrongly starts returns .Ok at once.
+        src.cancel()
+        let config = ServerConfig.new("127.0.0.1:0").with_tls_files("/certs/tls.crt", "/certs/tls.key")
+        let refused = try serve_webhooks(config, echo_router(), src.token())
+        let .Err(err) = refused else { assert false; return }
+        assert std.text.show(err).contains("marrow.webhook.tls")
+        // The same address without certificate files still serves plain HTTP for local tests.
+        serve_webhooks(ServerConfig.new("127.0.0.1:0"), echo_router(), src.token())?
+    }
+}
+
+test "serve_webhooks_on enforces max_body_bytes and returns once stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = ServerConfig.default().with_max_body_bytes(1_000u64)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let answers = scope {
+            let client = fork {
+                let at_limit = exchange(port, post(1_000u64)) ?? "failed"
+                let over_limit = exchange(port, post(1_001u64)) ?? "failed"
+                stop.store(true, std.sync.Ordering.SeqCst)
+                (move at_limit, move over_limit)
+            }
+            let served = try serve_webhooks_on(listener, config, echo_router(), stop)
+            let got = client.join_ok()
+            assert served.is_ok()
+            move got
+        }
+        assert answers.0.starts_with("HTTP/1.1 200")
+        assert answers.1.starts_with("HTTP/1.1 413")
+    }
+}
+
+test "max_body_bytes defaults to 16 MiB and must be between 1 byte and 1 GiB" {
+    assert ServerConfig.default().max_body_bytes == 16_777_216u64
+    assert ServerConfig.new("127.0.0.1:9443").max_body_bytes == 16_777_216u64
+    assert (try ServerConfig.default().with_max_body_bytes(0u64).socket_addr()).is_err()
+    assert (try ServerConfig.default().with_max_body_bytes(1_073_741_825u64).socket_addr()).is_err()
+    let (ip, port) = ServerConfig.new("127.0.0.1:9443").with_max_body_bytes(1u64).socket_addr()?
+    assert ip == 0x7f00_0001u32
+    assert port == 9443u16
+}

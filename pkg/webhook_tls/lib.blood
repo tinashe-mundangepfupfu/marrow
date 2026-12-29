@@ -1,0 +1,24 @@
+namespace marrow.webhook.tls
+
+/// HTTPS server for admission and conversion webhooks, with certificates that rotate without a
+/// restart. A service, so another TLS implementation can replace `OpenSsl` later.
+pub shareable service Server {
+    /// Serves `router` over HTTPS on `config.bind_addr` until `cancel` fires, then stops accepting
+    /// and gives requests in flight up to 5 s to finish.
+    ///
+    /// `config` must name a certificate and key (`ServerConfig.with_tls_files`). Startup fails when
+    /// they are missing, malformed, mismatched, expired or not yet valid. Afterwards the files are
+    /// re-read every 10 s, and a pair that is not usable leaves the current one in service.
+    fn serve(
+        config: marrow.webhook.http.ServerConfig,
+        router: marrow.webhook.http.Router,
+        cancel: std.tasks.CancelToken,
+    ) fails { marrow.webhook.Error };
+}
+
+/// `Server` backed by the system's OpenSSL 3. Links on Linux only, so keep it out of binaries that
+/// must also build elsewhere. Reload results are written to `std.Log`.
+pub layer OpenSsl = { Native, OpenSslServer }
+
+/// Returns the Marrow webhook HTTPS server package version.
+pub fn version() -> str { marrow.webhook.version() }

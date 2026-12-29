@@ -1,5 +1,5 @@
 Workspace {
-    members: ["pkg/core", "pkg/schema", "pkg/cron", "pkg/kube", "pkg/kube_http", "pkg/kube_ffitls", "pkg/ctrl", "pkg/ctrl_http", "pkg/verify", "pkg/webhook", "pkg/webhook_http", "cmd/marrow", "examples/cronjob", "examples/cronjob_manager"]
+    members: ["pkg/core", "pkg/schema", "pkg/cron", "pkg/kube", "pkg/kube_http", "pkg/kube_ffitls", "pkg/ctrl", "pkg/ctrl_http", "pkg/verify", "pkg/webhook", "pkg/webhook_http", "pkg/webhook_tls", "cmd/marrow", "examples/cronjob", "examples/cronjob_manager", "examples/cronjob_webhook"]
     toolchain: "0.0.26"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
