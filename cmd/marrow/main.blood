@@ -17,6 +17,8 @@ priv enum CreateCommand {
         scope: str = "namespaced",
         /// Target workspace directory.
         dir: str = ".",
+        /// Overwrite existing files instead of refusing.
+        force: bool = false,
     },
     /// Scaffold admission webhooks and tests for an API.
     Webhook {
@@ -32,6 +34,8 @@ priv enum CreateCommand {
         validating: bool = false,
         /// Target workspace directory.
         dir: str = ".",
+        /// Overwrite existing files instead of refusing.
+        force: bool = false,
     },
 }
 
@@ -49,6 +53,8 @@ priv enum Command {
         dir: str = ".",
         /// Blood toolchain version pinned in workspace.blood.
         toolchain: str = DEFAULT_TOOLCHAIN,
+        /// Overwrite existing files (keeps README.md and the APIs and webhooks in marrow.json).
+        force: bool = false,
     },
     /// Scaffold new APIs or admission webhooks.
     Create(CreateCommand),
@@ -74,7 +80,7 @@ priv enum Command {
         engine: str = "vm",
         /// Pass --release to `blood test` (supported only with --engine native).
         release: bool = false,
-        /// Optional package or path target forwarded to `blood test` (for example 'examples/cronjob').
+        /// Package or path forwarded to `blood test` (default: pkg/reconciler in an operator project, else everything).
         target: Option<str> = .None,
         /// Deterministic PRNG seed passed to `blood test --seed`.
         seed: Option<u64> = .None,
@@ -145,7 +151,7 @@ priv fn handle_create_api(opts: CreateApiOptions) -> u8 needs { std.sys.Fs, std.
     for i in 0..files.len() {
         write_line("  wrote ${files[i]}")
     }
-    write_line("Next: run 'marrow gen manifests' and 'marrow verify'")
+    write_line("Next: vendor the Marrow packages and run 'blood pkg lock' (see README.md), then 'marrow gen manifests' and 'marrow verify'")
     0
 }
 
@@ -178,7 +184,7 @@ priv fn handle_gen(
     dir: str,
     out_dir: str,
     check_only: bool,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let gen_kind = resolve_gen_kind(target, kind_opt) catch {
         err => {
             std.sys.Stdio.eprintln(render_cli_error(err))
@@ -315,11 +321,24 @@ priv fn handle_verify(
     target: Option<str>,
     seed: Option<u64>,
     dry_run: bool,
-) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let (engine, clean_target) = validate_verify_options(engine_raw, release, target) catch {
         err => {
             std.sys.Stdio.eprintln(render_cli_error(err))
             return 1
+        }
+    }
+
+    // Host packages in an operator project cannot run on the VM; its proofs live in the reconciler.
+    if clean_target.is_none() {
+        let in_project = path_exists(join_path(dir, PROJECT_CONFIG_FILE)) catch {
+            err => {
+                std.sys.Stdio.eprintln(render_cli_error(err))
+                return 1
+            }
+        }
+        if in_project {
+            clean_target = .Some("pkg/reconciler")
         }
     }
 
@@ -394,28 +413,31 @@ priv fn handle_doctor(dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
 
 priv fn dispatch(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     match cmd {
-        .Init { domain, name, dir, toolchain } => handle_init(InitOptions {
+        .Init { domain, name, dir, toolchain, force } => handle_init(InitOptions {
             dir: dir.clone(),
             name: name.clone(),
             domain: domain.clone(),
             toolchain: toolchain.clone(),
+            force: force,
         })
         .Create(sub) => match sub {
-            .Api { group, version, kind, plural, scope, dir } => handle_create_api(CreateApiOptions {
+            .Api { group, version, kind, plural, scope, dir, force } => handle_create_api(CreateApiOptions {
                 dir: dir.clone(),
                 group: group.clone(),
                 version: version.clone(),
                 kind: kind.clone(),
                 plural: plural.clone(),
                 scope: scope.clone(),
+                force: force,
             })
-            .Webhook { group, version, kind, defaulting, validating, dir } => handle_create_webhook(CreateWebhookOptions {
+            .Webhook { group, version, kind, defaulting, validating, dir, force } => handle_create_webhook(CreateWebhookOptions {
                 dir: dir.clone(),
                 group: group.clone(),
                 version: version.clone(),
                 kind: kind.clone(),
                 defaulting: defaulting,
                 validating: validating,
+                force: force,
             })
         }
         .Gen { target, kind, dir, out, check } => handle_gen(target, kind, dir, out, check)

@@ -1,7 +1,20 @@
 namespace marrow.cli
 
+/// What the project's `cmd/manifests` program prints in these tests. The real program is covered
+/// by scripts/test_scaffold_deployment.py.
+priv const FAKE_MANIFESTS_JSON: str = "{\"files\":[{\"path\":\"crd/cronjobs.batch.example.io.yaml\",\"content\":\"crd from code\\n\"},{\"path\":\"rbac/role.yaml\",\"content\":\"role from code\\n\"},{\"path\":\"webhook/validating.yaml\",\"content\":\"validating from code\\n\"},{\"path\":\"webhook/mutating.yaml\",\"content\":\"mutating from code\\n\"}]}"
+
 priv layer FakeProcessOk: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "blood" && cmd.cwd == "/ws" && cmd.args == ["run", "demo_op.manifests.main"] {
+            return std.sys.Output {
+                status: .Code { code: 0 },
+                stdout: FAKE_MANIFESTS_JSON,
+                stderr: "built demo_op.manifests.main\n",
+                timed_out: false,
+                elapsed_ms: 1,
+            }
+        }
         if cmd.program == "blood" && cmd.args.len() > 0 && cmd.args[0] == "--version" {
             return std.sys.Output {
                 status: .Code { code: 0 },
@@ -131,6 +144,7 @@ test "cli_parses_all_subcommands_and_flags" {
         name: "demo-op",
         dir: "/ws",
         toolchain: "0.0.26",
+        force: false,
     })
 
     let c_api = cli.parse_versioned<Command>(
@@ -150,12 +164,13 @@ test "cli_parses_all_subcommands_and_flags" {
         plural: .None,
         scope: "namespaced",
         dir: ".",
+        force: false,
     }))
 
     let c_wh = cli.parse_versioned<Command>(
         "marrow",
         marrow.core.version(),
-        ["create", "webhook", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--defaulting", "--validating"],
+        ["create", "webhook", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--defaulting", "--validating", "--force"],
     ) catch {
         u => {
             std.test.fail_msg("create webhook parse failed: ${cli.show(move u)}")
@@ -169,6 +184,7 @@ test "cli_parses_all_subcommands_and_flags" {
         defaulting: true,
         validating: true,
         dir: ".",
+        force: true,
     }))
 
     let c_gen_pos = cli.parse_versioned<Command>(
@@ -297,6 +313,7 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(ws_blood.contains("toolchain: \"0.0.26\""))
         assert_true(ws_blood.contains("\"pkg/reconciler\""))
         assert_true(ws_blood.contains("\"cmd/manager\""))
+        assert_true(ws_blood.contains("\"cmd/manifests\""))
 
         let rec_pkg = must_read_text("/ws/pkg/reconciler/package.blood")
         assert_true(rec_pkg.contains("caps: []"))
@@ -333,6 +350,8 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(types_src.contains("impl marrow.ctrl.StatusResource for CronJob"))
         assert_true(types_src.contains("pub fn cron_job_crd()"))
         assert_true(types_src.contains("pub fn cron_job_rbac("))
+        assert_true(types_src.contains("for_gvr(events, [.Create, .Patch])"))
+        assert_true(types_src.contains("for_gvr(leases, [.Get, .Create, .Update])"))
 
         let rec_src = must_read_text("/ws/pkg/reconciler/cron_job_reconciler.blood")
         assert_true(rec_src.contains("pub layer CronJobReconciler"))
@@ -357,26 +376,10 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(err4.is_empty())
         assert_true(out4.contains("4 updated"))
 
-        let crd_yaml = must_read_text("/ws/config/crd/cronjobs.batch.example.io.yaml")
-        assert_true(crd_yaml.contains("apiVersion: apiextensions.k8s.io/v1"))
-        assert_true(crd_yaml.contains("kind: CustomResourceDefinition"))
-        assert_true(crd_yaml.contains("name: cronjobs.batch.example.io"))
-        assert_true(crd_yaml.contains("scope: Namespaced"))
-
-        let rbac_yaml = must_read_text("/ws/config/rbac/role.yaml")
-        assert_true(rbac_yaml.contains("apiVersion: rbac.authorization.k8s.io/v1"))
-        assert_true(rbac_yaml.contains("kind: ClusterRole"))
-        assert_true(rbac_yaml.contains("name: demo-op-manager-role"))
-        assert_true(rbac_yaml.contains("cronjobs/status"))
-        assert_true(rbac_yaml.contains("cronjobs/finalizers"))
-
-        let val_yaml = must_read_text("/ws/config/webhook/validating.yaml")
-        assert_true(val_yaml.contains("kind: ValidatingWebhookConfiguration"))
-        assert_true(val_yaml.contains("vcronjob.batch.example.io"))
-
-        let mut_yaml = must_read_text("/ws/config/webhook/mutating.yaml")
-        assert_true(mut_yaml.contains("kind: MutatingWebhookConfiguration"))
-        assert_true(mut_yaml.contains("mcronjob.batch.example.io"))
+        assert_true(must_read_text("/ws/config/crd/cronjobs.batch.example.io.yaml") == "crd from code\n")
+        assert_true(must_read_text("/ws/config/rbac/role.yaml") == "role from code\n")
+        assert_true(must_read_text("/ws/config/webhook/validating.yaml") == "validating from code\n")
+        assert_true(must_read_text("/ws/config/webhook/mutating.yaml") == "mutating from code\n")
 
         let (c5, out5, err5) = run_with_args(["gen", "manifests", "--dir", "/ws", "--check"])
         assert_true(c5 == 0)
@@ -613,27 +616,240 @@ test "validation_errors_return_nonzero_with_actionable_hints" {
     }
 }
 
-test "multi_version_crd_emits_single_storage_version" {
+priv fn project_files() -> Vec<str> {
+    [
+        "/ws/workspace.blood",
+        "/ws/marrow.json",
+        "/ws/pkg/reconciler/package.blood",
+        "/ws/pkg/reconciler/lib.blood",
+        "/ws/cmd/manager/package.blood",
+        "/ws/cmd/manager/main.blood",
+        "/ws/cmd/manifests/package.blood",
+        "/ws/Dockerfile",
+        "/ws/.gitignore",
+    ]
+}
+
+priv fn api_files() -> Vec<str> {
+    [
+        "/ws/pkg/reconciler/cron_job_types.blood",
+        "/ws/pkg/reconciler/cron_job_reconciler.blood",
+        "/ws/pkg/reconciler/cron_job_verify_tests.blood",
+    ]
+}
+
+priv fn webhook_files() -> Vec<str> {
+    [
+        "/ws/pkg/reconciler/cron_job_webhook.blood",
+        "/ws/pkg/reconciler/cron_job_webhook_tests.blood",
+    ]
+}
+
+priv fn init_args() -> Vec<str> {
+    ["init", "--domain", "example.io", "--name", "demo-op", "--dir", "/ws"]
+}
+
+priv fn api_args() -> Vec<str> {
+    ["create", "api", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--dir", "/ws"]
+}
+
+priv fn webhook_args() -> Vec<str> {
+    ["create", "webhook", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--dir", "/ws"]
+}
+
+priv fn with_args(move base: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    for i in 0..extra.len() {
+        base.push(extra[i].clone())
+    }
+    base
+}
+
+priv fn must_run(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let (code, _, err) = run_with_args(args)
+    std.test.assert_msg(code == 0, "expected success: ${err}")
+}
+
+/// Appends a user edit to every file, runs `args`, and requires a refusal that names every file
+/// and leaves all of them untouched.
+priv fn assert_refuses_overwrite(args: Vec<str>, files: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let before: Vec<str> = []
+    for i in 0..files.len() {
+        // marrow.json has to stay valid JSON, and trailing whitespace is.
+        let text = "${must_read_text(files[i])}\n\n"
+        must_write_text(files[i], text)
+        before.push(text)
+    }
+    let project = must_read_text("/ws/marrow.json")
+    let generated = must_read_text("/ws/cmd/manifests/main.blood")
+    let (code, _, err) = run_with_args(args)
+    std.test.assert_msg(code == 1, "expected a refusal, got exit ${code}")
+    assert_true(err.contains("--force"))
+    for i in 0..files.len() {
+        std.test.assert_msg(err.contains(files[i]), "refusal does not list ${files[i]}")
+        std.test.assert_msg(must_read_text(files[i]) == before[i], "${files[i]} was changed")
+    }
+    assert_true(must_read_text("/ws/marrow.json") == project)
+    assert_true(must_read_text("/ws/cmd/manifests/main.blood") == generated)
+}
+
+test "rerunning_commands_lists_existing_files_and_changes_nothing" {
     provide { std.sys.MemFs, FakeProcessOk } {
-        let (c0, _, _) = run_with_args(["init", "--domain", "example.io", "--name", "mv-op", "--dir", "/mv"])
-        assert_true(c0 == 0)
+        must_run(init_args())
+        assert_refuses_overwrite(init_args(), project_files())
+        must_run(api_args())
+        assert_refuses_overwrite(api_args(), api_files())
+        must_run(webhook_args())
+        assert_refuses_overwrite(webhook_args(), webhook_files())
+        assert_refuses_overwrite(init_args(), project_files())
+    }
+}
 
-        let (c1, _, _) = run_with_args([
-            "create", "api", "--group", "batch", "--version", "v1alpha1", "--kind", "CronJob", "--scope", "cluster", "--dir", "/mv",
-        ])
-        assert_true(c1 == 0)
+test "one_existing_file_stops_the_whole_command" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        std.sys.Fs.make_dir_all("/ws") catch { err => std.test.fail_msg(err.kind.message()) }
+        must_write_text("/ws/Dockerfile", "FROM mine\n")
+        let (code, _, err) = run_with_args(init_args())
+        assert_true(code == 1)
+        assert_true(err.contains("/ws/Dockerfile"))
+        assert_true(!err.contains("/ws/workspace.blood"))
+        assert_true(!(std.sys.Fs.exists("/ws/workspace.blood")?))
+        assert_true(!(std.sys.Fs.exists("/ws/marrow.json")?))
+        assert_true(!(std.sys.Fs.exists("/ws/pkg")?))
+        assert_true(must_read_text("/ws/Dockerfile") == "FROM mine\n")
+    }
+}
 
-        let (c2, _, _) = run_with_args([
-            "create", "api", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--scope", "cluster", "--dir", "/mv",
-        ])
-        assert_true(c2 == 0)
+test "force_overwrites_but_init_keeps_apis_webhooks_and_readme" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        must_run(init_args())
+        must_run(api_args())
+        must_run(webhook_args())
+        let project = must_read_text("/ws/marrow.json")
+        let generated = must_read_text("/ws/cmd/manifests/main.blood")
+        must_write_text("/ws/README.md", "my readme\n")
+        must_write_text("/ws/cmd/manager/main.blood", "old\n")
+        must_write_text("/ws/pkg/reconciler/cron_job_types.blood", "old\n")
 
-        let (c3, _, _) = run_with_args(["gen", "--kind", "crds", "--dir", "/mv"])
-        assert_true(c3 == 0)
+        must_run(with_args(init_args(), ["--force"]))
+        assert_true(must_read_text("/ws/marrow.json") == project)
+        assert_true(must_read_text("/ws/cmd/manifests/main.blood") == generated)
+        assert_true(must_read_text("/ws/README.md") == "my readme\n")
+        assert_true(must_read_text("/ws/cmd/manager/main.blood").contains("namespace demo_op.manager"))
+        assert_true(must_read_text("/ws/pkg/reconciler/cron_job_types.blood") == "old\n")
 
-        let yaml = must_read_text("/mv/config/crd/cronjobs.batch.example.io.yaml")
-        assert_true(yaml.contains("scope: Cluster"))
-        assert_true(yaml.contains("name: v1\n      served: true\n      storage: true"))
-        assert_true(yaml.contains("name: v1alpha1\n      served: true\n      storage: false"))
+        must_run(with_args(api_args(), ["--force"]))
+        assert_true(must_read_text("/ws/pkg/reconciler/cron_job_types.blood").contains("pub struct CronJobSpec"))
+        assert_true(must_read_text("/ws/marrow.json") == project)
+
+        let (code, _, err) = run_with_args(["init", "--domain", "example.io", "--name", "other-op", "--dir", "/ws", "--force"])
+        assert_true(code == 1)
+        assert_true(err.contains("cannot rename project 'demo-op'"))
+        assert_true(must_read_text("/ws/marrow.json") == project)
+    }
+}
+
+test "adding_a_webhook_handler_needs_force_and_keeps_the_first_one" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        must_run(init_args())
+        let (no_api, _, no_api_err) = run_with_args(webhook_args())
+        assert_true(no_api == 1)
+        assert_true(no_api_err.contains("no API batch.example.io/v1 CronJob"))
+
+        must_run(api_args())
+        must_run(with_args(webhook_args(), ["--defaulting"]))
+        let add = with_args(webhook_args(), ["--validating"])
+        assert_refuses_overwrite(add, webhook_files())
+
+        add.push("--force")
+        must_run(add)
+        let src = must_read_text("/ws/pkg/reconciler/cron_job_webhook.blood")
+        assert_true(src.contains("handle_mutate_cron_job"))
+        assert_true(src.contains("handle_validate_cron_job"))
+        let generated = must_read_text("/ws/cmd/manifests/main.blood")
+        assert_true(generated.contains("cron_job_validating_webhook_config()"))
+        assert_true(generated.contains("cron_job_mutating_webhook_config()"))
+    }
+}
+
+test "second_api_or_version_is_refused_even_with_force" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        must_run(init_args())
+        must_run(api_args())
+        let project = must_read_text("/ws/marrow.json")
+
+        let (c1, _, err1) = run_with_args(["create", "api", "--group", "apps", "--version", "v1", "--kind", "Widget", "--dir", "/ws", "--force"])
+        assert_true(c1 == 1)
+        assert_true(err1.contains("supports one API"))
+        assert_true(!(std.sys.Fs.exists("/ws/pkg/reconciler/widget_types.blood")?))
+
+        let (c2, _, err2) = run_with_args(["create", "api", "--group", "batch", "--version", "v2", "--kind", "CronJob", "--dir", "/ws", "--force"])
+        assert_true(c2 == 1)
+        assert_true(err2.contains("already exists at version v1"))
+        assert_true(must_read_text("/ws/marrow.json") == project)
+    }
+}
+
+test "manifest_program_lists_each_kind_once_for_older_multi_api_projects" {
+    let cfg = project_config_new("demo-op", "example.io", "0.0.26")
+    let api = ApiEntry { group: "batch.example.io", version: "v1alpha1", kind: "CronJob", plural: "cronjobs", scope: "Cluster" }
+    cfg.apis.push(api.clone())
+    api.version = "v1"
+    cfg.apis.push(api.clone())
+    api.kind = "Widget"
+    cfg.apis.push(api)
+    let src = render_manifests_main_blood(cfg)
+    assert_true(src.starts_with("// Generated by Marrow. Do not edit"))
+    assert_true(src.split("cron_job_crd()").len() == 2)
+    assert_true(src.split("widget_crd()").len() == 2)
+    assert_true(src.split("rbac/role.yaml").len() == 2)
+}
+
+test "gen_reports_a_failed_or_missing_manifest_program_and_writes_nothing" {
+    provide { std.sys.MemFs, FakeProcessVerifyFail } {
+        must_run(init_args())
+        let (empty, out, _) = run_with_args(["gen", "manifests", "--dir", "/ws"])
+        assert_true(empty == 0)
+        assert_true(out.contains("No manifests to generate"))
+
+        must_run(api_args())
+        for check in [false, true] {
+            let args: Vec<str> = ["gen", "manifests", "--dir", "/ws"]
+            if check {
+                args.push("--check")
+            }
+            let (code, _, err) = run_with_args(args)
+            assert_true(code == 1)
+            assert_true(err.contains("'blood run demo_op.manifests.main' failed"))
+            assert_true(err.contains("Idempotency invariant violated"))
+            assert_true(!(std.sys.Fs.exists("/ws/config")?))
+        }
+
+        std.sys.Fs.remove("/ws/cmd/manifests/main.blood") catch { err => std.test.fail_msg(err.kind.message()) }
+        let (code, _, err) = run_with_args(["gen", "manifests", "--dir", "/ws"])
+        assert_true(code == 1)
+        assert_true(err.contains("no cmd/manifests program"))
+    }
+}
+
+test "gen_kind_filters_program_output" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        must_run(init_args())
+        must_run(api_args())
+        must_run(["gen", "--kind", "crds", "--dir", "/ws"])
+        assert_true(std.sys.Fs.exists("/ws/config/crd/cronjobs.batch.example.io.yaml")?)
+        assert_true(!(std.sys.Fs.exists("/ws/config/rbac")?))
+        assert_true(!(std.sys.Fs.exists("/ws/config/webhook")?))
+    }
+}
+
+test "verify_targets_the_reconciler_only_in_operator_projects" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        let (_, repo, _) = run_with_args(["verify", "--dir", "/ws", "--dry-run"])
+        assert_true(repo == "dry-run (cwd: /ws): blood test --engine vm\n")
+        must_run(init_args())
+        let (_, project, _) = run_with_args(["verify", "--dir", "/ws", "--dry-run"])
+        assert_true(project == "dry-run (cwd: /ws): blood test --engine vm pkg/reconciler\n")
+        let (_, explicit, _) = run_with_args(["verify", "--dir", "/ws", "--target", "vendor/core", "--dry-run"])
+        assert_true(explicit == "dry-run (cwd: /ws): blood test --engine vm vendor/core\n")
     }
 }

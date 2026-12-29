@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Scaffold Kustomize and Helm for a wired namespaced Marrow manager."""
+"""Scaffold Kustomize and Helm for a wired namespaced Marrow manager.
+
+Copy the Marrow packages to vendor/, then run `blood pkg lock` and `marrow gen manifests` first:
+the manifests come from the project's own Blood code.
+"""
 import argparse
 import json
 from pathlib import Path
@@ -34,8 +38,14 @@ if not image:
 repository, tag = image.groups()
 subprocess.run([args.cli, "gen", "manifests", "--dir", project, "--check"], check=True)
 
-# Reuse pod hardening and probes, but never inherit the example's API permissions.
 source = project / "config"
+for filename in crds:
+    crd = source / "crd" / filename
+    # The code decides name and scope, and may have moved on from marrow.json.
+    if not crd.is_file() or "\n  scope: Namespaced\n" not in crd.read_text():
+        parser.error(f"{crd} is missing or not namespaced")
+
+# Reuse pod hardening and probes, but never inherit the example's API permissions.
 base = root / "config/base"
 reference = root / "charts/marrow-cronjob"
 role = (source / "rbac/role.yaml").read_text().replace("kind: ClusterRole\n", "kind: Role\n", 1)
