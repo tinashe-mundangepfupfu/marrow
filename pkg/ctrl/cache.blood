@@ -272,6 +272,24 @@ priv fn raw_cache_try_list(
     }
 }
 
+/// Copies the cached objects of `gvr` in `ns` (empty for all namespaces), sorted by key.
+priv fn raw_cache_items(
+    c: RawCache,
+    gvr: marrow.core.Gvr,
+    ns: str,
+) -> Vec<(marrow.core.NamespacedName, str)> {
+    let out: Vec<(marrow.core.NamespacedName, str)> = []
+    c.state.with_mutex { mut st =>
+        if st.by_gvr.get_view(gvr) is .Some(bucket) {
+            let keys = sorted_keys_for_ns(bucket.items.keys_view(), ns)
+            for i in 0..keys.len() {
+                if bucket.items.lookup(keys[i]) is .Some(raw) { out.push((keys[i].clone(), move raw)) }
+            }
+        }
+    }
+    out
+}
+
 priv fn raw_cache_inc_miss(c: RawCache) {
     c.state.with_mutex { mut st =>
         st.misses += 1

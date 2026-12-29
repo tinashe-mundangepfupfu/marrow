@@ -12,11 +12,11 @@ pub struct OperatorArgs {
     pub server: Option<str> = .None,
     /// Use native libcurl TLS for HTTPS, including kubeconfig client certificates.
     pub ffi_tls: bool = false,
-    /// Namespace to watch (empty watches all namespaces).
+    /// Namespaces to watch, separated by commas (empty watches all namespaces).
     pub ns: str = "",
     /// TCP bind address for /healthz, /readyz, and /metrics HTTP probes.
     pub probe_addr: str = "127.0.0.1:8081",
-    /// Number of objects reconciled at the same time (minimum 1).
+    /// Number of objects that each controller reconciles at the same time (minimum 1).
     pub concurrency: u64 = 2u64,
     /// Seconds one reconcile may take before it is cancelled and retried (minimum 1).
     pub reconcile_timeout_secs: u64 = 30u64,
@@ -30,8 +30,18 @@ pub struct OperatorArgs {
     pub no_cache: bool = false,
     /// Enable coordination.k8s.io/v1 Lease leader election.
     pub leader_elect: bool = false,
-    /// Namespace of the leader-election Lease (empty uses --ns, or the pod's own namespace).
+    /// Namespace of the leader-election Lease (empty uses the one in --ns, or the pod's own).
     pub leader_elect_namespace: str = "",
+}
+
+priv fn split_namespaces(list: str) -> Vec<str> {
+    let parts = list.split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let ns = parts[i].trim()
+        if !ns.is_empty() { out.push(move ns) }
+    }
+    out
 }
 
 /// Builds the manager configuration from common CLI flags. Manifest output and transport
@@ -39,7 +49,7 @@ pub struct OperatorArgs {
 pub fn OperatorArgs.config(args: OperatorArgs, name: str) -> OperatorConfig {
     let config = OperatorConfig.new(name)
         .with_server(args.server)
-        .with_ns(args.ns)
+        .with_namespaces(split_namespaces(args.ns))
         .with_probe_addr(args.probe_addr)
         .with_concurrency(args.concurrency)
         .with_reconcile_timeout_secs(args.reconcile_timeout_secs)
@@ -47,8 +57,7 @@ pub fn OperatorArgs.config(args: OperatorArgs, name: str) -> OperatorConfig {
         .with_rate_limit(args.qps, args.burst)
         .with_cache(!args.no_cache)
     if args.leader_elect {
-        let lease_ns = if args.leader_elect_namespace.is_empty() { args.ns } else { args.leader_elect_namespace }
-        return config.with_leader_elect(lease_ns, "${name}-leader", "")
+        return config.with_leader_elect(args.leader_elect_namespace, "${name}-leader", "")
     }
     config
 }

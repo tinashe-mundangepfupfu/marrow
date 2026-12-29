@@ -28,15 +28,20 @@ impl cli.Command for ManagerArgs {
     }
 }
 
-/// Suspended objects wait for a change, so the optional periodic resync skips them.
-priv fn should_resync(obj: examples.cronjob.CronJob) -> bool { !obj.spec.suspend }
+/// Reconciles a CronJob when it or one of its Jobs changes. Suspended objects wait for a change, so
+/// the optional periodic resync skips them.
+priv fn cronjobs() -> marrow.ctrl.ControllerSpec<examples.cronjob.CronJob> {
+    marrow.ctrl.ControllerSpec.new<examples.cronjob.CronJob>(NAME)
+        .owns(marrow.ctrl.kind<examples.cronjob.Job>())
+        .resync_when({ obj => !obj.spec.suspend })
+}
 
-priv fn run_controller(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
+priv fn run_controllers(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
     marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
     provide { marrow.ctrl.EventRecorder.Live(NAME), examples.cronjob.CronJobReconciler } {
-        try marrow.ctrl.http.run_runtime_with_child<examples.cronjob.CronJob, examples.cronjob.Job>(rt, should_resync)
+        try marrow.ctrl.http.run_manager(rt, [NAME]) { _name, slot => slot.run(cronjobs()) }
     }
 }
 
@@ -53,10 +58,10 @@ priv fn run_operator(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.
             let cache = rt.raw_cache()
             defer marrow.ctrl.RawCache.close(move cache)
             provide { marrow.ctrl.ApiCached(cache) } {
-                run_controller(rt)
+                run_controllers(rt)
             }
         } else {
-            run_controller(rt)
+            run_controllers(rt)
         }
     }
 }
