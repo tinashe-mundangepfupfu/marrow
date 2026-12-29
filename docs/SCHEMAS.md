@@ -110,7 +110,7 @@ A default that breaks a rule of its own field is an error, because the API serve
 | `UniqueItems` | `.list_type(.Set)`. The API server refuses `uniqueItems` |
 | `title`, `example`, `externalDocs`, `selectablefield` | Missing |
 
-A wrong path is an error, and so is a bound that is wider than that of the type.
+A wrong path is an error, and so is a bound that is wider than that of the type. Marrow does not notice when `.at(..)` loosens the type in another way: an excluded limit that becomes included, `.nullable()` on a field that is no `Option`, a required member or a bound inside a schema of your own, or a replaced rule. The API server then stores objects that the operator refuses to decode, so nobody reconciles them.
 
 ## Kubernetes types in a spec
 

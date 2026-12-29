@@ -273,13 +273,19 @@ priv fn raw_cache_write_through(
     if !cache.is_synced(gvr, fallback_ns) {
         return
     }
-    // Decodes the name, because a role may be called `a<b` and JSON may write that as `a\u003cb`.
-    let read: Option<marrow.core.ObjectMetaSummary> = try marrow.core.extract_meta_summary(returned_json)
-    let meta = read ?? marrow.core.ObjectMetaSummary {}
-    let name = if meta.name.is_empty() { fallback_name.clone() } else { meta.name.clone() }
-    if name.is_empty() { return }
-    let ns = if meta.ns.is_empty() { fallback_ns.clone() } else { meta.ns.clone() }
-    cache.upsert(gvr, marrow.core.NamespacedName.new(ns, name), returned_json, meta.resource_version)
+    // The same form as from the watch. Anybody who may edit an object can put `managedFields` into it
+    // that no reader can decode.
+    match try read_watched_object(returned_json) {
+        .Ok(object) => {
+            let ns = if object.key.ns.is_empty() { fallback_ns.clone() } else { object.key.ns.clone() }
+            cache.upsert(gvr, marrow.core.NamespacedName.new(ns, object.key.name), object.json, object.rv)
+        }
+        // An answer without a readable name still belongs to the object that was written.
+        .Err(_) => {
+            if fallback_name.is_empty() { return }
+            cache.upsert(gvr, marrow.core.NamespacedName.new(fallback_ns, fallback_name), returned_json, "")
+        }
+    }
 }
 
 /// Returns `true` when `raw` has finalizers, or cannot be read. The API server then keeps the object

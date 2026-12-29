@@ -79,6 +79,8 @@ Every replica holds all CronJobs and Jobs of its namespace, the standby included
 
 Larger objects need more. Nothing above 5,000 CronJobs has been tested.
 
+Objects with a free-form field need much more than their size. An operator took about 50 MiB for each object of 1 MB that held hundreds of thousands of small values, and nine of them exceeded the limit of 512Mi. Limit who may create such objects, limit the size in the schema, or raise the memory limit.
+
 ## Webhooks
 
 Admission webhooks are optional and off by default. They run as a separate Deployment. See [WEBHOOKS.md](WEBHOOKS.md).
