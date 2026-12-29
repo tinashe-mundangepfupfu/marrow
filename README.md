@@ -153,7 +153,7 @@ A failed reconcile is requeued with backoff and logged, whatever the error. Retu
 
 The [verification harness](pkg/verify) checks idempotency, convergence, finalizer termination, orphaned children and conflict safety within the configured bounds. When a check fails, it shrinks the sequence of events and returns a replay token (`mv1_…`).
 
-- `with_role` runs the proof under the operator's own role. A call that the role does not allow fails the proof, which names the verb and the resource. `verdict.unused_rights()` lists what the role allows and the proof never used.
+- `with_role` runs the proof under the operator's own role. A call of your reconciler that the role does not allow fails the proof, which names the verb and the resource. It does not check what the manager itself needs: `list` and `watch` on the child type, and the rights on its lease. Without them a proof passes, but the operator does not work. `verdict.unused_rights()` lists what the role allows and the proof never used.
 - `with_required_use` fails a proof that never made that call. Without it, a proof still fails when the operator never wrote to its child type.
 
 A proof covers the situations it explored, not every possible one.

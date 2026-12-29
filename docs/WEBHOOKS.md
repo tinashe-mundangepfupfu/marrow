@@ -58,7 +58,7 @@ What you get:
 - TLS ends inside the process, which relays to its own HTTP listener on `127.0.0.1`. Do not use `hostNetwork`, because every process on the node could then reach that listener. Containers in the same pod can reach it too.
 - Defaulting allows a DELETE without calling your function, because the review has no object. To guard deletion, use `handle_validate` and register DELETE.
 - Defaulting leaves fields alone that your type does not declare. List items are matched by position, so do not reorder or remove items that can carry such fields.
-- In a two-minute attack from one address with 1,200 clients that never finished their requests, all small reviews from another address were answered. When both shared one address, 95% were. Attacks from many addresses are untested.
+- In a two-minute attack from one address with 1,200 clients that never finished their requests, all small reviews from another address were answered. When both shared one address, 95% were. 1,200 clients spread over six addresses did not block reviews or health checks either. Larger attacks are untested.
 - The server does not authenticate its callers. Set `webhook.allowFrom` to limit who can connect.
 
 `scripts/test-webhook-tls.sh` checks this behaviour in Linux containers, including under the address, undefined behaviour and thread sanitizers.
