@@ -1,0 +1,299 @@
+namespace marrow.cli
+
+// The files that `marrow create api` writes for one API. They belong to the user afterwards, so they
+// have to read like code that a person wrote.
+
+priv const API_TYPES_TEMPLATE: str = r#"namespace @SLUG@.reconciler
+
+/// Desired state of a `@KIND@`.
+@derive(std.Eq, std.Show, std.Json, marrow.schema.TypeSchema)
+pub struct @KIND@Spec {
+    /// Text that the operator keeps in the ConfigMap of this `@KIND@`.
+    pub message: str = "",
+}
+
+/// Observed state of a `@KIND@`.
+@derive(std.Eq, std.Show, std.Json, marrow.schema.TypeSchema)
+pub struct @KIND@Status {
+    /// Last `.metadata.generation` observed by the reconciler.
+    @std.Json(rename: "observedGeneration")
+    pub observed_generation: u64 = 0,
+    /// Standard Kubernetes condition entries (`Ready`, etc.).
+    pub conditions: Vec<marrow.core.Condition> = [],
+}
+
+/// Kubernetes custom resource `@KIND@` (`@API_VERSION@`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct @KIND@ {
+    /// Kubernetes API version (`"@API_VERSION@"`).
+    @std.Json(rename: "apiVersion")
+    pub api_version: str = "@API_VERSION@",
+    /// Kubernetes kind (`"@KIND@"`).
+    pub kind: str = "@KIND@",
+    /// Standard Kubernetes object metadata.
+    pub metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    /// Desired state.
+    pub spec: @KIND@Spec = @KIND@Spec {},
+    /// Observed state, written through the `/status` subresource.
+    pub status: @KIND@Status = @KIND@Status {},
+}
+
+/// Returns the `marrow.core.Gvr` for `@KIND@`.
+pub fn @SNAKE@_gvr() -> marrow.core.Gvr {
+    marrow.core.Gvr.new("@GROUP@", "@VERSION@", "@PLURAL@")
+}
+
+/// Returns the `marrow.core.Gvk` for `@KIND@`.
+pub fn @SNAKE@_gvk() -> marrow.core.Gvk {
+    marrow.core.Gvk.new("@GROUP@", "@VERSION@", "@KIND@")
+}
+
+impl marrow.kube.Resource for @KIND@ {
+    fn gvk() -> marrow.core.Gvk { @SNAKE@_gvk() }
+    fn gvr() -> marrow.core.Gvr { @SNAKE@_gvr() }
+    fn is_namespaced() -> bool { @NAMESPACED@ }
+    fn meta(obj: @KIND@) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+impl marrow.ctrl.StatusResource for @KIND@ {
+    fn get_status_json(obj: @KIND@) -> str { std.json.encode(obj.status) }
+    fn with_status_json(obj: @KIND@, status_json: str) -> @KIND@ fails { marrow.ctrl.Error } {
+        let next = obj.clone()
+        next.status = std.json.decode<@KIND@Status>(status_json) catch {
+            err => fail marrow.ctrl.Error.decode("@KIND@.with_status_json", err.format())
+        }
+        next
+    }
+}
+
+impl marrow.ctrl.ObservedGeneration for @KIND@Status {
+    fn stamp_observed_generation(status: @KIND@Status, generation: u64) -> @KIND@Status {
+        @KIND@Status { observed_generation: generation, conditions: status.conditions.clone() }
+    }
+}
+
+impl marrow.ctrl.HasConditions for @KIND@Status {
+    fn get_conditions(status: @KIND@Status) -> Vec<marrow.core.Condition> { status.conditions.clone() }
+    fn with_conditions(status: @KIND@Status, move conds: Vec<marrow.core.Condition>) -> @KIND@Status {
+        @KIND@Status { observed_generation: status.observed_generation, conditions: move conds }
+    }
+}
+
+/// Schema of `@KIND@.spec`. The CRD and the validating webhook both use it.
+pub fn @SNAKE@_spec_schema() -> marrow.schema.Schema {
+    marrow.schema.Schema.object()
+        .opt("message", marrow.schema.Schema.string().max_len(1024).description("Text that the operator keeps in a ConfigMap"))
+}
+
+/// Schema of `@KIND@.status`.
+pub fn @SNAKE@_status_schema() -> marrow.schema.Schema {
+    marrow.schema.Schema.object()
+        .opt("observedGeneration", marrow.schema.Schema.int64().min(0))
+        .opt("conditions", marrow.schema.Schema.conditions_array())
+}
+
+/// CRD of `@KIND@`.
+pub fn @SNAKE@_crd() -> marrow.schema.CrdSpec {
+    let ver = marrow.schema.CrdVersion.new("@VERSION@", @SNAKE@_spec_schema())
+        .status(@SNAKE@_status_schema())
+        .column("Ready", .String, ".status.conditions[?(@.type=='Ready')].status")
+        .column("Age", .Date, ".metadata.creationTimestamp")
+    marrow.schema.CrdSpec.new("@GROUP@", "@KIND@", "@PLURAL@")
+        .label("app.kubernetes.io/managed-by", "marrow")
+        .label("app.kubernetes.io/name", OPERATOR_NAME)
+        .scope(.@SCOPE@)
+        .version(move ver)
+}
+
+/// What the operator may do for `@KIND@`. The proof in `@SNAKE@_verify_tests.blood` fails when the
+/// controller needs a right that is missing here, and when a right is never used.
+pub fn @SNAKE@_rules() -> Vec<marrow.schema.PolicyRule> {
+    let config_maps = marrow.kube.Resource.gvr<marrow.k8s.ConfigMap>()
+    [
+        marrow.schema.PolicyRule.for_gvr(@SNAKE@_gvr(), [.Get, .List, .Watch, .Patch]),
+        marrow.schema.PolicyRule.new(["@GROUP@"], ["@PLURAL@/status"], [.Update]),
+        marrow.schema.PolicyRule.for_finalizers(@SNAKE@_gvr()),
+        marrow.schema.PolicyRule.for_gvr(config_maps, [.Get, .List, .Watch, .Create, .Patch]),
+        marrow.schema.PolicyRule.for_gvr(marrow.core.Gvr.core("v1", "events"), [.Create]),
+    ]
+}
+"#
+
+priv const API_RECONCILER_TEMPLATE: str = r#"namespace @SLUG@.reconciler
+
+/// Finalizer protecting external cleanup for `@KIND@`.
+pub const @SNAKE@_finalizer: str = "@PLURAL@.@GROUP@/finalizer"
+
+/// What the operator watches for `@KIND@`: the objects themselves, and the ConfigMaps they own.
+pub fn @SNAKE@_controller() -> marrow.ctrl.ControllerSpec<@KIND@> {
+    marrow.ctrl.ControllerSpec.new<@KIND@>("@DASHED@")
+        .owns(marrow.ctrl.kind<marrow.k8s.ConfigMap>())
+}
+
+/// Keeps the message of `owner` in its ConfigMap, which Kubernetes deletes together with `owner`.
+priv fn write_@SNAKE@_config(owner: @KIND@) needs { marrow.kube.Api } fails { marrow.kube.Error } {
+    let empty = marrow.k8s.ConfigMap.new(@CHILD_NS@, "${owner.metadata.name}-@DASHED@")
+    let _ = marrow.kube.create_or_modify<marrow.k8s.ConfigMap>(empty) { stored =>
+        let config = stored.clone()
+        config.metadata = stored.metadata.clone().with_owner(marrow.core.OwnerReference.controller_of(
+            @SNAKE@_gvk(), owner.metadata.name, owner.metadata.uid,
+        ))
+        config.data = .Some(marrow.core.StringMap.new().with("message", owner.spec.message))
+        config
+    }?
+}
+
+/// Reconciles `@KIND@`. Marrow adds and removes the finalizer and writes the status.
+pub layer @KIND@Reconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api, marrow.ctrl.EventRecorder } {
+    fn finalizer_name() -> Option<str> { .Some(@SNAKE@_finalizer) }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<@KIND@, @KIND@Status>(obj_json) { obj, mut status =>
+            write_@SNAKE@_config(obj) catch { err => fail marrow.ctrl.Error.from_api(err) }
+            let message = "the ConfigMap is up to date"
+            if status.set_ready(true, "Reconciled", message, now_rfc3339) {
+                marrow.ctrl.EventRecorder.record(marrow.ctrl.RecordedEvent {
+                    event_type: .Normal,
+                    ns: @EVENT_NS@,
+                    involved_kind: "@KIND@",
+                    involved_name: obj.metadata.name.clone(),
+                    involved_uid: obj.metadata.uid.clone(),
+                    reason: "Reconciled",
+                    message: message,
+                    timestamp: now_rfc3339.clone(),
+                })
+            }
+            .Done
+        }?
+    }
+
+    /// Runs before a deleted `@KIND@` disappears. Clean up here what Kubernetes does not know about.
+    fn cleanup_raw(obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_cleanup_json<@KIND@>(obj_json) { _obj => .Cleaned }?
+    }
+}
+"#
+
+priv const API_RECONCILER_TESTS_TEMPLATE: str = r#"namespace @SLUG@.reconciler
+
+priv fn sample_@SNAKE@(message: str) -> @KIND@ {
+    @KIND@ {
+        metadata: marrow.core.ObjectMeta.named("@SAMPLE_NS@", "sample"),
+        spec: @KIND@Spec { message: message.clone() },
+    }
+}
+
+test "@SNAKE@_message_reaches_its_config_map" {
+    let cluster = marrow.kube.MemoryCluster.new()
+        .with_resource(@SNAKE@_gvr(), marrow.kube.ResourceOptions.@MEMORY_SCOPE@())
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let events = marrow.ctrl.MemoryEvents.new()
+    defer marrow.ctrl.MemoryEvents.close(move events)
+    let sample = cluster.seed<@KIND@>("@SAMPLE_NS@", sample_@SNAKE@("hello"))?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { marrow.kube.Api.Memory(cluster), marrow.ctrl.EventRecorder.Memory(events), @KIND@Reconciler } {
+            // The first round only adds the finalizer.
+            for _ in 0..2 { let _ = marrow.ctrl.reconcile_one<@KIND@>(sample.metadata.key())? }
+            let config = marrow.kube.get<marrow.k8s.ConfigMap>(@TEST_CHILD_NS@, "sample-@DASHED@")?
+            assert config.data == .Some(marrow.core.StringMap.new().with("message", "hello"))
+            assert config.metadata.is_owned_by(sample.metadata.uid)
+        }
+    }
+}
+"#
+
+priv const API_VERIFY_TESTS_TEMPLATE: str = r#"namespace @SLUG@.reconciler
+
+test "@SNAKE@_satisfies_all_five_marrow_invariants" {
+    let sample = sample_@SNAKE@("hello")
+    let config_maps = marrow.kube.Resource.gvr<marrow.k8s.ConfigMap>()
+    let spec = marrow.verify.ModelSpec.new("@DASHED@", @SNAKE@_gvr(), sample.metadata.key(), std.json.encode(sample))
+        .with_spec_variants(["{\"message\":\"changed\"}"])
+        .with_child_gvr(config_maps)
+        // Fails when a changed message never reaches the ConfigMap.
+        .with_required_use(config_maps, .Patch)
+        // Fails when the reconciler or its watches need a right that is not declared.
+        .with_role(@SNAKE@_rules())
+        .with_watches(@SNAKE@_controller().watched())
+    provide { marrow.verify.Runtime, @KIND@Reconciler } {
+        let verdict = marrow.verify.verify_model<@KIND@>(spec, marrow.verify.Config.quick())
+        verdict.assert_proved()
+        let unused = verdict.unused_rights()
+        for i in 0..unused.len() {
+            std.test.fail_msg("@SNAKE@_rules allows ${unused[i].render()}, which neither the reconciler nor its watches use")
+        }
+    }
+}
+"#
+
+/// Fills a template for one API.
+priv fn fill_api(template: str, slug: str, api: ApiEntry) -> str {
+    let cluster = api.scope == "Cluster"
+    let snake = camel_to_snake(api.kind)
+    fill(template, [
+        ("SLUG", slug.clone()),
+        ("KIND", api.kind.clone()),
+        ("SNAKE", snake.clone()),
+        // Unique within a project, because no two of its kinds share a snake case name.
+        ("DASHED", snake.replace("_", "-")),
+        ("GROUP", api.group.clone()),
+        ("VERSION", api.version.clone()),
+        ("API_VERSION", "${api.group}/${api.version}"),
+        ("PLURAL", api.plural.clone()),
+        ("SCOPE", if cluster { "Cluster" } else { "Namespaced" }),
+        ("NAMESPACED", "${!cluster}"),
+        ("CHILD_NS", if cluster { "\"$${OPERATOR_NAME}-system\"" } else { "owner.metadata.ns" }),
+        // Events are namespaced; those of cluster-scoped objects belong in `default`.
+        ("EVENT_NS", if cluster { "\"default\"" } else { "obj.metadata.ns.clone()" }),
+        ("SAMPLE_NS", if cluster { "" } else { "default" }),
+        ("TEST_CHILD_NS", if cluster { "\"$${OPERATOR_NAME}-system\"" } else { "\"default\"" }),
+        ("MEMORY_SCOPE", if cluster { "cluster_scoped_with_status" } else { "namespaced_with_status" }),
+    ])
+}
+
+priv const OPERATOR_FILE: str = "pkg/reconciler/operator.blood"
+
+/// Whether the operator needs rights outside its own namespace.
+priv fn needs_cluster_role(cfg: ProjectConfig) -> bool {
+    for i in 0..cfg.apis.len() {
+        if cfg.apis[i].scope == "Cluster" { return true }
+    }
+    false
+}
+
+/// Renders what the APIs of a project have in common: the list of CRDs and the role.
+priv fn render_operator_blood(cfg: ProjectConfig) -> str {
+    let crds: Vec<str> = []
+    let rules: str = ""
+    for i in 0..cfg.apis.len() {
+        let snake = camel_to_snake(cfg.apis[i].kind)
+        crds.push("${snake}_crd()")
+        rules.push("        .rules(${snake}_rules())\n")
+    }
+    let labels = "        .label(\"app.kubernetes.io/managed-by\", \"marrow\")\n        .label(\"app.kubernetes.io/name\", OPERATOR_NAME)\n"
+    // RBAC cannot limit `create` by name, so only the other verbs name the manager's lease.
+    let lease = "        .rule(marrow.schema.PolicyRule.for_gvr(leases, [.Create]))\n        .rule(marrow.schema.PolicyRule.for_gvr(leases, [.Get, .Update]).resource_names([\"$${OPERATOR_NAME}-leader\"]))\n"
+    let leases = "    let leases = marrow.core.Gvr.new(\"coordination.k8s.io\", \"v1\", \"leases\")\n"
+    let out: str = ""
+    out.push("namespace ${ident_slug(cfg.name)}.reconciler\n\n")
+    out.push("// 'marrow create api' rewrites this file. Change the functions it calls instead: a right belongs in the\n")
+    out.push("// `_rules` function of the API that needs it.\n\n")
+    out.push("/// Every CRD of this operator.\n")
+    out.push("pub fn operator_crds() -> Vec<marrow.schema.CrdSpec> {\n    [${std.text.join(crds, ", ")}]\n}\n\n")
+    if needs_cluster_role(cfg) {
+        out.push("/// What the operator may do, in every namespace. Lease rights are not here, because they would also\n")
+        out.push("/// apply to the control plane's leases. See `operator_leader_role`.\n")
+        out.push("pub fn operator_role(name: str) -> marrow.schema.ClusterRoleSpec {\n")
+        out.push("    marrow.schema.ClusterRoleSpec.new(name)\n${labels}${rules}}\n\n")
+        out.push("/// Leader election in the operator's own namespace.\n")
+        out.push("pub fn operator_leader_role(name: str) -> marrow.schema.RoleSpec {\n")
+        out.push("${leases}    marrow.schema.RoleSpec.new(\"$${OPERATOR_NAME}-system\", name)\n${labels}${lease}}\n")
+    } else {
+        out.push("/// What the operator may do in its own namespace: the rights of every API, and one lease for leader\n")
+        out.push("/// election.\n")
+        out.push("pub fn operator_role(name: str) -> marrow.schema.RoleSpec {\n")
+        out.push("${leases}    marrow.schema.RoleSpec.new(\"$${OPERATOR_NAME}-system\", name)\n${labels}${rules}${lease}}\n")
+    }
+    out
+}

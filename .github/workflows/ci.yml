@@ -126,10 +126,11 @@ jobs:
           trap 'rm -rf "$smoke_dir"' EXIT
           "$RUNNER_TEMP/marrow-ci" init --domain example.io --name smoke-op --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind CronJob --dir "$smoke_dir"
+          "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind Report --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create webhook --group batch --version v1 --kind CronJob --defaulting --validating --dir "$smoke_dir"
           # Manifests come from the project's own code, so vendor and lock before generating them.
           mkdir -p "$smoke_dir/vendor"
-          grep -o 'vendor/[a-z_]*' "$smoke_dir/workspace.blood" | sort -u | while read -r package; do
+          grep -o 'vendor/[a-z0-9_]*' "$smoke_dir/workspace.blood" | sort -u | while read -r package; do
             cp -R "pkg/${package#vendor/}" "$smoke_dir/$package"
           done
           cp LICENSE "$smoke_dir/vendor/"

@@ -28,20 +28,21 @@ impl cli.Command for ManagerArgs {
     }
 }
 
-/// Reconciles a CronJob when it or one of its Jobs changes. Suspended objects wait for a change, so
-/// the optional periodic resync skips them.
-priv fn cronjobs() -> marrow.ctrl.ControllerSpec<examples.cronjob.CronJob> {
-    marrow.ctrl.ControllerSpec.new<examples.cronjob.CronJob>(NAME)
-        .owns(marrow.ctrl.kind<marrow.k8s.Job>())
-        .resync_when({ obj => !obj.spec.suspend })
-}
+/// The controllers of this operator, one for each API. They share this process, its lease and its
+/// watches, and each has its own queue.
+@derive(Copy)
+priv enum Part { CronJob }
 
 priv fn run_controllers(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
     marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
-    provide { marrow.ctrl.EventRecorder.Live(NAME), examples.cronjob.CronJobReconciler } {
-        try marrow.ctrl.http.run_manager(rt, [NAME]) { _name, slot => slot.run(cronjobs()) }
+    provide { marrow.ctrl.EventRecorder.Live(NAME) } {
+        try marrow.ctrl.http.run_manager(rt, [Part.CronJob]) { part, slot =>
+            match part {
+                .CronJob => provide { examples.cronjob.CronJobReconciler } { slot.run(examples.cronjob.cronjob_controller()) }
+            }
+        }
     }
 }
 
@@ -73,7 +74,7 @@ priv fn dispatch(args: ManagerArgs) -> u8 needs {
     std.tasks.Tasks,
 } {
     if args.operator.print_crd {
-        return marrow.ctrl.http.print_manifest(NAME, try examples.cronjob.crd_spec().to_yaml())
+        return marrow.ctrl.http.print_manifest(NAME, try marrow.schema.crds_to_yaml([examples.cronjob.crd_spec()]))
     }
     if args.operator.print_rbac {
         return marrow.ctrl.http.print_manifest(NAME, try examples.cronjob.rbac_spec().to_yaml())

@@ -6,7 +6,6 @@ Package {
         Dep { name: "marrow_core", caps: [] }
         Dep { name: "marrow_schema", caps: [] }
         Dep { name: "marrow_kube", caps: [] }
-        Dep { name: "marrow_k8s", caps: [] }
         Dep { name: "marrow_kube_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "marrow_kube_ffitls", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "marrow_ctrl", caps: [] }

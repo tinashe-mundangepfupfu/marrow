@@ -347,6 +347,34 @@ pub fn modify<T: Resource + std.Json>(
     patch<T>(ns, name, .Merge, body)?
 }
 
+/// Creates an object, or changes the stored one, so that nothing is left for `change` to change.
+///
+/// `empty` names the object and is what `change` starts from when there is none. Otherwise this is
+/// `modify<T>`, and like it sends no write when nothing changes. Needs the RBAC verbs `get`,
+/// `create` and `patch`.
+///
+/// When the object appears or changes in the meantime, the call fails (`Error.is_already_exists`,
+/// `Error.is_conflict`). Let the reconciler return the error and run again.
+pub fn create_or_modify<T: Resource + std.Json>(
+    empty: T,
+    change: (T) -> T fails E,
+) -> T needs { Api } fails { Error, E } {
+    let meta = Resource.meta(empty)
+    let stored = try Api.get(Resource.gvr<T>(), effective_ns<T>(meta.ns), meta.name)
+    match stored {
+        .Ok(raw) => {
+            let current = decode_typed<T>(raw, "kube.create_or_modify")?
+            let changed = change(current)?
+            let .Some(body) = modify_patch<T>(raw, current, changed)? else { return current }
+            patch<T>(meta.ns, meta.name, .Merge, body)?
+        }
+        .Err(err) => {
+            if !err.is_not_found() { fail err.clone() }
+            create<T>(meta.ns, change(empty)?)?
+        }
+    }
+}
+
 /// Patches a typed resource `T` via `Api`.
 pub fn patch<T: Resource + std.Json>(ns: str, name: str, patch_type: marrow.core.PatchType, body: str) -> T needs { Api } fails { Error } {
     let raw = Api.patch(Resource.gvr<T>(), effective_ns<T>(ns), name, patch_type, body)?

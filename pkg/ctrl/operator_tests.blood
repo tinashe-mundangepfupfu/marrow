@@ -743,6 +743,14 @@ priv fn after_change(
     keys_to_reconcile(spec, mut seen, event, if deleted { .None } else { .Some(json) })?.len()
 }
 
+test "A controller names everything that its role must let it list and watch" {
+    let watched: Vec<str> = []
+    let gvrs = site_controller().watched()
+    for i in 0..gvrs.len() { watched.push(gvrs[i].resource.clone()) }
+    assert watched[0] == "sites"
+    assert watched.len() == site_controller().rules.len()
+}
+
 test "on_change decides which updates count, but never hides a deletion" {
     let spec = ControllerSpec.new<Site>("site").on_change(Predicate.label_changed<Site>("tier"))
     let seen = controller_view_new(spec)

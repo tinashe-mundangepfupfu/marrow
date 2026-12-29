@@ -464,6 +464,38 @@ priv fn probe_tool(program: str, args: [str]) -> Option<str> needs { std.sys.Pro
     }
 }
 
+/// Compares marrow.json with the programs that must know every API. Two branches that each add an API
+/// can merge into a project that builds and leaves one of them without a controller.
+priv fn check_apis(mut report: DoctorReport, dir: str) needs { std.sys.Fs } {
+    let known: Option<bool> = try path_exists(join_path(dir, PROJECT_CONFIG_FILE))
+    // Marrow's own repository is a workspace without a project file.
+    if known != .Some(true) { return }
+    let cfg = load_project(dir) catch {
+        err => {
+            doctor_add_check(mut report, .Fail, "apis", err.message, err.hint)
+            return
+        }
+    }
+    let missing: Vec<str> = []
+    for i in 0..cfg.apis.len() {
+        let snake = camel_to_snake(cfg.apis[i].kind)
+        for (file, code) in [("cmd/manager/main.blood", "${snake}_controller()"), (OPERATOR_FILE, "${snake}_rules()"), (OPERATOR_FILE, "${snake}_crd()")] {
+            let text: Option<str> = try std.sys.Fs.read_text(join_path(dir, file))
+            if !(text ?? "").contains(code) { missing.push("${code} in ${file}") }
+        }
+    }
+    if missing.is_empty() {
+        doctor_add_check(mut report, .Pass, "apis", "every API in marrow.json has a controller, a CRD and rights (${cfg.apis.len()})", "")
+    } else {
+        doctor_add_check(mut report,
+            .Fail,
+            "apis",
+            "missing ${std.text.join(missing, ", ")}",
+            "add it by hand, or commit your work and run 'marrow init --force' with the same --name and --domain",
+        )
+    }
+}
+
 priv fn run_doctor(dir: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process } {
     let report = DoctorReport {}
     let ws_path = join_path(dir, "workspace.blood")
@@ -600,6 +632,8 @@ priv fn run_doctor(dir: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process
             )
         }
     }
+
+    check_apis(mut report, dir)
 
     match probe_tool("blood", ["--version"]) {
         .Some(line) => {

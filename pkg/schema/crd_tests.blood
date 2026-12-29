@@ -406,4 +406,6 @@ test "AC-111 CRD YAML output is byte-identical across shuffled metadata and prop
     let yaml_b = crd_b.to_yaml()?
     assert yaml_a == yaml_b
     assert crd_a.to_yaml()? == yaml_a
+    assert crds_to_yaml([crd_a.clone()])? == yaml_a
+    assert crds_to_yaml([crd_a, crd_b])? == "${yaml_a}---\n${yaml_b}"
 }

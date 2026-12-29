@@ -36,19 +36,20 @@ impl cli.Command for ManagerArgs {
     }
 }
 
-/// Reconciles a @TITLE@ when it@CHILDREN@ changes. Suspended objects wait for a change, so
-/// the optional periodic resync skips them.
-priv fn @PLURAL@() -> marrow.ctrl.ControllerSpec<@KIND@> {
-    marrow.ctrl.ControllerSpec.new<@KIND@>(NAME)
-@OWNS@        .resync_when({ obj => !obj.spec.suspend })
-}
+/// The controllers of this operator, one for each API. They share this process, its lease and its
+/// watches, and each has its own queue.
+@derive(Copy)
+priv enum Part { @PARTS@ }
 
 priv fn run_controllers(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
     marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
-    provide { marrow.ctrl.EventRecorder.Live(NAME), @RECONCILER@ } {
-        try marrow.ctrl.http.run_manager(rt, [NAME]) { _name, slot => slot.run(@PLURAL@()) }
+    provide { marrow.ctrl.EventRecorder.Live(NAME) } {
+        try marrow.ctrl.http.run_manager(rt, [@PART_LIST@]) { part, slot =>
+            match part {
+@ARMS@            }
+        }
     }
 }
 
@@ -80,7 +81,7 @@ priv fn dispatch(args: ManagerArgs) -> u8 needs {
     std.tasks.Tasks,
 } {
     if args.operator.print_crd {
-        return marrow.ctrl.http.print_manifest(NAME, try @CRD@.to_yaml())
+        return marrow.ctrl.http.print_manifest(NAME, try marrow.schema.crds_to_yaml(@CRDS@))
     }
     if args.operator.print_rbac {
         return marrow.ctrl.http.print_manifest(NAME, try @RBAC@.to_yaml())
@@ -124,7 +125,7 @@ priv const WEBHOOK_TEMPLATE: str = r#"namespace @NAMESPACE@
 priv const NAME: str = "@NAME@"
 priv const SIGNAL_POLL_NS: u64 = 100_000_000u64
 
-/// Flags of the `@KIND@` admission webhook server.
+/// Flags of the admission webhook server for `@KIND@`.
 @derive(std.Eq, std.Show, cli.Command)
 @cli.Command(about: "HTTPS admission webhook server for @TITLE@")
 pub struct WebhookArgs {
@@ -178,7 +179,7 @@ priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) ->
     0u8
 }
 
-/// Entrypoint of the `@KIND@` admission webhook server.
+/// Entrypoint of the admission webhook server for `@KIND@`.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, marrow.ctrl.http.StderrLog, marrow.webhook.tls.OpenSsl } {
         cli.run_as<WebhookArgs>(NAME, @VERSION@) { args =>
@@ -224,16 +225,21 @@ COPY --from=build /manager /manager
 ENTRYPOINT ["/manager"]
 "#
 
-/// What differs between two managers. Every code field is a Blood expression or type.
+/// One controller of a manager. `reconciler` and `spec` are Blood expressions.
+priv struct ManagerPart {
+    priv kind: str,
+    priv reconciler: str,
+    priv spec: str,
+}
+
+/// What differs between two managers. `crds`, `rbac` and `version` are Blood expressions.
 priv struct ManagerSpec {
     priv package_name: str,
     priv code_ns: str,
     priv name: str,
-    priv kind: str,
-    priv kind_type: str,
-    priv child_type: Option<str>,
-    priv reconciler: str,
-    priv crd: str,
+    priv title: str,
+    priv parts: Vec<ManagerPart>,
+    priv crds: str,
     priv rbac: str,
     priv version: str,
     priv api_package: str,
@@ -269,20 +275,23 @@ priv fn fill(template: str, values: Vec<(str, str)>) -> str {
 }
 
 priv fn render_manager_main(m: ManagerSpec) -> str {
-    let (owns, children) = match m.child_type {
-        .Some(child) => ("        .owns(marrow.ctrl.kind<${child}>())\n", " or one of its Jobs")
-        .None => ("", "")
+    let parts: Vec<str> = []
+    let list: Vec<str> = []
+    let arms: str = ""
+    for i in 0..m.parts.len() {
+        let part = m.parts[i]
+        parts.push(part.kind.clone())
+        list.push("Part.${part.kind}")
+        arms.push("                .${part.kind} => provide { ${part.reconciler} } { slot.run(${part.spec}) }\n")
     }
     fill(MANAGER_TEMPLATE, [
         ("NAMESPACE", m.code_ns.clone()),
         ("NAME", m.name.clone()),
-        ("KIND", m.kind_type.clone()),
-        ("TITLE", m.kind.clone()),
-        ("RECONCILER", m.reconciler.clone()),
-        ("PLURAL", "${std.text.ascii_lower_str(m.kind)}s"),
-        ("OWNS", owns),
-        ("CHILDREN", children),
-        ("CRD", m.crd.clone()),
+        ("TITLE", m.title.clone()),
+        ("PARTS", std.text.join(parts, ", ")),
+        ("PART_LIST", std.text.join(list, ", ")),
+        ("ARMS", arms),
+        ("CRDS", m.crds.clone()),
         ("RBAC", m.rbac.clone()),
         ("VERSION", m.version.clone()),
     ])
@@ -298,7 +307,6 @@ priv fn render_manager_package(m: ManagerSpec) -> str {
     out.push("        Dep { name: \"marrow_core\", caps: [] }\n")
     out.push("        Dep { name: \"marrow_schema\", caps: [] }\n")
     out.push("        Dep { name: \"marrow_kube\", caps: [] }\n")
-    out.push("        Dep { name: \"marrow_k8s\", caps: [] }\n")
     out.push("        Dep { name: \"marrow_kube_http\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
     out.push("        Dep { name: \"marrow_kube_ffitls\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
     out.push("        Dep { name: \"marrow_ctrl\", caps: [] }\n")

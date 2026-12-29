@@ -494,6 +494,7 @@ priv fn cronjob_proof_spec() -> marrow.verify.ModelSpec {
         .with_child_gvr(marrow.kube.Resource.gvr<marrow.k8s.Job>())
         .with_required_use(marrow.kube.Resource.gvr<marrow.k8s.Job>(), .Create)
         .with_role(rbac_spec().rules)
+        .with_watches(cronjob_controller().watched())
         .with_spec_variants([v2, v3])
 }
 

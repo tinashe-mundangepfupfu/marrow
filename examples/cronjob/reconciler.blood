@@ -326,3 +326,11 @@ pub layer CronJobReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Ap
         }?
     }
 }
+
+/// Reconciles a CronJob when it or one of its Jobs changes. Suspended objects wait for a change, so
+/// the optional periodic resync skips them.
+pub fn cronjob_controller() -> marrow.ctrl.ControllerSpec<CronJob> {
+    marrow.ctrl.ControllerSpec.new<CronJob>("marrow-cronjob")
+        .owns(marrow.ctrl.kind<marrow.k8s.Job>())
+        .resync_when({ obj => !obj.spec.suspend })
+}

@@ -325,7 +325,7 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(must_read_text("/ws/README.md").contains("marrow create api"))
         assert_true(must_read_text("/ws/cmd/manager/package.blood").contains("caps: [.Stdio]"))
         assert_true(must_read_text("/ws/cmd/manager/main.blood").contains("Run 'marrow create api"))
-        let vendor = ["core", "schema", "kube", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls", "ctrl_http"]
+        let vendor = ["core", "schema", "kube", "k8s", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls", "ctrl_http"]
         for i in 0..vendor.len() {
             let member = "vendor/${vendor[i]}"
             assert_true(ws_blood.contains(member))
@@ -342,8 +342,8 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(err2.is_empty())
         assert_true(out2.contains("batch.example.io/v1 CronJob"))
         let manager = must_read_text("/ws/cmd/manager/main.blood")
-        assert_true(manager.contains("marrow.ctrl.ControllerSpec.new<demo_op.reconciler.CronJob>(NAME)"))
-        assert_true(!manager.contains("@"))
+        assert_true(manager.contains("slot.run(demo_op.reconciler.cron_job_controller())"))
+        assert_true(!manager.replace("@derive(Copy)", "").contains("@"))
         let readme = must_read_text("/ws/README.md")
         assert_true(readme.contains("blood pkg lock"))
         assert_true(readme.contains("docker build -t demo-op:dev ."))
@@ -355,18 +355,23 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(types_src.contains("impl marrow.kube.Resource for CronJob"))
         assert_true(types_src.contains("impl marrow.ctrl.StatusResource for CronJob"))
         assert_true(types_src.contains("pub fn cron_job_crd()"))
-        assert_true(types_src.contains("pub fn cron_job_rbac("))
-        assert_true(must_read_text("/ws/pkg/reconciler/cron_job_verify_tests.blood").contains(".with_role(cron_job_rbac(\"manager\").rules)"))
-        assert_true(types_src.contains("for_gvr(events, [.Create])"))
-        assert_true(types_src.contains("for_gvr(leases, [.Create])"))
-        assert_true(types_src.contains("for_gvr(leases, [.Get, .Update]).resource_names([\"$${OPERATOR_NAME}-leader\"])"))
+        assert_true(types_src.contains("pub fn cron_job_rules("))
+        for file in api_files() {
+            let text = must_read_text(file)
+            for key in ["@SLUG", "@KIND", "@SNAKE", "@DASHED", "@GROUP", "@VERSION", "@API", "@PLURAL", "@SCOPE", "@NAMESPACED", "@CHILD", "@EVENT", "@SAMPLE", "@TEST", "@MEMORY"] {
+                std.test.assert_msg(!text.contains(key), "${file} still contains ${key}")
+            }
+        }
+        let operator_src = must_read_text("/ws/pkg/reconciler/operator.blood")
+        assert_true(operator_src.contains("for_gvr(leases, [.Create])"))
+        assert_true(operator_src.contains("for_gvr(leases, [.Get, .Update]).resource_names([\"$${OPERATOR_NAME}-leader\"])"))
 
         let rec_src = must_read_text("/ws/pkg/reconciler/cron_job_reconciler.blood")
         assert_true(rec_src.contains("pub layer CronJobReconciler"))
         assert_true(rec_src.contains("cronjobs.batch.example.io/finalizer"))
 
         let verify_src = must_read_text("/ws/pkg/reconciler/cron_job_verify_tests.blood")
-        assert_true(verify_src.contains("marrow.verify.InvariantSuite.all()"))
+        assert_true(verify_src.contains(".with_role(cron_job_rules())"))
 
         assert_true(types_src.split("std.Json, marrow.schema.TypeSchema)").len() == 3)
         let schema_src = must_read_text("/ws/pkg/reconciler/cron_job_schema_tests.blood")
@@ -419,6 +424,7 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(out7.contains("[PASS] toolchain:"))
         assert_true(out7.contains("[PASS] toolchain-pin:"))
         assert_true(out7.contains("[PASS] caps:"))
+        assert_true(out7.contains("[PASS] apis:"))
         assert_true(out7.contains("Summary: OK"))
     }
 }
@@ -655,6 +661,7 @@ priv fn api_files() -> Vec<str> {
     [
         "/ws/pkg/reconciler/cron_job_types.blood",
         "/ws/pkg/reconciler/cron_job_reconciler.blood",
+        "/ws/pkg/reconciler/cron_job_reconciler_tests.blood",
         "/ws/pkg/reconciler/cron_job_schema_tests.blood",
         "/ws/pkg/reconciler/cron_job_verify_tests.blood",
     ]
@@ -798,37 +805,67 @@ test "adding_a_webhook_handler_needs_force_and_keeps_the_first_one" {
     }
 }
 
-test "second_api_or_version_is_refused_even_with_force" {
+priv fn create_api(kind: str, extra: Vec<str>) -> Vec<str> {
+    with_args(["create", "api", "--group", "batch", "--version", "v1", "--dir", "/ws", "--kind", kind.clone()], extra)
+}
+
+test "a_second_api_joins_the_manager_the_role_and_the_webhook_server" {
     provide { std.sys.MemFs, FakeProcessOk } {
         must_run(init_args())
         must_run(api_args())
-        let project = must_read_text("/ws/marrow.json")
+        must_run(webhook_args())
+        let first = must_read_text("/ws/pkg/reconciler/cron_job_types.blood")
+        must_run(create_api("HTTPRoute", []))
+        must_run(with_args(["create", "webhook", "--group", "batch", "--version", "v1", "--kind", "HTTPRoute", "--dir", "/ws"], ["--validating"]))
 
-        let (c1, _, err1) = run_with_args(["create", "api", "--group", "apps", "--version", "v1", "--kind", "Widget", "--dir", "/ws", "--force"])
-        assert_true(c1 == 1)
-        assert_true(err1.contains("supports one API"))
-        assert_true(!(std.sys.Fs.exists("/ws/pkg/reconciler/widget_types.blood")?))
+        assert_true(must_read_text("/ws/pkg/reconciler/cron_job_types.blood") == first)
+        let manager = must_read_text("/ws/cmd/manager/main.blood")
+        assert_true(manager.contains("priv enum Part { CronJob, HTTPRoute }"))
+        assert_true(manager.contains("[Part.CronJob, Part.HTTPRoute]"))
+        assert_true(manager.contains(".HTTPRoute => provide { demo_op.reconciler.HTTPRouteReconciler } { slot.run(demo_op.reconciler.http_route_controller()) }"))
+        let operator = must_read_text("/ws/pkg/reconciler/operator.blood")
+        assert_true(operator.contains("[cron_job_crd(), http_route_crd()]"))
+        assert_true(operator.contains(".rules(cron_job_rules())\n        .rules(http_route_rules())"))
+        assert_true(operator.split("leases, [.Create]").len() == 2)
+        assert_true(must_read_text("/ws/cmd/manifests/main.blood").split("rbac/role.yaml").len() == 2)
+        let server = must_read_text("/ws/cmd/webhook/main.blood")
+        for route in ["cron_job_mutate_path, mutate_cron_job", "cron_job_validate_path, validate_cron_job", "http_route_validate_path, validate_http_route"] {
+            std.test.assert_msg(server.contains(route), route)
+        }
+        assert_true(!server.contains("mutate_http_route"))
+        let readme = must_read_text("/ws/README.md")
+        assert_true(readme.contains("delete cronjobs.batch.example.io/sample httproutes.batch.example.io/sample"))
 
-        let (c2, _, err2) = run_with_args(["create", "api", "--group", "batch", "--version", "v2", "--kind", "CronJob", "--dir", "/ws", "--force"])
-        assert_true(c2 == 1)
-        assert_true(err2.contains("already exists at version v1"))
-        assert_true(must_read_text("/ws/marrow.json") == project)
+        // One cluster-scoped API turns the shared role into a ClusterRole.
+        must_run(create_api("Zone", ["--scope", "cluster"]))
+        assert_true(must_read_text("/ws/pkg/reconciler/operator.blood").contains("operator_role(name: str) -> marrow.schema.ClusterRoleSpec"))
+
+        // A manager that lost an API still builds, so doctor has to notice.
+        must_write_text("/ws/cmd/manager/main.blood", manager.replace("http_route_controller", "cron_job_controller"))
+        let (_, out, _) = run_with_args(["doctor", "--dir", "/ws"])
+        assert_true(out.contains("missing http_route_controller() in cmd/manager/main.blood, zone_controller() in cmd/manager/main.blood"))
     }
 }
 
-test "manifest_program_lists_each_kind_once_for_older_multi_api_projects" {
-    let cfg = project_config_new("demo-op", "example.io", "0.0.26")
-    let api = ApiEntry { group: "batch.example.io", version: "v1alpha1", kind: "CronJob", plural: "cronjobs", scope: "Cluster" }
-    cfg.apis.push(api.clone())
-    api.version = "v1"
-    cfg.apis.push(api.clone())
-    api.kind = "Widget"
-    cfg.apis.push(api)
-    let src = render_manifests_main_blood(cfg)
-    assert_true(src.starts_with("// Generated by Marrow. Do not edit"))
-    assert_true(src.split("cron_job_crd()").len() == 2)
-    assert_true(src.split("widget_crd()").len() == 2)
-    assert_true(src.split("rbac/role.yaml").len() == 2)
+test "an_api_that_clashes_with_another_is_refused_even_with_force" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        must_run(init_args())
+        must_run(create_api("HTTPRoute", []))
+        let project = must_read_text("/ws/marrow.json")
+        let types = must_read_text("/ws/pkg/reconciler/http_route_types.blood")
+        for (args, message) in [
+            (with_args(["create", "api", "--group", "batch", "--version", "v2", "--kind", "HTTPRoute", "--dir", "/ws"], []), "already exists at version v1"),
+            (create_api("HttpRoute", ["--plural", "others"]), "same names"),
+            (create_api("HTTPRouteSpec", []), "same names"),
+            (create_api("Route", ["--plural", "httproutes"]), "already uses the resource name httproutes.batch.example.io"),
+            (with_args(["create", "api", "--group", "apps", "--version", "v1", "--kind", "HTTPRoute", "--dir", "/ws"], []), "same names"),
+        ] {
+            let (code, _, err) = run_with_args(with_args(args.clone(), ["--force"]))
+            std.test.assert_msg(code == 1 && err.contains(message), "expected '${message}', got: ${err}")
+        }
+        assert_true(must_read_text("/ws/marrow.json") == project)
+        assert_true(must_read_text("/ws/pkg/reconciler/http_route_types.blood") == types)
+    }
 }
 
 test "gen_reports_a_failed_or_missing_manifest_program_and_writes_nothing" {
@@ -895,7 +932,7 @@ test "create_replaces_generated_project_files_but_never_edited_ones" {
         assert_true(must_read_text("/ws/marrow.json") == before)
         assert_true(!(std.sys.Fs.exists("/ws/pkg/reconciler/cron_job_types.blood")?))
         must_run(with_args(api_args(), ["--force"]))
-        assert_true(must_read_text("/ws/cmd/manager/main.blood").contains("run_manager(rt, [NAME])"))
+        assert_true(must_read_text("/ws/cmd/manager/main.blood").contains("run_manager(rt, [Part.CronJob])"))
 
         // A webhook does not change the manager, so an edited manager is no obstacle. The README
         // belongs to the user once it differs.
@@ -905,12 +942,12 @@ test "create_replaces_generated_project_files_but_never_edited_ones" {
         assert_true(must_read_text("/ws/cmd/manager/main.blood") == "mine\n")
         assert_true(must_read_text("/ws/README.md") == "mine\n")
         let server = must_read_text("/ws/cmd/webhook/main.blood")
-        assert_true(server.contains("add_route(demo_op.reconciler.cron_job_mutate_path, mutate)"))
+        assert_true(server.contains("add_route(demo_op.reconciler.cron_job_mutate_path, mutate_cron_job)"))
         assert_true(!server.contains("validate"))
 
         let dockerfile = must_read_text("/ws/Dockerfile")
         must_run(with_args(webhook_args(), ["--validating", "--force"]))
-        assert_true(must_read_text("/ws/cmd/webhook/main.blood").contains("cron_job_validate_path, validate)"))
+        assert_true(must_read_text("/ws/cmd/webhook/main.blood").contains("cron_job_validate_path, validate_cron_job)"))
         assert_true(must_read_text("/ws/Dockerfile") == dockerfile)
     }
 }
@@ -938,11 +975,13 @@ priv fn cronjob_manager() -> ManagerSpec {
         package_name: "marrow_example_cronjob_manager",
         code_ns: "examples.cronjob.manager",
         name: "marrow-cronjob",
-        kind: "CronJob",
-        kind_type: "examples.cronjob.CronJob",
-        child_type: .Some("marrow.k8s.Job"),
-        reconciler: "examples.cronjob.CronJobReconciler",
-        crd: "examples.cronjob.crd_spec()",
+        title: "CronJob",
+        parts: [ManagerPart {
+            kind: "CronJob",
+            reconciler: "examples.cronjob.CronJobReconciler",
+            spec: "examples.cronjob.cronjob_controller()",
+        }],
+        crds: "[examples.cronjob.crd_spec()]",
         rbac: "examples.cronjob.rbac_spec()",
         version: "examples.cronjob.version()",
         api_package: "marrow_example_cronjob",
@@ -990,9 +1029,7 @@ test "cluster_scoped_api_keeps_lease_rights_out_of_the_cluster_role" {
     provide { std.sys.MemFs, FakeProcessOk } {
         must_run(init_args())
         must_run(with_args(api_args(), ["--scope", "cluster"]))
-        let src = must_read_text("/ws/pkg/reconciler/cron_job_types.blood")
-        let after = src.split("pub fn cron_job_rbac(")[1].clone()
-        let parts = after.split("pub fn cron_job_leader_rbac(")
+        let parts = must_read_text("/ws/pkg/reconciler/operator.blood").split("pub fn operator_leader_role(")
         assert_true(parts.len() == 2)
         assert_true(parts[0].contains("ClusterRoleSpec") && !parts[0].contains("(leases"))
         assert_true(parts[1].contains("RoleSpec.new(") && parts[1].contains("(leases, [.Create])"))

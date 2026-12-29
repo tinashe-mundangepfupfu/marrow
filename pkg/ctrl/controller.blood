@@ -78,6 +78,12 @@ pub struct ControllerSpec<T> {
     priv queue_config: RateLimiterConfig,
 }
 
+/// The resources that this controller lists and watches, its primary type first. The operator's role
+/// must allow both for each: pass them to `marrow.verify.ModelSpec.with_watches` to prove it.
+pub fn ControllerSpec.watched<T>(spec: ControllerSpec<T>) -> Vec<marrow.core.Gvr> {
+    [spec.rules[i].watched.gvr.clone() for i in 0..spec.rules.len()]
+}
+
 /// Starts the description of a controller of `T`. Without further calls it watches only `T` and
 /// reconciles an object when its `metadata.generation` changes, or its `resourceVersion` when the
 /// type has no generation.
