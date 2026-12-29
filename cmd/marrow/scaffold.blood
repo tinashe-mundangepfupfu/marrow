@@ -119,7 +119,7 @@ priv fn render_webhook_blood(slug: str, project_name: str, wh: WebhookEntry) -> 
     let snake = camel_to_snake(kind)
     let lower_kind = ascii_lower(kind)
     let svc_ns = "${project_name}-system"
-    let svc_name = "${project_name}-webhook-service"
+    let svc_name = "${project_name}-webhook"
     let out: str = ""
 
     out.push("namespace ${slug}.reconciler\n\n")

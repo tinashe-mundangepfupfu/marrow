@@ -348,7 +348,7 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(readme.contains("blood pkg lock"))
         assert_true(readme.contains("docker build -t demo-op:dev ."))
         assert_true(readme.contains("wait --for=condition=Ready cronjobs.batch.example.io/sample"))
-        assert_true(!readme.contains("webhook_tls"))
+        assert_true(!readme.contains("webhook_tls") && !readme.contains("--webhook-certs"))
 
         let types_src = must_read_text("/ws/pkg/reconciler/cron_job_types.blood")
         assert_true(types_src.contains("pub struct CronJobSpec"))
@@ -389,7 +389,18 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(wh_src.contains("handle_validate_cron_job"))
         assert_true(wh_src.contains("handle_mutate_cron_job"))
         assert_true(must_read_text("/ws/Dockerfile").contains("COPY --from=build /webhook /webhook\n"))
-        assert_true(must_read_text("/ws/README.md").contains("webhook_http webhook_tls"))
+        assert_true(wh_src.contains("NamespacedName.new(\"demo-op-system\", \"demo-op-webhook\")"))
+        let wh_readme = must_read_text("/ws/README.md")
+        for required in [
+            "webhook_http webhook_tls",
+            "--leader-elect --webhook-certs secret\n",
+            "--leader-elect --webhook-certs cert-manager\n",
+            "subjectAltName=DNS:demo-op-webhook.demo-op-system.svc",
+            "create secret tls demo-op-webhook-tls",
+            "rollout status deployment/demo-op-webhook --timeout=180s\nkubectl --context kind-demo-op apply -k deploy/registration\n",
+        ] {
+            std.test.assert_msg(wh_readme.contains(required), "README.md lacks ${required}")
+        }
         assert_true(must_read_text("/ws/workspace.blood").contains("\"cmd/webhook\""))
         for member in ["webhook_http", "webhook_tls"] {
             std.sys.Fs.make_dir_all("/ws/vendor/${member}")?

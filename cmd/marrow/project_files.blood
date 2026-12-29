@@ -179,6 +179,7 @@ priv fn push_vendor_commands(mut out: str, cfg: ProjectConfig) {
 /// exactly as written, from the project directory.
 priv fn render_readme(cfg: ProjectConfig) -> str {
     let name = cfg.name
+    let has_webhooks = !cfg.webhooks.is_empty()
     let out: str = ""
     out.push("# ${name}\n\n")
     if cfg.apis.is_empty() {
@@ -227,22 +228,38 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
         out.push("- Bind `config/rbac/leader-role.yaml` with a RoleBinding. It allows leader election in that namespace only.\n")
         out.push("- Pass `--probe-addr 0.0.0.0:8081`. The manager serves `/healthz`, `/readyz` and `/metrics` there.\n")
         out.push("- For two replicas, also pass `--leader-elect`. The lease is kept in the namespace of the pod.\n")
-        push_webhook_readme(mut out, cfg)
+        if has_webhooks {
+            out.push("- The image also contains `/webhook`, the HTTPS server for your webhooks. See `docs/WEBHOOKS.md` in the Marrow checkout.\n")
+        }
         return out
     }
     let ns = "${name}-system"
     let kubectl = "kubectl --context kind-${name} -n ${ns}"
     out.push("Generate `deploy/`, with a Kustomize directory and a Helm chart that run two replicas with leader election. An existing `deploy/` is never overwritten: move it aside to generate it again.\n\n")
+    if has_webhooks {
+        out.push("The webhook server needs a certificate. The commands below create a self-signed one for a first try. If your cluster has cert-manager, use \"Webhooks with cert-manager\" at the end instead.\n\n")
+    }
+    let certs = if has_webhooks { " --webhook-certs secret" } else { "" }
     out.push("```sh\n")
-    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --leader-elect\n")
+    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --leader-elect${certs}\n")
     out.push("```\n\n")
     out.push("Create a cluster and install the operator. The operator watches the namespace `${ns}`.\n\n")
     out.push("```sh\n")
     out.push("kind create cluster --name ${name} --wait 120s\n")
     out.push("kind load docker-image ${name}:dev --name ${name}\n")
+    if has_webhooks {
+        push_webhook_secret(mut out, name, kubectl)
+    }
     out.push("kubectl --context kind-${name} apply -k deploy/config\n")
     out.push("${kubectl} rollout status deployment/${name} --timeout=180s\n")
     out.push("```\n\n")
+    if has_webhooks {
+        out.push("Register the webhooks only when their server is ready. While a registered webhook does not answer, creating and updating your objects fails.\n\n")
+        out.push("```sh\n")
+        push_webhook_registration(mut out, name, kubectl)
+        out.push("```\n\n")
+        out.push("Keep this order for upgrades. To remove the operator, first run `kubectl delete -k deploy/registration`. The private key is still in the temporary directory `$$tls`; delete it when you no longer need it.\n\n")
+    }
     let samples: Vec<str> = []
     for i in 0..cfg.apis.len() {
         let api = cfg.apis[i]
@@ -271,16 +288,37 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
     out.push("${kubectl} delete ${std.text.join(samples, " ")} --timeout=60s\n")
     out.push("kind delete cluster --name ${name}\n")
     out.push("```\n")
-    push_webhook_readme(mut out, cfg)
+    if has_webhooks {
+        push_webhook_cert_manager(mut out, name, kubectl)
+    }
     out
 }
 
-priv fn push_webhook_readme(mut out: str, cfg: ProjectConfig) {
-    if cfg.webhooks.is_empty() {
-        return
-    }
-    out.push("\n## Webhooks\n\n")
-    out.push("The image also contains `/webhook`, an HTTPS server for the handlers in `pkg/reconciler`. It builds on Linux only. ")
-    out.push("The deployment generator does not install it. Follow `docs/WEBHOOKS.md` in the Marrow checkout with the image `${cfg.name}:dev`, ")
-    out.push("name the Service `${cfg.name}-webhook-service` in the namespace `${cfg.name}-system`, and apply `config/webhook/` with your `caBundle`.\n")
+/// The commands that create the certificate Secret before the server needs it.
+priv fn push_webhook_secret(mut out: str, name: str, kubectl: str) {
+    out.push("tls=$$(mktemp -d)\n")
+    out.push("openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=${name}-webhook \\\n")
+    out.push("    -addext subjectAltName=DNS:${name}-webhook.${name}-system.svc \\\n")
+    out.push("    -keyout \"$$tls/tls.key\" -out deploy/registration/ca.crt\n")
+    out.push("kubectl --context kind-${name} apply -f deploy/config/namespace.yaml\n")
+    out.push("${kubectl} create secret tls ${name}-webhook-tls --cert=deploy/registration/ca.crt --key=\"$$tls/tls.key\"\n")
+}
+
+priv fn push_webhook_registration(mut out: str, name: str, kubectl: str) {
+    out.push("${kubectl} rollout status deployment/${name}-webhook --timeout=180s\n")
+    out.push("kubectl --context kind-${name} apply -k deploy/registration\n")
+}
+
+/// Not run by `scripts/e2e-scaffold.sh`, which has no cert-manager.
+priv fn push_webhook_cert_manager(mut out: str, name: str, kubectl: str) {
+    out.push("\n## Webhooks with cert-manager\n\n")
+    out.push("cert-manager must run in the cluster before the first `kubectl` command. It creates and renews the certificate.\n\n")
+    out.push("```sh\n")
+    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --leader-elect --webhook-certs cert-manager\n")
+    out.push("kubectl --context kind-${name} apply -k deploy/config\n")
+    out.push("${kubectl} wait --for=condition=Ready certificate/${name}-webhook --timeout=120s\n")
+    out.push("${kubectl} get secret ${name}-webhook-tls -o jsonpath='{.data.ca\\.crt}' | base64 -d | openssl x509 -out deploy/registration/ca.crt\n")
+    push_webhook_registration(mut out, name, kubectl)
+    out.push("```\n\n")
+    out.push("For the Helm chart in `deploy/chart`, production certificates, upgrades and removal, see `docs/WEBHOOKS.md` in the Marrow checkout.\n")
 }
