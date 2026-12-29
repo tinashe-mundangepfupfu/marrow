@@ -356,7 +356,8 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(types_src.contains("impl marrow.ctrl.StatusResource for CronJob"))
         assert_true(types_src.contains("pub fn cron_job_crd()"))
         assert_true(types_src.contains("pub fn cron_job_rbac("))
-        assert_true(types_src.contains("for_gvr(events, [.Create, .Patch])"))
+        assert_true(must_read_text("/ws/pkg/reconciler/cron_job_verify_tests.blood").contains(".with_role(cron_job_rbac(\"manager\").rules)"))
+        assert_true(types_src.contains("for_gvr(events, [.Create])"))
         assert_true(types_src.contains("for_gvr(leases, [.Create])"))
         assert_true(types_src.contains("for_gvr(leases, [.Get, .Update]).resource_names([\"$${OPERATOR_NAME}-leader\"])"))
 

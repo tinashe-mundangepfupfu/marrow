@@ -504,6 +504,8 @@ test "AC-605: CronJobReconciler formally proves all 5 universal invariants under
         let verdict = marrow.verify.verify_model<CronJob>(cronjob_proof_spec(), cronjob_proof_config())
         verdict.assert_proved()
         assert verdict.used(marrow.kube.Resource.gvr<Job>(), .Create)
+        // The role grants nothing that the operator does not need.
+        assert verdict.unused_rights().is_empty()
     }
 }
 

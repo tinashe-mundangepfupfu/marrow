@@ -315,51 +315,6 @@ pub fn replace<T: Resource + std.Json>(obj: T) -> T needs { Api } fails { Error 
     decode_typed<T>(raw, "kube.replace")?
 }
 
-/// Fails when `change` touched a field that says which object, or which version of it, was read.
-priv fn check_same_object(before: JsonVal, after: JsonVal) fails { Error } {
-    for field in ["apiVersion", "kind"] {
-        if json_obj_get_cloned(before, field) != json_obj_get_cloned(after, field) {
-            fail Error.InvalidRequest {
-                message: "modify cannot change $field",
-                hint: "change the object it passes in and leave $field as it is",
-            }
-        }
-    }
-    let before_meta = json_obj_get_cloned(before, "metadata") ?? JsonVal.Null
-    let after_meta = json_obj_get_cloned(after, "metadata") ?? JsonVal.Null
-    for field in ["name", "namespace", "uid", "resourceVersion"] {
-        if json_obj_get_cloned(before_meta, field) != json_obj_get_cloned(after_meta, field) {
-            fail Error.InvalidRequest {
-                message: "modify cannot change metadata.$field",
-                hint: "change the object it passes in and leave metadata.$field as it is",
-            }
-        }
-    }
-}
-
-/// The merge patch from `before` to `after`, `.None` when they are equal. Both went through `T`, so
-/// neither a field unknown to `T` nor a default that `T` filled in counts as a change.
-///
-/// The patch carries the `resourceVersion` that was read. The API server answers it with a conflict
-/// once the object has another version, which includes a new object under the same name.
-priv fn modify_patch<T: Resource + std.Json>(before: T, after: T) -> Option<str> fails { Error } {
-    let old_doc = parse_json_val(std.json.encode(before))?
-    let new_doc = parse_json_val(std.json.encode(after))?
-    check_same_object(old_doc, new_doc)?
-    let .Some(patch) = merge_patch_between(old_doc, new_doc) else { return .None }
-    let version = Resource.meta(before).resource_version.clone()
-    if version.is_empty() {
-        fail Error.InvalidRequest {
-            message: "the object that was read has no metadata.resourceVersion",
-            hint: "modify needs it to detect concurrent changes",
-        }
-    }
-    let meta = json_obj_get_cloned(patch, "metadata") ?? JsonVal.Obj([])
-    json_obj_set(mut meta, "resourceVersion", JsonVal.Str(move version))
-    json_obj_set(mut patch, "metadata", move meta)
-    .Some(encode_json_val(patch))
-}
-
 /// The normal way to change an object.
 ///
 /// Reads the object, lets `change` return an edited copy, and sends only the fields that differ.
@@ -367,9 +322,13 @@ priv fn modify_patch<T: Resource + std.Json>(before: T, after: T) -> Option<str>
 ///
 /// When the object changed after it was read, fails with a conflict (`Error.is_conflict`) and
 /// changes nothing. It does not retry: let the reconciler return the error and run again. When
-/// `change` changes nothing, no write is sent. Needs the RBAC verbs `get` and `patch`.
+/// `change` changes nothing, no write is sent. Needs the RBAC verbs `get` and `patch`, and `list` to
+/// change a list of objects: the stored items are then read once more, past any cache.
 ///
-/// - A changed list is replaced whole, so its items lose the fields that `T` does not declare.
+/// - Items of a changed list keep their undeclared fields too. Items are followed by `name` when each
+///   has its own. Otherwise an equal item is the same one, and an item that differs is the edited one
+///   at the same place. When that is unclear and an undeclared field could get lost, the call fails
+///   before it writes. Removing items is fine, but not together with adding or renaming others.
 /// - Clearing an optional field, or removing a map key, removes it with everything below it.
 /// - `change` must leave `apiVersion`, `kind` and the name, namespace, uid and resourceVersion in
 ///   `metadata` alone. Otherwise the call fails before it writes.
@@ -382,7 +341,14 @@ pub fn modify<T: Resource + std.Json>(
 ) -> T needs { Api } fails { Error, E } {
     let current = get<T>(ns, name)?
     let changed = change(current)?
-    let .Some(body) = modify_patch<T>(current, changed)? else { return current }
+    let .Some(edit) = edit_between<T>(current, changed)? else { return current }
+    let raw = if changes_items(edit.known, edit.next) {
+        let found = Api.list(Resource.gvr<T>(), effective_ns<T>(ns), stored_object_query(name))?
+        stored_object(found, name, edit.version)?
+    } else {
+        JsonVal.Null
+    }
+    let body = patch_of_edit(edit, raw)?
     patch<T>(ns, name, .Merge, body)?
 }
 
@@ -499,7 +465,14 @@ pub fn write_modify<T: Resource + std.Json>(
 ) -> T needs { ReadApi, WriteApi } fails { Error, E } {
     let current = read_get<T>(ns, name)?
     let changed = change(current)?
-    let .Some(body) = modify_patch<T>(current, changed)? else { return current }
+    let .Some(edit) = edit_between<T>(current, changed)? else { return current }
+    let raw = if changes_items(edit.known, edit.next) {
+        let found = ReadApi.list(Resource.gvr<T>(), effective_ns<T>(ns), stored_object_query(name))?
+        stored_object(found, name, edit.version)?
+    } else {
+        JsonVal.Null
+    }
+    let body = patch_of_edit(edit, raw)?
     write_patch<T>(ns, name, .Merge, body)?
 }
 

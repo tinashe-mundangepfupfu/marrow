@@ -399,12 +399,14 @@ pub fn rbac_spec() -> marrow.schema.ClusterRoleSpec {
     let leases_gvr = marrow.core.Gvr.new("coordination.k8s.io", "v1", "leases")
 
     marrow.schema.ClusterRoleSpec.new("cronjob-operator-manager")
-        .rule(marrow.schema.PolicyRule.for_crd(crd, marrow.schema.Verb.read_write()))
-        .rule(marrow.schema.PolicyRule.for_status(cj_gvr))
+        .rule(marrow.schema.PolicyRule.for_crd(crd, [.Get, .List, .Watch, .Patch]))
+        .rule(marrow.schema.PolicyRule.new([cj_gvr.group.clone()], ["cronjobs/status"], [.Update]))
         .rule(marrow.schema.PolicyRule.for_finalizers(cj_gvr))
-        .rule(marrow.schema.PolicyRule.for_gvr(job_gvr, marrow.schema.Verb.read_write()))
-        .rule(marrow.schema.PolicyRule.for_gvr(events_gvr, [.Create, .Patch]))
-        .rule(marrow.schema.PolicyRule.for_gvr(leases_gvr, [.Get, .Create, .Update]))
+        .rule(marrow.schema.PolicyRule.for_gvr(job_gvr, [.List, .Watch, .Create, .Delete]))
+        .rule(marrow.schema.PolicyRule.for_gvr(events_gvr, [.Create]))
+        // RBAC cannot limit `create` by name.
+        .rule(marrow.schema.PolicyRule.for_gvr(leases_gvr, [.Create]))
+        .rule(marrow.schema.PolicyRule.for_gvr(leases_gvr, [.Get, .Update]).resource_names(["marrow-cronjob-leader"]))
 }
 
 /// Builds the `MutatingWebhookConfiguration` spec for `CronJob` defaulting.

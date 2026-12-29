@@ -19,6 +19,12 @@ pub struct LeaseSpec {
     /// Number of leadership transitions observed on this lease.
     @std.Json(omit_empty)
     pub lease_transitions: Option<u64> = .None,
+    /// How a holder is chosen in coordinated leader election. Kept, not used.
+    @std.Json(omit_empty)
+    pub strategy: Option<str> = .None,
+    /// Holder that coordinated leader election wants next. Kept, not used.
+    @std.Json(omit_empty)
+    pub preferred_holder: Option<str> = .None,
 }
 
 impl std.Default for LeaseSpec {
@@ -29,6 +35,8 @@ impl std.Default for LeaseSpec {
             acquire_time: .None,
             renew_time: .None,
             lease_transitions: .None,
+            strategy: .None,
+            preferred_holder: .None,
         }
     }
 }
@@ -307,6 +315,7 @@ pub fn LeaseGuard.try_acquire(
             acquire_time: .Some(next_acquire.clone()),
             renew_time: .Some(now_rfc.clone()),
             lease_transitions: .Some(next_transitions),
+            ..existing.spec.clone()
         },
     }
 
@@ -375,6 +384,7 @@ pub fn LeaseGuard.renew(
                 acquire_time: .Some(g.acquire_time.clone()),
                 renew_time: .Some(secs_to_micro_time(now_secs)),
                 lease_transitions: .Some(g.transitions),
+                ..existing.spec.clone()
             },
         }
 
@@ -444,6 +454,7 @@ pub fn LeaseGuard.release(move g: LeaseGuard) needs { marrow.kube.Api } {
             acquire_time: .Some(acquire_time),
             renew_time: existing.spec.renew_time.clone(),
             lease_transitions: .Some(transitions),
+            ..existing.spec.clone()
         },
     }
     let updated_res = try marrow.kube.replace<Lease>(released)

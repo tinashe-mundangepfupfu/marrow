@@ -15,14 +15,14 @@ Marrow lets you run the same reconciler against an in-memory Kubernetes API and 
 
 ## What works and what is not ready
 
-This list is about v0.4.0 ([release notes](docs/releases/v0.4.0.md)). v0.3.0 has none of the reliability work.
+This list is about v0.4.1 ([release notes](docs/releases/v0.4.1.md), which also list the defects of v0.4.0).
 
 Works, and is tested on disposable kind clusters:
 
 - Two replicas with leader election: handover on shutdown and after a freeze, rolling updates, and a broken version that stalls its own rollout. [Details](docs/DEPLOYMENT.md#replicas-and-leader-election)
 - Recovery without a restart by hand from rejected writes, dropped watches, rotated tokens and an unreachable API server.
 - Admission webhooks over HTTPS with certificate reload, on Linux. [Details](docs/WEBHOOKS.md)
-- Manifests and roles generated from your own code.
+- Manifests and roles generated from your own code, a proof that runs under that role, and a test that your types match their CRD schema.
 
 Not ready:
 
@@ -32,11 +32,9 @@ Not ready:
 - One primary and one owned resource type per process.
 - Release images are Linux AMD64 only.
 
-Breaking change since v0.3.0: the manifests run two replicas with leader election.
-
 ## Install the CronJob operator
 
-[Marrow v0.4.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.0) runs on **Linux AMD64** nodes. Marrow is pre-1.0, so APIs can still change. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
+[Marrow v0.4.1](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.1) runs on **Linux AMD64** nodes. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
 
 Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
 
@@ -45,7 +43,7 @@ Check your target with `kubectl config current-context`, then choose **one** met
 ```sh
 helm upgrade --install marrow-cronjob \
   oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.4.0 \
+  --version 0.4.1 \
   --namespace marrow-system --create-namespace \
   --wait --timeout 3m
 ```
@@ -53,7 +51,7 @@ helm upgrade --install marrow-cronjob \
 ### kubectl
 
 ```sh
-kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.4.0/install.yaml
+kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.4.1/install.yaml
 ```
 
 ### Verify the installation
@@ -62,7 +60,7 @@ kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/downl
 kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
 ```
 
-[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.4.0/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
+[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.4.1/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
 
 ## Quickstart
 
@@ -134,7 +132,10 @@ test "CronJobReconciler checks all five invariants" {
         marrow.kube.Resource.gvr<CronJob>(),
         marrow.core.NamespacedName.new("default", "demo"),
         initial,
-    ).with_child_gvr(marrow.kube.Resource.gvr<Job>())
+    )
+        .with_child_gvr(marrow.kube.Resource.gvr<Job>())
+        .with_required_use(marrow.kube.Resource.gvr<Job>(), .Create)
+        .with_role(rbac_spec().rules)
 
     let cfg = marrow.verify.Config.quick()
         .with_trials(10u64)
@@ -151,6 +152,31 @@ test "CronJobReconciler checks all five invariants" {
 A failed reconcile is requeued with backoff and logged, whatever the error. Return `Error.permanent` when a retry cannot help. The harness never sends an extra event after an injected fault, so a controller that drops a key fails verification.
 
 The [verification harness](pkg/verify) checks idempotency, convergence, finalizer termination, orphaned children and conflict safety within the configured bounds. When a check fails, it shrinks the sequence of events and returns a replay token (`mv1_…`).
+
+- `with_role` runs the proof under the operator's own role. A call that the role does not allow fails the proof, which names the verb and the resource. `verdict.unused_rights()` lists what the role allows and the proof never used.
+- `with_required_use` fails a proof that never made that call. Without it, a proof still fails when the operator never wrote to its child type.
+
+A proof covers the situations it explored, not every possible one.
+
+## Change an object
+
+Use `marrow.kube.modify<T>`. It reads the object, passes it to your function and sends only the fields you changed. Fields that your type does not declare stay as they are.
+
+```blood
+let job = marrow.kube.modify<Job>(ns, name) { job =>
+    let next = job.clone()
+    next.metadata.labels.set("team", "billing")
+    next
+}?
+```
+
+- If someone else changed the object in the meantime, the call fails with a conflict and changes nothing. Return the error from your reconciler, which then runs again.
+- Items of a changed list keep their undeclared fields too. Marrow follows items by `name` when each has its own, otherwise by content and place. When it is unclear which stored item a new one is and a field could get lost, the call fails before it writes and names the field. Declare the field, or add and remove items in separate calls. Renaming an item counts as removing one and adding another.
+- An item without a name that you replace at its place counts as edited, so it keeps the undeclared fields of the old one.
+- The role needs `get` and `patch`, and `list` to change a list of objects.
+- Change the status with `patch_status<T>`.
+
+`marrow.kube.replace<T>` stores exactly the object you pass and deletes every field that your type does not declare.
 
 ## Run the CronJob manager
 
