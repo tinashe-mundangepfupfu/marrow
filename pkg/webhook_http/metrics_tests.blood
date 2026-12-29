@@ -1,0 +1,106 @@
+namespace marrow.webhook.http
+
+priv fn answer_ok(_body: str) -> Result<str, marrow.webhook.Error> { .Ok("{}") }
+
+priv fn answer_bad(_body: str) -> Result<str, marrow.webhook.Error> { .Err(marrow.webhook.Error.invalid_review("bad")) }
+
+priv fn answer_broken(_body: str) -> Result<str, marrow.webhook.Error> {
+    .Err(marrow.webhook.Error.invalid_config("x", "y", "z"))
+}
+
+/// Takes at least 20 ms.
+priv fn answer_slowly(_body: str) -> Result<str, marrow.webhook.Error> {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(20_000_000u64)
+    std.sync.WaitFlag.close(move flag)
+    .Ok("{}")
+}
+
+priv fn metrics_router() -> Router {
+    let r = Router.new()
+    r.add_route("/ok", answer_ok)
+    r.add_route("/bad", answer_bad)
+    r.add_route("/broken", answer_broken)
+    r.add_route("/slow", answer_slowly)
+    r
+}
+
+priv fn review(path: str, content_type: str) -> str {
+    "POST ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: ${content_type}\r\nContent-Length: 2\r\n\r\n{}"
+}
+
+test "Webhook requests are counted by path and status, and the metrics port serves them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let metrics_listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move metrics_listener)
+        let port = std.sys.Net.local_port(listener)?
+        let metrics_port = std.sys.Net.local_port(metrics_listener)?
+        let router = metrics_router()
+        let metrics = WebhookMetrics.new(router)
+        defer WebhookMetrics.close(move metrics)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let (before, after, elsewhere) = scope {
+            let metrics_server = fork { (try serve_metrics_on(metrics_listener, metrics, stop)).is_ok() }
+            let client = fork {
+                let first = exchange(metrics_port, get("/metrics")) ?? "failed"
+                for path in ["/ok", "/ok?timeout=5s", "/bad", "/broken", "/slow", "/made-up"] {
+                    let _ = exchange(port, review(path, "application/json")) ?? "failed"
+                }
+                let _ = exchange(port, review("/ok", "text/plain")) ?? "failed"
+                let _ = exchange(port, get("/ok")) ?? "failed"
+                let second = exchange(metrics_port, get("/metrics")) ?? "failed"
+                let third = exchange(metrics_port, get("/healthz")) ?? "failed"
+                stop.store(true, std.sync.Ordering.SeqCst)
+                (move first, move second, move third)
+            }
+            let served = try serve_webhooks_on(listener, ServerConfig.default(), router, stop, Liveness.new(), metrics)
+            let got = client.join_ok()
+            assert served.is_ok()
+            assert metrics_server.join_ok()
+            move got
+        }
+        assert before.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n")
+        let start = marrow.core.MetricSamples.parse(before.split("\r\n\r\n")[1])?
+        for path in ["/ok", "/bad", "/broken", "/slow"] {
+            for code in ["200", "500"] {
+                assert start.value("controller_runtime_webhook_requests_total{webhook=\"${path}\",code=\"${code}\"}") == .Some(0.0)
+            }
+            assert start.value("controller_runtime_webhook_requests_in_flight{webhook=\"${path}\"}") == .Some(0.0)
+            assert start.value("controller_runtime_webhook_latency_seconds_count{webhook=\"${path}\"}") == .Some(0.0)
+        }
+
+        let read = marrow.core.MetricSamples.parse(after.split("\r\n\r\n")[1])?
+        for (path, code, count) in [
+            ("/ok", "200", 2.0f64), ("/ok", "400", 1.0f64), ("/ok", "405", 1.0f64), ("/ok", "500", 0.0f64),
+            ("/bad", "400", 1.0f64), ("/broken", "500", 1.0f64), ("/slow", "200", 1.0f64),
+        ] {
+            assert read.value("controller_runtime_webhook_requests_total{webhook=\"${path}\",code=\"${code}\"}") == .Some(count)
+        }
+        assert read.value("controller_runtime_webhook_latency_seconds_count{webhook=\"/ok\"}") == .Some(4.0)
+        assert read.value("controller_runtime_webhook_requests_in_flight{webhook=\"/ok\"}") == .Some(0.0)
+        let slow = read.value("controller_runtime_webhook_latency_seconds_sum{webhook=\"/slow\"}") ?? 0.0
+        assert slow >= 0.02 && slow < 10.0
+        // Anybody can ask for any path, so unknown ones get no time series.
+        assert !after.contains("made-up")
+        assert elsewhere.starts_with("HTTP/1.1 404")
+    }
+}
+
+test "A request that is being handled counts as in flight" {
+    let metrics = WebhookMetrics.new(metrics_router())
+    defer WebhookMetrics.close(move metrics)
+    let gauge = "controller_runtime_webhook_requests_in_flight{webhook=\"/ok\"}"
+    request_begun(metrics, "/ok")
+    assert marrow.core.MetricSamples.parse(metrics.render_prometheus())?.value(gauge) == .Some(1.0)
+    request_answered(metrics, "/ok", 200, 5)
+    assert marrow.core.MetricSamples.parse(metrics.render_prometheus())?.value(gauge) == .Some(0.0)
+}
+
+test "The metrics port has no default address, and a bad one is refused" {
+    assert ServerConfig.default().metrics_socket_addr()? is .None
+    assert ServerConfig.default().with_metrics_addr("127.0.0.1:8080").metrics_socket_addr()? == .Some((0x7f00_0001u32, 8080u16))
+    let .Err(err) = try ServerConfig.default().with_metrics_addr("8080").socket_addr() else { assert false; return }
+    assert std.text.show(err).contains("metrics_addr")
+}

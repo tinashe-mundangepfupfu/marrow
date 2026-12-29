@@ -1,5 +1,16 @@
 namespace marrow.ctrl.http
 
+/// A controller that reports to `metrics` and has one object waiting in its queue.
+priv fn busy_controller(
+    name: str,
+    metrics: marrow.ctrl.MetricsRegistry,
+) -> marrow.ctrl.Controller<marrow.ctrl.Lease> {
+    let ctrl = marrow.ctrl.Controller.new<marrow.ctrl.Lease>(marrow.ctrl.ControllerConfig.new(name))
+        .with_metrics(metrics)
+    ctrl.enqueue(marrow.core.NamespacedName.new("default", "a"))
+    ctrl
+}
+
 test "AC-312 handle_probe_request serves /healthz, /readyz, /metrics, 404, and 405" {
     let cfg = ProbeServerConfig.default()
     let probes = marrow.ctrl.ProbeRegistry.new()
@@ -44,18 +55,15 @@ test "AC-312 handle_probe_request serves /healthz, /readyz, /metrics, 404, and 4
     assert r_ok.body == "ok\n"
 
     // 3. /metrics serves Prometheus 0.0.4 text format with exact Content-Type
-    metrics.inc_reconcile("cronjob", "ok")
-    metrics.observe_reconcile_duration_ms("cronjob", 25)
-    metrics.set_workqueue_depth("cronjob", 2)
-    metrics.inc_api_request("get", "jobs", "200")
+    let ctrl = busy_controller("cronjob", metrics)
+    defer marrow.ctrl.Controller.close(move ctrl)
 
     let m = handle_probe_request(cfg, probes, metrics, "GET", "/metrics")
     assert m.status == 200u16
     assert m.content_type == "text/plain; version=0.0.4; charset=utf-8"
-    assert m.body.contains("marrow_reconcile_total{controller=\"cronjob\",result=\"ok\"} 1\n")
-    assert m.body.contains("marrow_reconcile_duration_seconds_count{controller=\"cronjob\"} 1\n")
-    assert m.body.contains("marrow_workqueue_depth{controller=\"cronjob\"} 2\n")
-    assert m.body.contains("marrow_api_requests_total{verb=\"get\",resource=\"jobs\",code=\"200\"} 1\n")
+    let read = marrow.core.MetricSamples.parse(m.body)?
+    assert read.value("controller_runtime_reconcile_total{controller=\"cronjob\",result=\"success\"}") == .Some(0.0)
+    assert read.value("workqueue_depth{name=\"cronjob\",controller=\"cronjob\",priority=\"\"}") == .Some(1.0)
 
     // 4. Unknown path -> 404; non-GET -> 405
     let nf = handle_probe_request(cfg, probes, metrics, "GET", "/unknown")
@@ -76,8 +84,8 @@ test "AC-312 socketless http.Call.Loopback end-to-end probe and metrics HTTP pip
 
     probes.register_liveness("manager", true)
     probes.register_readiness("leader", false)
-    metrics.inc_reconcile("widget", "ok")
-    metrics.inc_api_request("list", "widgets", "200")
+    let ctrl = busy_controller("widget", metrics)
+    defer marrow.ctrl.Controller.close(move ctrl)
 
     provide {
         ProbeApp(cfg, probes, metrics),
@@ -104,8 +112,7 @@ test "AC-312 socketless http.Call.Loopback end-to-end probe and metrics HTTP pip
         let ct = r_metrics.headers.get("content-type") ?? ""
         assert ct == "text/plain; version=0.0.4; charset=utf-8"
         let body = std.text.from_utf8(r_metrics.body)?
-        assert body.contains("marrow_reconcile_total{controller=\"widget\",result=\"ok\"} 1\n")
-        assert body.contains("marrow_api_requests_total{verb=\"list\",resource=\"widgets\",code=\"200\"} 1\n")
+        assert body.contains("workqueue_adds_total{name=\"widget\",controller=\"widget\"} 1\n")
 
         // 4. GET /nope -> 404 Not Found
         let r_404 = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/nope"))?

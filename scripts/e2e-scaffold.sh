@@ -85,7 +85,7 @@ metric() {
         k get --raw "/api/v1/namespaces/$ns/pods/$pod:8081/proxy/metrics" | grep "^$1" || true
     done
 }
-one_leader() { [[ "$(metric marrow_leader | grep -c ' 1$')" == 1 ]]; }
+one_leader() { [[ "$(metric leader_election_master_status | grep -c ' 1$')" == 1 ]]; }
 status_denied() {
     [[ "$(k auth can-i update "$crd" --subresource=status --as="system:serviceaccount:$ns:$name" || true)" == no ]]
 }
@@ -137,7 +137,7 @@ eventually 30 message_is first 'a new message'
 
 check 'one leader, and reconciles are counted'
 eventually 30 one_leader
-metric marrow_reconcile_total | grep -E ' [1-9][0-9]*$'
+metric controller_runtime_reconcile_total | grep -E ' [1-9][0-9]*$'
 
 check 'lease rights end at the own lease'
 can_i() { # expected answer, namespace, arguments

@@ -477,6 +477,18 @@ pub fn reconcile_one_timed<T: marrow.kube.Resource + std.Json>(
     key: marrow.core.NamespacedName,
     timeout: Option<std.time.Duration>,
 ) -> ReconcileReport needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let timed_out = false
+    reconcile_within<T>(controller_name, key, timeout, mut timed_out)?
+}
+
+/// `reconcile_one_timed`, which also tells whether `timeout` ended the reconcile. The error alone
+/// does not, because a reconciler can fail with `Error.Timeout` itself.
+priv fn reconcile_within<T: marrow.kube.Resource + std.Json>(
+    controller_name: str,
+    key: marrow.core.NamespacedName,
+    timeout: Option<std.time.Duration>,
+    mut timed_out: bool,
+) -> ReconcileReport needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let .Some(limit) = timeout else {
         return reconcile_one<T>(key)?
     }
@@ -485,6 +497,7 @@ pub fn reconcile_one_timed<T: marrow.kube.Resource + std.Json>(
         try reconcile_one<T>(key)
     } catch {
         std.tasks.Timeout {} => {
+            timed_out = true
             let elapsed_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
             fail Error.Timeout {
                 controller: controller_name.clone(),
@@ -494,6 +507,28 @@ pub fn reconcile_one_timed<T: marrow.kube.Resource + std.Json>(
         }
     }
     res?
+}
+
+/// Counts a finished reconcile that began at `start_ns`.
+priv fn record_reconcile(
+    metrics: MetricsRegistry,
+    controller: u64,
+    done: Result<ReconcileReport, Error>,
+    start_ns: u64,
+) {
+    let result = match done {
+        .Ok(report) => match report.outcome {
+            .Done => ReconcileResult.Success
+            .Requeue => ReconcileResult.Requeue
+            // Without a delay the object is reconciled again at once.
+            .RequeueAfter(delay) => if delay.ns > 0 { ReconcileResult.RequeueAfter } else { ReconcileResult.Requeue }
+        }
+        .Err(err) => {
+            if !err.should_requeue() { count_terminal_error(metrics, controller) }
+            ReconcileResult.Error
+        }
+    }
+    count_reconcile(metrics, controller, result, ns_between(start_ns, ratelimit_now_ns()))
 }
 
 /// Controller coordinating a `WorkQueue<NamespacedName>`, typestate `ReconcileHandler`, and
@@ -506,7 +541,12 @@ pub struct Controller<T> {
     priv cfg: ControllerConfig,
     priv workqueue: WorkQueue<marrow.core.NamespacedName>,
     priv metrics: MetricsRegistry,
-    priv marker_count: u64,
+    /// This controller's index in `metrics`.
+    priv metrics_index: u64,
+}
+
+priv fn effective_workers(config: ControllerConfig) -> u64 {
+    std.num.max<u64>(config.concurrency, 1u64)
 }
 
 /// Constructs a `Controller<T>` configured with `config`.
@@ -514,26 +554,32 @@ pub fn Controller.new<T: marrow.kube.Resource + std.Json>(
     config: ControllerConfig,
 ) -> Controller<T> {
     let q = WorkQueue.new<marrow.core.NamespacedName>(config.queue_config)
+    let metrics = MetricsRegistry.new()
+    let index = add_controller(metrics, config.name, effective_workers(config))
+    report_queue_to(q, metrics, index)
     Controller {
         cfg: config.clone(),
         workqueue: move q,
-        metrics: MetricsRegistry.new(),
-        marker_count: 0,
+        metrics: move metrics,
+        metrics_index: index,
     }
 }
 
-/// Attaches a shared `MetricsRegistry` to `ctrl`, replacing its internal default registry.
+/// Attaches a shared `MetricsRegistry` to `ctrl`, replacing its internal default registry. All
+/// counters of the controller appear there at once, with the value 0.
 pub fn Controller.with_metrics<T: marrow.kube.Resource + std.Json>(
     move ctrl: Controller<T>,
     metrics: MetricsRegistry,
 ) -> Controller<T> {
-    let Controller { cfg, workqueue, metrics: old_metrics, marker_count } = move ctrl
+    let Controller { cfg, workqueue, metrics: old_metrics, metrics_index: _ } = move ctrl
     MetricsRegistry.close(move old_metrics)
+    let index = add_controller(metrics, cfg.name, effective_workers(cfg))
+    report_queue_to(workqueue, metrics, index)
     Controller {
         cfg: move cfg,
         workqueue: move workqueue,
         metrics: metrics.share(),
-        marker_count: marker_count,
+        metrics_index: index,
     }
 }
 
@@ -557,7 +603,6 @@ pub fn Controller.enqueue<T: marrow.kube.Resource + std.Json>(
     key: marrow.core.NamespacedName,
 ) {
     ctrl.workqueue.add(key)
-    ctrl.metrics.set_workqueue_depth(ctrl.cfg.name, ctrl.workqueue.len())
 }
 
 /// Executes one typestate reconcile cycle directly for `key` without popping from the queue.
@@ -565,31 +610,15 @@ pub fn Controller.reconcile_key<T: marrow.kube.Resource + std.Json>(
     ctrl: Controller<T>,
     key: marrow.core.NamespacedName,
 ) -> ReconcileReport needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock } fails { Error } {
+    let start_ns = ratelimit_now_ns()
     let res = try reconcile_one<T>(key)
-    match res {
-        .Ok(report) => {
-            let label = match report.outcome {
-                .Done => "ok"
-                .Requeue => "requeue"
-                .RequeueAfter(_) => "requeue_after"
-            }
-            ctrl.metrics.inc_reconcile(ctrl.cfg.name, label)
-            ctrl.metrics.observe_reconcile_duration_ms(ctrl.cfg.name, report.elapsed_ms)
-            report
-        }
-        .Err(err) => {
-            ctrl.metrics.inc_reconcile(ctrl.cfg.name, "error")
-            fail err
-        }
-    }
+    record_reconcile(ctrl.metrics, ctrl.metrics_index, res, start_ns)
+    res?
 }
 
 priv fn resolve_ticket_from_report(
     move ticket: WorkTicket<marrow.core.NamespacedName>,
     report: ReconcileReport,
-    metrics: MetricsRegistry,
-    controller_name: str,
-    queue: WorkQueue<marrow.core.NamespacedName>,
 ) needs { std.sys.Clock } {
     if report.action is .FinalizerAdded {
         WorkTicket.requeue_after(move ticket, std.time.nanos(0))
@@ -600,7 +629,6 @@ priv fn resolve_ticket_from_report(
             .RequeueAfter(delay) => WorkTicket.requeue_after(move ticket, delay)
         }
     }
-    metrics.set_workqueue_depth(controller_name, queue.len())
 }
 
 /// Resolves the ticket of a failed reconcile. Shared by `step_once` and `worker_loop` so the
@@ -608,16 +636,12 @@ priv fn resolve_ticket_from_report(
 priv fn resolve_ticket_from_error(
     move ticket: WorkTicket<marrow.core.NamespacedName>,
     err: Error,
-    metrics: MetricsRegistry,
-    controller_name: str,
-    queue: WorkQueue<marrow.core.NamespacedName>,
 ) needs { std.sys.Clock } {
     if err.should_requeue() {
         WorkTicket.requeue(move ticket)
     } else {
         WorkTicket.ack(move ticket)
     }
-    metrics.set_workqueue_depth(controller_name, queue.len())
 }
 
 /// Pops one immediately ready `WorkTicket` via `try_pop()`, runs the typestate lifecycle,
@@ -627,18 +651,17 @@ pub fn Controller.step_once<T: marrow.kube.Resource + std.Json>(
 ) -> Option<ReconcileReport> needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock } fails { Error } {
     let ticket_opt = ctrl.workqueue.try_pop()
     let .Some(ticket) = move ticket_opt else {
-        ctrl.metrics.set_workqueue_depth(ctrl.cfg.name, ctrl.workqueue.len())
         return .None
     }
     let key = ticket.key().clone()
     let res = try ctrl.reconcile_key(key)
     match res {
         .Ok(report) => {
-            resolve_ticket_from_report(move ticket, report, ctrl.metrics, ctrl.cfg.name, ctrl.workqueue)
+            resolve_ticket_from_report(move ticket, report)
             .Some(move report)
         }
         .Err(err) => {
-            resolve_ticket_from_error(move ticket, err, ctrl.metrics, ctrl.cfg.name, ctrl.workqueue)
+            resolve_ticket_from_error(move ticket, err)
             fail err
         }
     }
@@ -699,6 +722,7 @@ priv fn worker_loop<T: marrow.kube.Resource + std.Json>(
     cfg: ControllerConfig,
     queue: WorkQueue<marrow.core.NamespacedName>,
     metrics: MetricsRegistry,
+    metrics_index: u64,
     cancel: std.tasks.CancelToken,
 ) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks, std.Log } {
     while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
@@ -707,38 +731,33 @@ priv fn worker_loop<T: marrow.kube.Resource + std.Json>(
             return
         }
         let key = ticket.key().clone()
-        let res = try reconcile_one_timed<T>(
-            cfg.name,
-            key,
-            cfg.reconcile_timeout,
-        )
+        let start_ns = ratelimit_now_ns()
+        let timed_out = false
+        let res = try reconcile_within<T>(cfg.name, key, cfg.reconcile_timeout, mut timed_out)
+        if timed_out { count_timeout(metrics, metrics_index) }
+        record_reconcile(metrics, metrics_index, res, start_ns)
         match res {
-            .Ok(report) => {
-                let label = match report.outcome {
-                    .Done => "ok"
-                    .Requeue => "requeue"
-                    .RequeueAfter(_) => "requeue_after"
-                }
-                metrics.inc_reconcile(cfg.name, label)
-                metrics.observe_reconcile_duration_ms(cfg.name, report.elapsed_ms)
-                resolve_ticket_from_report(move ticket, report, metrics, cfg.name, queue)
-            }
+            .Ok(report) => resolve_ticket_from_report(move ticket, report)
             .Err(err) => {
-                let err_label = match err {
-                    .Timeout { .. } => "timeout"
-                    _ => "error"
-                }
-                metrics.inc_reconcile(cfg.name, err_label)
                 std.Log.warn("reconcile failed", [
                     std.log.Field.Str("controller", cfg.name),
                     std.log.Field.Str("key", key.to_key()),
                     std.log.Field.Bool("requeue", err.should_requeue()),
                     std.log.Field.Str("error", std.text.show(err)),
                 ])
-                resolve_ticket_from_error(move ticket, err, metrics, cfg.name, queue)
+                resolve_ticket_from_error(move ticket, err)
             }
         }
     }
+}
+
+/// Longest time until an item that was put back with a short delay is noticed.
+priv const DUE_CHECK_NS: u64 = 5_000_000_000u64
+
+priv fn until_next_due(queue: WorkQueue<marrow.core.NamespacedName>) -> u64 needs { std.sys.Clock } {
+    let .Some(wait) = queue.next_delayed_wait() else { return DUE_CHECK_NS }
+    // Never 0, so that an item that cannot be promoted does not make this loop spin.
+    std.num.clamp<u64>(wait.ns.to_u64(), 1_000_000u64, DUE_CHECK_NS)
 }
 
 /// Runs `ctrl.cfg.concurrency` concurrent workers inside a structured `scope`, shutting down the
@@ -747,12 +766,12 @@ pub fn Controller.run_workers<T: marrow.kube.Resource + std.Json>(
     ctrl: Controller<T>,
     cancel: std.tasks.CancelToken,
 ) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks, std.Log } {
-    let workers = if ctrl.cfg.concurrency == 0 { 1u64 } else { ctrl.cfg.concurrency }
+    let workers = effective_workers(ctrl.cfg)
     scope {
         let cancel_watcher = fork {
             let q_stop = ctrl.workqueue.share()
             defer WorkQueue.close(move q_stop)
-            cancel.wait()
+            while !std.tasks.scope_cancelled() && !cancel.wait_timeout(until_next_due(q_stop)) { promote_due(q_stop) }
             q_stop.shut_down()
         }
         let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -762,7 +781,7 @@ pub fn Controller.run_workers<T: marrow.kube.Resource + std.Json>(
                 defer WorkQueue.close(move q_w)
                 let m_w = ctrl.metrics.share()
                 defer MetricsRegistry.close(move m_w)
-                worker_loop<T>(ctrl.cfg, q_w, m_w, cancel)
+                worker_loop<T>(ctrl.cfg, q_w, m_w, ctrl.metrics_index, cancel)
             }
             handles.push_linear(move h)
         }
@@ -777,7 +796,7 @@ pub fn Controller.run_workers<T: marrow.kube.Resource + std.Json>(
 pub fn Controller.close<T: marrow.kube.Resource + std.Json>(
     move ctrl: Controller<T>,
 ) {
-    let Controller { cfg: _, workqueue, metrics, marker_count: _ } = move ctrl
+    let Controller { cfg: _, workqueue, metrics, metrics_index: _ } = move ctrl
     workqueue.shut_down()
     WorkQueue.close(move workqueue)
     MetricsRegistry.close(move metrics)

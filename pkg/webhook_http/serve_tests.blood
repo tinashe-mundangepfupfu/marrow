@@ -48,6 +48,8 @@ test "serve_webhooks_on enforces max_body_bytes and returns once stopped" {
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         let config = ServerConfig.default().with_max_body_bytes(1_000u64)
+        let metrics = WebhookMetrics.new(echo_router())
+        defer WebhookMetrics.close(move metrics)
         let stop = std.sync.Atomic.new<bool>(false)
         let answers = scope {
             let client = fork {
@@ -56,7 +58,7 @@ test "serve_webhooks_on enforces max_body_bytes and returns once stopped" {
                 stop.store(true, std.sync.Ordering.SeqCst)
                 (move at_limit, move over_limit)
             }
-            let served = try serve_webhooks_on(listener, config, echo_router(), stop, Liveness.new())
+            let served = try serve_webhooks_on(listener, config, echo_router(), stop, Liveness.new(), metrics)
             let got = client.join_ok()
             assert served.is_ok()
             move got
@@ -134,6 +136,8 @@ test "serving webhooks notes that the handler loop runs" {
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         let liveness = Liveness.new()
+        let metrics = WebhookMetrics.new(echo_router())
+        defer WebhookMetrics.close(move metrics)
         liveness.note_acceptor(std.sys.Clock.now())
         let stop = std.sync.Atomic.new<bool>(false)
         assert !liveness.is_alive(std.sys.Clock.now())
@@ -142,7 +146,7 @@ test "serving webhooks notes that the handler loop runs" {
                 let _ = exchange(port, post(10u64)) ?? "failed"
                 stop.store(true, std.sync.Ordering.SeqCst)
             }
-            let served = try serve_webhooks_on(listener, ServerConfig.default(), echo_router(), stop, liveness)
+            let served = try serve_webhooks_on(listener, ServerConfig.default(), echo_router(), stop, liveness, metrics)
             client.join_ok()
             assert served.is_ok()
         }

@@ -137,10 +137,18 @@ def scale(args, cluster, start_manager):
             load()
         wait_converged(cluster, manager, args.timeout)
         elapsed = time.monotonic() - started
+        scrape_ms = []
+        for _ in range(args.scrapes):
+            before = time.monotonic()
+            page = manager.get("/metrics")
+            scrape_ms.append((time.monotonic() - before) * 1000)
     finally:
         manager.stop()
     if manager.status != 0:
         raise Failed("manager stopped with status %d" % manager.status)
+    if scrape_ms:
+        print("/metrics: %d bytes, %.1f ms median, %.1f ms at most" % (
+            len(page), statistics.median(scrape_ms), max(scrape_ms)))
     cpu, rss = manager.cpu_secs(), manager.peak_rss() / MB
     print("CronJobs  Jobs    all Ready  manager CPU  peak RSS")
     print("%-9d %-7d %7.1f s  %9.2f s  %5.0f MB" % (
@@ -237,15 +245,15 @@ def soak(args, cluster, start_manager, directory):
                 sample = {
                     "rss": metrics["process_resident_memory_bytes"] / MB,
                     "fds": metrics["process_open_fds"],
-                    "threads": metrics["process_threads"],
+                    "threads": "%d" % metrics["blood_threads"] if "blood_threads" in metrics else "-",  # Linux only
                     "cpu": metrics["process_cpu_seconds_total"],
                 }
                 if not sample["rss"] or not sample["fds"]:
                     raise Failed("/metrics has no process figures")
                 samples.append(sample)
-                print("%5d s  %6.1f  %11d  %7d  %5.1f  %10d  %s" % (
+                print("%5d s  %6.1f  %11d  %7s  %5.1f  %10d  %s" % (
                     clock - started, sample["rss"], sample["fds"], sample["threads"], sample["cpu"],
-                    metrics["marrow_reconcile_total"], last_fault), flush=True)
+                    metrics["controller_runtime_reconcile_total"], last_fault), flush=True)
                 last_fault = "-"
                 next_sample += args.sample_secs
             time.sleep(max(0.0, min(next_step, next_fault, next_sample) - time.monotonic()))
@@ -291,6 +299,8 @@ def main():
     one.add_argument("--objects", type=positive(int), default=500)
     one.add_argument("--live", action="store_true", help="create the objects after the manager is ready")
     one.add_argument("--timeout", type=positive(float), default=600.0)
+    one.add_argument("--scrapes", type=int, default=0,
+                     help="time this many reads of /metrics at the end (they add to the CPU figure)")
     one.add_argument("--max-cpu-secs", type=positive(float))
     one.add_argument("--max-rss-mb", type=positive(float))
     two = modes.add_parser("soak", parents=[common], help="steady load with faults, fails on growth")

@@ -37,7 +37,7 @@ pub struct OperatorConfig {
     pub api_burst: u64 = 30u64,
     /// When `true`, populates `marrow.ctrl.RawCache` from informers for zero-API-read steady state.
     pub enable_cache: bool = true,
-    /// When `true`, appends OS `process_*` Prometheus gauges to `/metrics`.
+    /// When `true`, appends the metrics of the process to `/metrics`.
     pub include_process_metrics: bool = true,
     /// When `true`, enables `coordination.k8s.io/v1` `Lease` leader election via `run_managed`.
     pub leader_elect: bool = false,
@@ -158,7 +158,7 @@ pub fn OperatorConfig.with_cache(move config: OperatorConfig, enabled: bool) -> 
     config
 }
 
-/// Enables or disables OS `process_*` Prometheus gauges on `/metrics`.
+/// Enables or disables the metrics of the process on `/metrics`.
 pub fn OperatorConfig.with_process_metrics(
     move config: OperatorConfig,
     enabled: bool,
@@ -278,6 +278,7 @@ pub fn OperatorRuntime.new(
     // Without a check a replica would report ready before `run_manager` has registered its own.
     probes.register_readiness("controllers", false)
     let metrics = marrow.ctrl.MetricsRegistry.new()
+    metrics.set_api_server(cluster_cfg.server_url)
     let limiter = marrow.ctrl.ApiRateLimiter.new(
         marrow.ctrl.ApiRateLimitConfig.new(config.api_qps, config.api_burst),
     )

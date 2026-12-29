@@ -1,112 +1,126 @@
 namespace marrow.ctrl.http
 
-test "parse_proc_status extracts Linux VmRSS, VmSize, and Threads in bytes and counts" {
-    let sample = """
-Name:\tmarrow-operator
-Umask:\t0022
-State:\tS (sleeping)
-Pid:\t42
-VmPeak:\t  204800 kB
-VmSize:\t  102400 kB
-VmRSS:\t   16384 kB
-Threads:\t4
-"""
-    let snap = parse_proc_status(sample)
-    assert snap.rss_bytes == 16384u64 * 1024u64
-    assert snap.vsz_bytes == 102400u64 * 1024u64
-    assert snap.threads == 4u64
-    assert snap.open_fds == 0u64
-
-    // Empty and malformed inputs default cleanly to zeros
-    assert parse_proc_status("") == ProcessSnapshot.default()
-    let bad = "VmRSS: not-a-number kB\nVmSize:\nThreads: nope\n"
-    assert parse_proc_status(bad) == ProcessSnapshot.default()
-}
-
-test "parse_ps_output parses macOS ps kB values, thread line counts, and open_fds" {
-    let snap = parse_ps_output("  4096 435300480\n", 5u64, 12u64)
-    assert snap.rss_bytes == 4096u64 * 1024u64
-    assert snap.vsz_bytes == 435300480u64 * 1024u64
-    assert snap.threads == 4u64
-    assert snap.open_fds == 12u64
-
-    // 1 line means header only (0 threads); 0 lines also yields 0 threads
-    let header_only = parse_ps_output("100 200", 1u64, 3u64)
-    assert header_only.rss_bytes == 100u64 * 1024u64
-    assert header_only.vsz_bytes == 200u64 * 1024u64
-    assert header_only.threads == 0u64
-    assert header_only.open_fds == 3u64
-
-    // Empty or malformed ps output never fails
-    let malformed = parse_ps_output("garbage", 0u64, 7u64)
-    assert malformed.rss_bytes == 0u64
-    assert malformed.vsz_bytes == 0u64
-    assert malformed.threads == 0u64
-    assert malformed.open_fds == 7u64
-}
-
-test "render_process_metrics emits standard Prometheus 0.0.4 gauge format" {
-    let snap = ProcessSnapshot {
-        rss_bytes: 16_777_216u64,
-        vsz_bytes: 104_857_600u64,
-        threads: 4u64,
-        open_fds: 12u64,
+priv fn linux_files() -> ProcFiles {
+    ProcFiles {
+        // Fields 3 to 24 of proc(5). The program is called `worker ) thread`.
+        stat: "42 (worker ) thread) S 1 2 3 4 5 6 7 8 9 10 101 23 999 999 20 0 9 0 250 104857600 4096\n",
+        status: "Name:\tx\nVmPeak:\t  204800 kB\nVmSize:\t  102400 kB\nVmRSS:\t   16384 kB\nThreads:\t9\n",
+        limits: """
+Limit                     Soft Limit           Hard Limit           Units     
+Max cpu time              unlimited            unlimited            seconds   
+Max open files            1024                 1048576              files     
+Max address space         unlimited            unlimited            bytes     
+""",
+        netstat: "TcpExt: SyncookiesSent InOctets\nTcpExt: 0 1\nIpExt: InNoRoutes InOctets OutOctets\nIpExt: 0 5000 700\n",
+        system_stat: "cpu  1 2 3\nintr 5 6\nbtime 1700000000\nprocesses 7\n",
     }
-    let text = render_process_metrics(snap)
-    assert text.contains("# HELP process_resident_memory_bytes Resident memory size in bytes.\n")
-    assert text.contains("# TYPE process_resident_memory_bytes gauge\n")
-    assert text.contains("process_resident_memory_bytes 16777216\n")
-    assert text.contains("# HELP process_virtual_memory_bytes Virtual memory size in bytes.\n")
-    assert text.contains("# TYPE process_virtual_memory_bytes gauge\n")
-    assert text.contains("process_virtual_memory_bytes 104857600\n")
-    assert text.contains("# HELP process_open_fds Number of open file descriptors.\n")
-    assert text.contains("# TYPE process_open_fds gauge\n")
-    assert text.contains("process_open_fds 12\n")
-    assert text.contains("# HELP process_threads Number of OS threads created.\n")
-    assert text.contains("# TYPE process_threads gauge\n")
-    assert text.contains("process_threads 4\n")
 }
 
-test "process CPU excludes child ticks and handles embedded parentheses and malformed inputs" {
-    let stat = "42 (worker ) thread) S 1 2 3 4 5 6 7 8 9 10 101 23 999 999"
-    assert parse_proc_cpu_ns(stat) == 1_240_000_000u64
-    assert parse_proc_cpu_ns("42 (worker) S 1") == 0
-    assert parse_proc_cpu_ns("42 (x) R 1 2 3 4 5 6 7 8 9 10 18446744073709551615 1") == 0
-    assert parse_ps_output("42 55  61:04.05\n", 1, 0).cpu_ns == 3_664_050_000_000u64
-    assert parse_ps_output("42 55  0:60.00", 1, 0).cpu_ns == 0
-    assert parse_ps_output("42 55  1:02.", 1, 0).cpu_ns == 0
-}
-
-test "process CPU counter preserves nanosecond precision across second boundaries" {
-    let snap = ProcessSnapshot.default()
-    let zero = render_process_metrics(snap)
-    assert zero.contains("# TYPE process_cpu_seconds_total counter\n")
-    assert zero.contains("process_cpu_seconds_total 0.000000000\n")
-    snap.cpu_ns = 999_999_999
-    assert render_process_metrics(snap).contains("process_cpu_seconds_total 0.999999999\n")
-    snap.cpu_ns = 1_000_000_001
-    assert render_process_metrics(snap).contains("process_cpu_seconds_total 1.000000001\n")
-    snap.cpu_ns = std.u64.MAX
-    assert render_process_metrics(snap).contains("process_cpu_seconds_total 18446744073.709551615\n")
-}
-
-test "collect_process_snapshot gathers live process metrics on host OS without failing" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess } {
-        let snap = collect_process_snapshot()
-        if std.os.target() is .MacOs || std.os.target() is .Linux {
-            // A fresh process can still be in its first 10 ms CPU interval.
-            assert collect_process_snapshot().cpu_ns >= snap.cpu_ns
-            assert snap.rss_bytes > 0u64
-            assert snap.vsz_bytes > 0u64
-            assert snap.open_fds > 0u64
-            assert snap.threads >= 1u64
-        }
+test "read_proc_files takes every figure of the process collector from /proc" {
+    assert read_proc_files(linux_files()) == ProcessSnapshot {
+        cpu_ns: .Some(1_240_000_000u64),
+        rss_bytes: .Some(16_777_216u64),
+        vsz_bytes: .Some(104_857_600u64),
+        max_vsz_bytes: .Some(std.u64.MAX),
+        open_fds: .None,
+        max_fds: .Some(1024u64),
+        // 250 ticks after the boot.
+        start_time_ns: .Some(1_700_000_002_500_000_000u64),
+        received_bytes: .Some(5000u64),
+        sent_bytes: .Some(700u64),
+        threads: .Some(9u64),
     }
+}
 
-    // Missing /proc or /dev/fd under empty Fs gracefully falls back to open_fds == 0
+test "read_proc_files leaves out what it cannot read instead of reporting 0" {
+    assert read_proc_files(ProcFiles {}) == ProcessSnapshot.default()
+    assert render_process_metrics(ProcessSnapshot.default()) == ""
+    let broken = ProcFiles {
+        stat: "42 (x) R 1 2 3 4 5 6 7 8 9 10 18446744073709551615 1",
+        status: "VmRSS: not-a-number kB\n",
+        limits: "Max open files\n",
+        netstat: "IpExt: InOctets\n",
+        system_stat: "btime \n",
+    }
+    assert read_proc_files(broken) == ProcessSnapshot.default()
+}
+
+test "read_macos takes the limits and the figures of ps" {
+    let snap = read_macos("256\nunlimited\n  4096 435300480  61:04.05 Tue Dec  9 14:39:47 2025    \n")
+    assert snap == ProcessSnapshot {
+        cpu_ns: .Some(3_664_050_000_000u64),
+        rss_bytes: .Some(4_194_304u64),
+        vsz_bytes: .Some(445_747_691_520u64),
+        max_vsz_bytes: .Some(9_223_372_036_854_775_807u64),
+        open_fds: .None,
+        max_fds: .Some(256u64),
+        start_time_ns: .Some(1_765_291_187_000_000_000u64),
+        received_bytes: .None,
+        sent_bytes: .None,
+        threads: .None,
+    }
+    for bad in ["", "256\n1\n", "x\ny\nz\n", "1\n1\n1 1 0:60.00 Tue Foo 9 14:39:47 2025\n"] {
+        let none = read_macos(bad)
+        assert none.cpu_ns is .None && none.start_time_ns is .None
+    }
+}
+
+test "render_process_metrics has the names, types and units of the Prometheus client" {
+    let text = render_process_metrics(read_proc_files(linux_files()))
+    let read = marrow.core.MetricSamples.parse(text)?
+    let expected: [(str, str, f64); 9] = [
+        ("blood_threads", "gauge", 9.0),
+        ("process_cpu_seconds_total", "counter", 1.24),
+        ("process_max_fds", "gauge", 1024.0),
+        ("process_network_receive_bytes_total", "counter", 5000.0),
+        ("process_network_transmit_bytes_total", "counter", 700.0),
+        ("process_resident_memory_bytes", "gauge", 16777216.0),
+        ("process_start_time_seconds", "gauge", 1700000002.5),
+        ("process_virtual_memory_bytes", "gauge", 104857600.0),
+        ("process_virtual_memory_max_bytes", "gauge", 18446744073709551615.0),
+    ]
+    assert read.families() == [expected[i].0.clone() for i in 0..expected.len]
+    for i in 0..expected.len {
+        let (family, kind, value) = expected[i]
+        assert read.kind(family) == .Some(kind.clone())
+        assert read.value(family) == .Some(value)
+    }
+    let fds = render_process_metrics(ProcessSnapshot { open_fds: .Some(12u64) })
+    assert marrow.core.MetricSamples.parse(fds)?.value("process_open_fds") == .Some(12.0)
+}
+
+test "collect_process_snapshot reads this process" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        if !(std.os.target() is .MacOs || std.os.target() is .Linux) { return }
+        let before = collect_process_snapshot()
+        let .Some(fds) = before.open_fds else { assert false; return }
+        assert before.cpu_ns is .Some(_) && before.vsz_bytes is .Some(_) && before.max_vsz_bytes is .Some(_)
+        assert before.rss_bytes is .Some(rss) && rss > 1_000_000u64
+        assert before.max_fds is .Some(most) && most >= fds
+        // The test began a moment ago, by the clock of this machine.
+        let .Some(started) = before.start_time_ns else { assert false; return }
+        let now = std.sys.Clock.wall().ns.to_u64()
+        assert started <= now && now - started < 3_600_000_000_000u64
+
+        let held = std.sys.Fs.open("/dev/null", .Read)?
+        let during = collect_process_snapshot()
+        std.sys.Fs.close(move held)?
+        assert during.open_fds == .Some(fds + 1)
+        assert during.start_time_ns == before.start_time_ns
+    }
     provide { std.sys.Fs.Empty, std.sys.SystemProcess } {
-        let snap = collect_process_snapshot()
-        assert snap.open_fds == 0u64
+        assert collect_process_snapshot().open_fds is .None
+    }
+}
+
+test "blood_version names the toolchain of this workspace" {
+    provide { std.sys.SystemFs } {
+        // A project that keeps a copy of Marrow has a workspace of its own.
+        let workspace = std.sys.Fs.read_text("workspace.blood") catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return
+        }
+        if !workspace.contains("\"cmd/marrow\"") { return }
+        assert workspace.contains("toolchain: \"${marrow.core.blood_version()}\"")
     }
 }
 
@@ -120,32 +134,23 @@ test "handle_probe_request_with_extra appends process metrics and ProbeApp respe
     defer marrow.ctrl.MetricsRegistry.close(move metrics)
 
     let snap = ProcessSnapshot {
-        cpu_ns: 2_045_000_000u64,
-        rss_bytes: 8_388_608u64,
-        vsz_bytes: 67_108_864u64,
-        threads: 2u64,
-        open_fds: 9u64,
+        cpu_ns: .Some(2_045_000_000u64),
+        rss_bytes: .Some(8_388_608u64),
+        open_fds: .Some(9u64),
     }
     let extra = render_process_metrics(snap)
 
-    // 1. Empty registry + extra metrics renders extra cleanly
-    let r_empty = handle_probe_request_with_extra(cfg, probes, metrics, extra, "GET", "/metrics")
-    assert r_empty.status == 200u16
-    assert r_empty.content_type == "text/plain; version=0.0.4; charset=utf-8"
-    assert r_empty.body == extra
+    // 1. The two parts together are one valid text, and no family is in both.
+    let ctrl = busy_controller("widget", metrics)
+    defer marrow.ctrl.Controller.close(move ctrl)
+    let both = handle_probe_request_with_extra(cfg, probes, metrics, extra, "GET", "/metrics")
+    assert both.status == 200u16
+    assert both.content_type == "text/plain; version=0.0.4; charset=utf-8"
+    let read = marrow.core.MetricSamples.parse(both.body)?
+    assert read.value("workqueue_adds_total{name=\"widget\",controller=\"widget\"}") == .Some(1.0)
+    assert read.value("process_resident_memory_bytes") == .Some(8388608.0)
 
-    // 2. Populated registry + extra metrics renders both controller and process metrics
-    metrics.inc_reconcile("widget", "ok")
-    metrics.observe_reconcile_duration_ms("widget", 12)
-    let r_both = handle_probe_request_with_extra(cfg, probes, metrics, extra, "GET", "/metrics")
-    assert r_both.status == 200u16
-    assert r_both.body.contains("marrow_reconcile_total{controller=\"widget\",result=\"ok\"} 1\n")
-    assert r_both.body.contains("marrow_reconcile_duration_seconds_bucket{controller=\"widget\",le=\"0.025\"} 1\n")
-    assert r_both.body.contains("process_resident_memory_bytes 8388608\n")
-    assert r_both.body.contains("process_open_fds 9\n")
-    assert r_both.body.contains("process_threads 2\n")
-
-    // 3. ProbeAppWithCollector includes live process metrics by default via ProcessCollector.Live
+    // 2. ProbeAppWithCollector includes live process metrics by default via ProcessCollector.Live
     provide {
         std.sys.SystemFs,
         std.sys.SystemProcess,
@@ -158,16 +163,21 @@ test "handle_probe_request_with_extra appends process metrics and ProbeApp respe
                 let resp = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/metrics"))?
                 assert resp.status == 200u16
                 let body = std.text.from_utf8(resp.body)?
-                assert body.contains("marrow_reconcile_total{controller=\"widget\",result=\"ok\"} 1\n")
-                assert body.contains("process_resident_memory_bytes ")
-                assert body.contains("process_virtual_memory_bytes ")
-                assert body.contains("process_open_fds ")
-                assert body.contains("process_threads ")
+                let live = marrow.core.MetricSamples.parse(body)?
+                if std.os.target() is .MacOs || std.os.target() is .Linux {
+                    for family in [
+                        "process_cpu_seconds_total", "process_max_fds", "process_open_fds",
+                        "process_resident_memory_bytes", "process_start_time_seconds",
+                        "process_virtual_memory_bytes", "process_virtual_memory_max_bytes",
+                    ] {
+                        assert live.value(family) is .Some(_)
+                    }
+                }
             }
         }
     }
 
-    // 4. ProbeAppWithCollector emits deterministic fixed metrics via ProcessCollector.Fixed
+    // 3. ProbeAppWithCollector emits deterministic fixed metrics via ProcessCollector.Fixed
     provide { ProcessCollector.Fixed(snap) } {
         provide {
             ProbeAppWithCollector(cfg, probes, metrics),
@@ -176,15 +186,13 @@ test "handle_probe_request_with_extra appends process metrics and ProbeApp respe
             let resp = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/metrics"))?
             assert resp.status == 200u16
             let body = std.text.from_utf8(resp.body)?
-            assert body.contains("process_cpu_seconds_total 2.045000000\n")
+            assert body.contains("process_cpu_seconds_total 2.045\n")
             assert body.contains("process_resident_memory_bytes 8388608\n")
-            assert body.contains("process_virtual_memory_bytes 67108864\n")
             assert body.contains("process_open_fds 9\n")
-            assert body.contains("process_threads 2\n")
         }
     }
 
-    // 5. ProbeAppWithCollector omits process metrics when include_process_metrics == false
+    // 4. ProbeAppWithCollector omits process metrics when include_process_metrics == false
     let cfg_no_proc = ProbeServerConfig.default().with_process_metrics(false)
     assert !cfg_no_proc.include_process_metrics
     provide { ProcessCollector.Fixed(snap) } {
@@ -195,7 +203,7 @@ test "handle_probe_request_with_extra appends process metrics and ProbeApp respe
             let resp = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8081/metrics"))?
             assert resp.status == 200u16
             let body = std.text.from_utf8(resp.body)?
-            assert body.contains("marrow_reconcile_total{controller=\"widget\",result=\"ok\"} 1\n")
+            assert body.contains("workqueue_adds_total{name=\"widget\",controller=\"widget\"} 1\n")
             assert !body.contains("process_cpu_seconds_total")
             assert !body.contains("process_resident_memory_bytes")
         }

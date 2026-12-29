@@ -111,6 +111,26 @@ The webhooks cover only the namespace of the operator. If yours watches every na
 - If the new pair is unusable, for example half written, the current one stays in service and the log has one warning per change.
 - When you replace the CA, publish a `caBundle` with the old and the new CA first. In `deploy/registration/ca.crt`, put one after the other.
 
+## Metrics
+
+The server can serve `/metrics` over plain HTTP on a third port. It is off by default: the health port answers only `/healthz`, and the HTTPS port is for reviews. To turn it on, pass `--metrics-addr=0.0.0.0:8080` to the webhook server.
+
+The NetworkPolicy lets nobody reach that port. Add a rule for your Prometheus, with the labels of its namespace, and a container port `metrics` with the number 8080 to the Deployment:
+
+```yaml
+  ingress:
+    - ports:
+        - port: https
+    - ports:
+        - port: metrics
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+```
+
+The metrics contain the paths of your webhooks and no data from reviews. They are not encrypted and need no login. [All metrics](METRICS.md#webhooks)
+
 ## Limits
 
 | Limit | Value |

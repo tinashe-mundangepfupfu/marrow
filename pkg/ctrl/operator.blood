@@ -302,11 +302,8 @@ priv fn lead_controllers(
     controllers: u64,
     cancel: std.tasks.CancelToken,
 ) needs { std.tasks.Tasks, std.Log } {
-    let name = run.options.manager.name.clone()
-    let elected = run.options.manager.leader_election.is_some()
-    if elected {
-        run.metrics.set_leader(name, true)
-        std.Log.info("leading", [std.log.Field.Str("operator", name)])
+    if run.options.manager.leader_election.is_some() {
+        std.Log.info("leading", [std.log.Field.Str("operator", run.options.manager.name)])
     }
     run.leading.store(true, std.sync.Ordering.SeqCst)
     run.gate.cancel()
@@ -321,7 +318,6 @@ priv fn lead_controllers(
             killed = true
         }
     }
-    if elected { run.metrics.set_leader(name, false) }
 }
 
 /// Waits until every controller has handed in its spec. Returns `false` when the operator stops first.
@@ -431,7 +427,7 @@ pub fn run_controllers<K: std.Portable + std.Shareable>(
     // Otherwise a mistake here would show only after the first sync.
     if options.manager.leader_election is .Some(lease) {
         lease.validate()?
-        metrics.set_leader(options.manager.name, false)
+        set_leader(metrics, lease.name, false)
     }
     probes.register_readiness("controllers", false)
     defer probes.set_ready("controllers", false)
@@ -506,7 +502,7 @@ priv fn watch_and_lead(
         while !report_synced(run, probes, names) && !stop.wait_timeout(CANCEL_POLL_NS) {}
         if !stop.is_cancelled() {
             std.Log.info("caches synced", [std.log.Field.Str("operator", run.options.manager.name)])
-            led = try run_managed(run.options.manager, probes, stop) { workload =>
+            led = try run_managed(run.options.manager, probes, run.metrics, stop) { workload =>
                 lead_controllers(run, controllers, workload)
             }
         }

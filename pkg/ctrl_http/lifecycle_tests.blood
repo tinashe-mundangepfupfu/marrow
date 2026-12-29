@@ -120,7 +120,7 @@ priv struct Observed {
     errors_logged: u64,
     /// One character per second while running: `r` ready, `-` not ready.
     ready: str,
-    /// `marrow_leader` once per second: `0`, `1`, or `-` when absent.
+    /// `leader_election_master_status` once per second: `0`, `1`, or `-` when absent.
     leader: str,
     leader_at_end: str,
     /// `name:suspended` or `name:active` for each reconcile, sorted.
@@ -166,8 +166,8 @@ priv fn child_age(metrics: marrow.ctrl.MetricsRegistry) -> str {
 
 priv fn leader_gauge(metrics: marrow.ctrl.MetricsRegistry) -> str {
     let text = metrics.render_prometheus()
-    if text.contains("marrow_leader{controller=\"op\"} 1\n") { return "1" }
-    if text.contains("marrow_leader{controller=\"op\"} 0\n") { return "0" }
+    if text.contains("leader_election_master_status{name=\"op-leader\"} 1\n") { return "1" }
+    if text.contains("leader_election_master_status{name=\"op-leader\"} 0\n") { return "0" }
     "-"
 }
 
@@ -291,7 +291,7 @@ priv fn seed_crashed_leader(cluster: marrow.kube.MemoryCluster, secs: u64) fails
     let _ = cluster.seed<marrow.ctrl.Lease>("default", lease)?
 }
 
-test "A standby is ready once synced, stays ready after takeover, and reports marrow_leader" {
+test "A standby is ready once synced, stays ready after takeover, and reports leader_election_master_status" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
         let cluster = make_operator_cluster()?

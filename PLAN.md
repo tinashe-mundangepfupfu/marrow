@@ -156,7 +156,7 @@ Blood intentionally omits `dyn` trait objects and associated types. Marrow turns
   - `coordination.k8s.io/v1` Lease acquisition/renewal returning `linear struct LeaseGuard`.
   - `Manager.run` uses `race` + `scope`: if lease renewal fails or SIGTERM arrives, cancels `scope_token()` and joins all workers, informers, and HTTP servers cleanly.
 - **Health & Metrics Server (`pkg/http` + `pkg/metrics`):**
-  - `/healthz`, `/readyz`, and Prometheus `/metrics` (`marrow_reconcile_total`, `marrow_reconcile_duration_seconds`, `marrow_workqueue_depth`).
+  - `/healthz`, `/readyz`, and Prometheus `/metrics` (names as in controller-runtime, see `docs/METRICS.md`).
 - **Milestone / Exit Gate:** Deterministic VM tests (`Tasks.Deterministic` + `SimClock`) verifying backoff, deduplication, `410 Gone` relist recovery, graceful shutdown, and lease-loss fencing with zero real sleeps.
 
 ### Phase 4 — Reconciler Verification Harness (`pkg/verify`)

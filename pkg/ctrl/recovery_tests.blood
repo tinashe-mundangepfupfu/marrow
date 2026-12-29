@@ -55,7 +55,7 @@ priv fn run_workers_after_status_fault(
     }
     RecoveryRun {
         applies: state.apply_calls.with { a => a.load(std.sync.Ordering.SeqCst) },
-        errors: metrics.reconcile_count("recovery", "error"),
+        errors: reconciles(metrics, "recovery", "error"),
         warnings: logs.state.with_mutex { mut st => st.warn_msgs.len() },
         converged: converged,
     }
@@ -250,6 +250,8 @@ priv fn workload_stopped_after(
     defer marrow.kube.MemoryCluster.close(move cluster)
     let probes = ProbeRegistry.new()
     defer ProbeRegistry.close(move probes)
+    let metrics = MetricsRegistry.new()
+    defer MetricsRegistry.close(move metrics)
     let cancel_src = std.tasks.CancelSource.new()
     defer cancel_src.close()
     let cancel_tok = cancel_src.token()
@@ -264,7 +266,7 @@ priv fn workload_stopped_after(
                 let _ = try std.tasks.sleep(std.time.seconds(30))
                 cancel_src.cancel()
             }
-            let ran = try run_managed(mgr, probes, cancel_tok) { workload =>
+            let ran = try run_managed(mgr, probes, metrics, cancel_tok) { workload =>
                 workload.wait()
                 stopped_after = .Some(std.sys.Clock.now() - started)
             }
@@ -425,6 +427,8 @@ test "A manager keeps working when a Lease reply is lost" {
         defer marrow.kube.MemoryCluster.close(move cluster)
         let probes = ProbeRegistry.new()
         defer ProbeRegistry.close(move probes)
+        let metrics = MetricsRegistry.new()
+        defer MetricsRegistry.close(move metrics)
         let lost = std.sync.Shared.new_atomic<u64>(1)
         defer std.sync.Shared.release_atomic(move lost)
         let cancel_src = std.tasks.CancelSource.new()
@@ -434,7 +438,7 @@ test "A manager keeps working when a Lease reply is lost" {
         )
         provide { marrow.kube.Api.Memory(cluster), std.Log.Null, LostUpdateReplies(lost) } {
             let fenced = true
-            let outcome = run_managed(mgr, probes, cancel_src.token()) { workload =>
+            let outcome = run_managed(mgr, probes, metrics, cancel_src.token()) { workload =>
                 fenced = workload.wait_timeout(30_000_000_000u64)
             }?
             assert !fenced
