@@ -1,0 +1,50 @@
+namespace marrow.k8s
+
+/// The path and both values of the first difference between two JSON documents. Member order does not
+/// count, everything else does, the text of numbers included.
+priv fn first_difference(want: std.json.Value, got: std.json.Value, path: str) -> Option<str> {
+    if want is .Object { keys, .. } && got is .Object { .. } {
+        for i in 0..want.len() {
+            let at = "$path.${keys[i]}"
+            let .Some(a) = want.get_view(keys[i]) else { return .Some("$at: unreadable") }
+            let .Some(b) = got.get_view(keys[i]) else { return .Some("$at: lost, was $a") }
+            if first_difference(a, b, at) is .Some(found) { return .Some(found) }
+        }
+        if got is .Object { keys: more, .. } {
+            for i in 0..got.len() {
+                if want.get_view(more[i]).is_none() { return .Some("$path.${more[i]}: added") }
+            }
+        }
+        return .None
+    }
+    if want.is_array() && got.is_array() && want.len() == got.len() {
+        for i in 0..want.len() {
+            let .Some(a) = want.at_view(i) else { break }
+            let .Some(b) = got.at_view(i) else { break }
+            if first_difference(a, b, "$path[$i]") is .Some(found) { return .Some(found) }
+        }
+        return .None
+    }
+    if want == got { .None } else { .Some("$path: was $want, is $got") }
+}
+
+priv fn json_difference(want: str, got: str) -> str fails { std.json.Bad } {
+    first_difference(std.json.Value.parse(want)?, std.json.Value.parse(got)?, "$$") ?? ""
+}
+
+/// Decodes `text` as a `T` and encodes it again. Fails with the first field that changed.
+priv fn check_round_trip<T: std.Json>(text: str) needs { std.test.Asserts } fails { std.json.Bad } {
+    let object = std.json.decode<T>(text)?
+    let found = json_difference(text, std.json.encode(object))?
+    if !found.is_empty() { std.test.fail_msg(found) }
+}
+
+test "the comparison finds lost, added, changed and reordered values" {
+    let want = "{\"a\":[1,{\"b\":0}],\"c\":\"\"}"
+    assert json_difference(want, "{\"c\":\"\",\"a\":[1,{\"b\":0}]}")? == ""
+    assert json_difference(want, "{\"a\":[1,{}],\"c\":\"\"}")? == "$$.a[1].b: lost, was 0"
+    assert json_difference(want, "{\"a\":[1,{\"b\":0}],\"c\":\"\",\"d\":1}")? == "$$.d: added"
+    assert json_difference(want, "{\"a\":[1,{\"b\":0.0}],\"c\":\"\"}")? == "$$.a[1].b: was 0, is 0.0"
+    assert json_difference(want, "{\"a\":[1],\"c\":\"\"}")? != ""
+    assert json_difference(want, "{\"a\":[1,{\"b\":0}],\"c\":null}")? == "$$.c: was \"\", is null"
+}

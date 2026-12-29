@@ -462,6 +462,8 @@ pub struct ModelSpec {
     pub child_read_only: bool = false,
     /// API calls that `verify_model` must see succeed.
     pub required_uses: Vec<RequiredUse> = [],
+    /// Resources that the operator watches besides its primary one.
+    pub watches: Vec<marrow.core.Gvr> = [],
     /// RBAC rules that the operator runs under. Without them every call is allowed.
     pub role: Option<Vec<marrow.schema.PolicyRule>> = .None,
 }
@@ -532,10 +534,18 @@ pub fn ModelSpec.with_required_use(move spec: ModelSpec, gvr: marrow.core.Gvr, v
 ///
 /// The manager runs outside the proof. The role must let it list and watch the primary resource.
 /// Rights for child informers, events, leader election and `/finalizers` are never reported as
-/// unused, but the proof cannot tell whether the lease and child informer rights are sufficient.
-/// Namespaces are not compared.
+/// unused, but the proof cannot tell whether the lease rights are sufficient, nor those of other
+/// informers unless `with_watches` names them. Namespaces are not compared.
 pub fn ModelSpec.with_role(move spec: ModelSpec, rules: Vec<marrow.schema.PolicyRule>) -> ModelSpec {
     spec.role = .Some(rules.clone())
+    spec
+}
+
+/// Names the resources that the operator watches, usually `my_controller().watched()`. The role from
+/// `with_role` must then let it list and watch each of them, or the proof fails with `DeclaredRole`.
+/// Rights to list or watch anything else count as unused, unless the reconciler itself uses them.
+pub fn ModelSpec.with_watches(move spec: ModelSpec, watches: Vec<marrow.core.Gvr>) -> ModelSpec {
+    spec.watches = watches.clone()
     spec
 }
 

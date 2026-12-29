@@ -85,3 +85,12 @@ test "StringMap Show and for_each" {
     }
     assert count == 2
 }
+
+test "StringMap builds fluently and reads a null value as the API server does" {
+    let m = StringMap.new().with("app", "web").with("tier", "front").with("app", "api")
+    assert std.json.encode(m) == "{\"app\":\"api\",\"tier\":\"front\"}"
+    assert std.json.encode(std.json.decode<StringMap>("{\"a\": null , \"b\":\"\"}")?) == "{\"a\":\"\",\"b\":\"\"}"
+    for bad in ["{\"a\":1}", "{\"a\":nullx}", "{\"a\":{}}"] {
+        assert (try std.json.decode<StringMap>(bad)).is_err()
+    }
+}

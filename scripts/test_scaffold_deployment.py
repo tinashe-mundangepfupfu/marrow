@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VENDORED = ("core", "schema", "kube", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls",
+VENDORED = ("core", "schema", "kube", "k8s", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls",
             "ctrl_http")
 WEBHOOK_VENDORED = ("webhook_http", "webhook_tls")
 
@@ -43,13 +43,14 @@ def vendor(project, packages):
 
 
 def new_project(cli, project):
-    """The order users follow: init, create, vendor, lock. Only then can manifests be generated."""
+    """The order users follow: init, create twice, vendor, lock. Then manifests can be generated."""
     project.mkdir()
     init = (cli, "init", "--domain", "acme.test", "--name", "widget-op", "--dir", project)
     api = (cli, "create", "api", "--group", "apps", "--version", "v1",
            "--kind", "Widget", "--dir", project)
     run(*init)
     run(*api)
+    run(cli, "create", "api", "--group", "apps", "--version", "v1", "--kind", "Gadget", "--dir", project)
     assert "blood pkg lock" in fails(cli, "gen", "manifests", "--dir", project)
     assert not (project / "config").exists()
     vendor(project, VENDORED)
@@ -98,7 +99,10 @@ def check_manager(project):
     """The generated manager is a real one: it parses the operator flags and looks for a cluster."""
     run("blood", "build", "widget_op.manager.main", "-o", "manager", cwd=project)
     manager = project / "manager"
-    assert "name: widgets.apps.acme.test" in run(manager, "--print-crd")
+    crds = run(manager, "--print-crd").split("---\n")
+    assert ["widgets", "gadgets"] == [re.search("^  name: ([a-z]+)[.]apps[.]acme[.]test$", crd, re.M)[1] for crd in crds]
+    role = (project / "config/rbac/role.yaml").read_text()
+    assert run(manager, "--print-rbac") == role
     env = {"PATH": "/usr/bin:/bin", "HOME": str(project), "KUBECONFIG": str(project / "missing")}
     result = subprocess.run([manager], capture_output=True, text=True, env=env, timeout=30)
     assert result.returncode == 1 and "invalid config field 'cluster'" in result.stderr, result
@@ -124,30 +128,33 @@ def check_manifests_follow_code(cli, project, init, api):
     run(*gen)
     run(*gen, "--check")
     check_lease_rules(role.read_text(), "widget-op", "widget-op-system")
-    for required in ("widgets/status", "widgets/finalizers", "- events", "- leases"):
-        assert required in role.read_text(), required
+    assert (project / "config/crd/gadgets.apps.acme.test.yaml").is_file()
+    for required in ("widgets/status", "widgets/finalizers", "gadgets/status", "- configmaps", "- events"):
+        assert role.read_text().count(required) == 1, required
 
-    replace(types, "    pub replicas: u32 = 1,\n",
-            '    pub replicas: u32 = 1,\n    /// Image to run.\n    pub image: str = "",\n')
-    replace(types, ".max(1000)", ".max(7)")
-    replace(types, '        .opt("suspend"',
-            '        .opt("image", marrow.schema.Schema.string())\n        .opt("suspend"')
+    replace(types, '    pub message: str = "",\n',
+            '    pub message: str = "",\n    /// Image to run.\n    pub image: str = "",\n')
+    replace(types, ".max_len(1024)", ".max_len(77)")
+    replace(types, '        .opt("message"',
+            '        .opt("image", marrow.schema.Schema.string())\n        .opt("message"')
     before = snapshot(project)
     assert "drifted: " + str(crd) in fails(*gen, "--check")
     assert snapshot(project) == before, "--check must not write"
     run(*gen)
-    assert "maximum: 7\n" in crd.read_text() and "image:\n" in crd.read_text()
+    assert "maxLength: 77\n" in crd.read_text() and "image:\n" in crd.read_text()
     run(*gen, "--check")
 
-    events = "        .rule(marrow.schema.PolicyRule.for_gvr(events, [.Create, .Patch]))\n"
+    # Each API lists its own rights, and the role holds them once.
+    events = '        marrow.schema.PolicyRule.for_gvr(marrow.core.Gvr.core("v1", "events"), [.Create]),\n'
+    gadgets = project / "pkg/reconciler/gadget_types.blood"
     replace(types, events, "")
-    replace(types, '    let events = marrow.core.Gvr.core("v1", "events")\n', "")
+    run(*gen, "--check")
+    replace(gadgets, events, "")
     assert "drifted: " + str(role) in fails(*gen, "--check")
     run(*gen)
     assert "- events" not in role.read_text() and "- leases" in role.read_text()
-    role_spec = '    marrow.schema.RoleSpec.new("${OPERATOR_NAME}-system", role_name)\n'
-    replace(types, role_spec,
-            '    let events = marrow.core.Gvr.core("v1", "events")\n' + role_spec + events)
+    for path in (types, gadgets):
+        replace(path, "    ]\n}\n", events + "    ]\n}\n")
     run(*gen)
 
     # The edits above are the kind of work a rerun used to destroy.
@@ -221,9 +228,9 @@ def check_deployment(cli, project):
     run(*cmd)
     for rendered in render_deployment(project):
         check_lease_rules(rendered, "widget-op", "widget-op-system")
-        for required in ("widgets.apps.acme.test", "widgets/status", "kind: RoleBinding",
+        for required in ("widgets.apps.acme.test", "gadgets.apps.acme.test", "widgets/status", "gadgets/status", "kind: RoleBinding",
                          "kind: Role\n", "widget-op-system", "- events", "- leases",
-                         "maximum: 7\n", image):
+                         "maxLength: 77\n", "- configmaps", image):
             assert required in rendered, required
         for forbidden in ("marrow-cronjob", "batch.example.io", "kind: ClusterRole",
                           "- jobs", "marrow-system", "tinashe-mundangepfupfu"):

@@ -1,0 +1,131 @@
+namespace marrow.k8s
+
+priv fn again<T: std.Json>(text: str) -> str {
+    let object = std.json.decode<T>(text) catch { err => return err.format() }
+    std.json.encode(object)
+}
+
+test "an empty list, map or object differs from an absent one" {
+    let policy = std.json.decode<NetworkPolicySpec>("{\"podSelector\":{},\"ingress\":[],\"egress\":[{}]}")?
+    assert policy.ingress == .Some([])
+    assert policy.policy_types is .None
+    assert std.json.encode(policy) == "{\"egress\":[{}],\"ingress\":[],\"podSelector\":{}}"
+
+    // The autoscaler uses its default policies when the list is absent, and refuses an empty one.
+    for text in ["{}", "{\"policies\":[]}"] { assert again<HPAScalingRules>(text) == text }
+    for text in ["{\"emptyDir\":{},\"name\":\"tmp\"}", "{\"name\":\"tmp\"}"] { assert again<Volume>(text) == text }
+    // A budget with an empty selector covers every pod, one without a selector covers none.
+    for text in ["{}", "{\"selector\":{}}", "{\"selector\":{\"matchLabels\":{}}}"] {
+        assert again<PodDisruptionBudgetSpec>(text) == text
+    }
+    for text in ["{}", "{\"limits\":{}}"] { assert again<ResourceRequirements>(text) == text }
+}
+
+test "zero, false and the empty string differ from an absent field" {
+    for text in ["{}", "{\"storageClassName\":\"\"}"] { assert again<PersistentVolumeClaimSpec>(text) == text }
+    for text in ["{}", "{\"runAsNonRoot\":false,\"runAsUser\":0}"] { assert again<PodSecurityContext>(text) == text }
+}
+
+test "null is an absent field, and a required field is always written" {
+    assert again<PodCondition>("{\"lastProbeTime\":null,\"status\":\"True\",\"type\":\"Ready\"}") == "{\"status\":\"True\",\"type\":\"Ready\"}"
+    assert again<Role>("{\"metadata\":{\"creationTimestamp\":null},\"rules\":null}") == "{\"metadata\":{}}"
+    assert again<PodTemplateSpec>("{\"metadata\":{\"creationTimestamp\":null}}") == "{\"metadata\":{}}"
+    assert again<HTTPHeader>("{\"name\":\"X\"}") == "{\"name\":\"X\",\"value\":\"\"}"
+    // An API server never returns these: it refuses an object without them.
+    assert again<PodSpec>("{\"containers\":null}").starts_with("field `containers`: expected")
+}
+
+test "a quantity may be a number and keeps its digits" {
+    assert again<ResourceRequirements>("{\"limits\":{\"cpu\":2,\"memory\":1.50,\"x/y\":-1e3}, \"requests\": { \"cpu\" : \"0\" } }") == "{\"limits\":{\"cpu\":\"2\",\"memory\":\"1.50\",\"x/y\":\"-1e3\"},\"requests\":{\"cpu\":\"0\"}}"
+    assert again<EmptyDirVolumeSource>("{\"sizeLimit\": 1000000000000000000000}") == "{\"sizeLimit\":\"1000000000000000000000\"}"
+    for bad in ["{\"limits\":{\"cpu\":true}}", "{\"limits\":{\"cpu\":}}", "{\"limits\":[]}", "{\"limits\":{\"cpu\" 1}}", "{\"limits\":{\"cpu\":1 \"a\":2}}", "{\"limits\":{\"cpu\":01}}", "{\"limits\":{"] {
+        assert (try std.json.decode<ResourceRequirements>(bad)).is_err()
+    }
+}
+
+test "integers keep their full range and refuse what does not fit" {
+    for text in ["{\"runAsUser\":9223372036854775807}", "{\"runAsUser\":-9223372036854775808}"] {
+        assert again<PodSecurityContext>(text) == text
+    }
+    assert (try std.json.decode<PodSecurityContext>("{\"runAsUser\":9223372036854775808}")).is_err()
+    assert (try std.json.decode<ContainerPort>("{\"containerPort\":2147483648}")).is_err()
+    for port in ["8080", "\"http\"", "\"25%\"", "\"8080\"", "0", "\"\"", "9223372036854775807"] {
+        assert again<ServicePort>("{\"port\":1,\"targetPort\":$port}") == "{\"port\":1,\"targetPort\":$port}"
+    }
+    assert (try std.json.decode<ServicePort>("{\"port\":1,\"targetPort\":1.5}")).is_err()
+}
+
+test "an item of a list keeps its missing apiVersion and kind" {
+    let list = std.json.decode<marrow.core.ObjectList<ConfigMap>>("{\"apiVersion\":\"v1\",\"kind\":\"ConfigMapList\",\"metadata\":{},\"items\":[{\"metadata\":{\"name\":\"a\"}}]}")?
+    assert std.json.encode(list.items[0]) == "{\"metadata\":{\"name\":\"a\"}}"
+}
+
+test "a field from a newer cluster is ignored" {
+    assert again<Container>("{\"name\":\"web\",\"fromTheFuture\":{\"a\":[1]}}") == "{\"name\":\"web\"}"
+}
+
+test "showing a Secret does not show its values" {
+    let secret = Secret.new("prod", "web")
+    secret.data = .Some(marrow.core.StringMap.new().with("key", "c2VjcmV0"))
+    secret.string_data = .Some(marrow.core.StringMap.new().with("plain", "hunter2"))
+    assert std.text.show(secret) == "Secret(prod/web, key: <hidden>, plain: <hidden>)"
+    assert std.json.encode(secret).contains("\"key\":\"c2VjcmV0\"")
+}
+
+test "a small Deployment is short to write" {
+    let labels = marrow.core.StringMap.new().with("app", "web")
+    let web = Deployment.new("prod", "web", DeploymentSpec {
+        replicas: .Some(2),
+        selector: LabelSelector.matching(labels),
+        template: PodTemplateSpec {
+            metadata: .Some(marrow.core.ObjectMeta { labels: labels.clone() }),
+            spec: .Some(PodSpec {
+                containers: [Container {
+                    name: "web",
+                    image: .Some("nginx:1.27"),
+                    ports: .Some([ContainerPort { name: .Some("http"), container_port: 8080 }]),
+                    resources: .Some(ResourceRequirements {
+                        requests: .Some(ResourceList.new().with("cpu", "100m").with("memory", "64Mi")),
+                        limits: .Some(ResourceList.new().with("memory", "128Mi")),
+                    }),
+                }],
+            }),
+        },
+    })
+    assert json_difference("{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"name\":\"web\",\"namespace\":\"prod\"},\"spec\":{\"replicas\":2,\"selector\":{\"matchLabels\":{\"app\":\"web\"}},\"template\":{\"metadata\":{\"labels\":{\"app\":\"web\"}},\"spec\":{\"containers\":[{\"name\":\"web\",\"image\":\"nginx:1.27\",\"ports\":[{\"name\":\"http\",\"containerPort\":8080}],\"resources\":{\"requests\":{\"cpu\":\"100m\",\"memory\":\"64Mi\"},\"limits\":{\"memory\":\"128Mi\"}}}]}}}}", std.json.encode(web))? == ""
+
+    let .Some(pod) = web.spec.template.spec else { assert false }
+    let .Some(resources) = pod.containers[0].resources else { assert false }
+    let .Some(limits) = resources.limits else { assert false }
+    assert limits.get_view("memory") == .Some("128Mi") && limits.names() == ["memory"] && limits.len() == 1
+}
+
+test "edit changes an optional value in place and creates a missing one" {
+    let spec = std.json.decode<PodSpec>("{\"containers\":[],\"hostNetwork\":true}")?
+    edit(mut spec.security_context) { mut context => context.run_as_non_root = .Some(true) }
+    edit(mut spec.security_context) { mut context =>
+        context.run_as_user = .Some(1000)
+        edit(mut context.seccomp_profile) { mut profile => profile.r#type = "RuntimeDefault" }
+    }
+    edit(mut spec.node_selector) { mut labels => labels.set("a", "b") }
+    edit(mut spec.tolerations) { mut list => list.push(Toleration { key: .Some("k") }) }
+    assert json_difference("{\"containers\":[],\"hostNetwork\":true,\"nodeSelector\":{\"a\":\"b\"},\"tolerations\":[{\"key\":\"k\"}],\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":1000,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}}}", std.json.encode(spec))? == ""
+}
+
+test "modify keeps the fields of a newer cluster" {
+    let gvr = marrow.kube.Resource.gvr<Deployment>()
+    let cluster = marrow.kube.MemoryCluster.new().with_resource(gvr, marrow.kube.ResourceOptions.namespaced_with_status())
+    defer cluster.close()
+    let _ = cluster.seed_json(gvr, "prod", "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"name\":\"web\"},\"spec\":{\"future\":1,\"selector\":{},\"template\":{\"spec\":{\"containers\":[{\"name\":\"web\",\"image\":\"a\",\"future\":2}]}}}}")?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, marrow.kube.Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let _ = marrow.kube.modify<Deployment>("prod", "web") { d =>
+            let next = d.clone()
+            next.spec.replicas = .Some(0)
+            edit(mut next.spec.template.spec) { mut pod => pod.containers[0].image = .Some("b") }
+            next
+        }?
+        let stored = marrow.kube.Api.get(gvr, "prod", "web")?
+        for part in ["\"replicas\":0", "\"image\":\"b\"", "\"future\":1", "\"future\":2"] { assert stored.contains(part) }
+    }
+}

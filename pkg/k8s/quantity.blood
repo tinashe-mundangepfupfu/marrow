@@ -1,0 +1,143 @@
+namespace marrow.k8s
+
+/// An amount of a resource, for example `"500m"` or `"128Mi"`.
+///
+/// Holds the text as written. JSON may also give a number, which is kept as text and written back as
+/// a string, as the API server does. Equality compares the text, so `"1"` and `"1000m"` differ even
+/// though they are the same amount.
+@derive(std.Eq, std.Show)
+pub struct Quantity {
+    /// The amount in Kubernetes notation.
+    pub text: str,
+}
+
+/// Constructs a `Quantity` from Kubernetes notation. The API server validates it.
+pub fn Quantity.new(text: str) -> Quantity {
+    Quantity { text: text.clone() }
+}
+
+impl std.Json for Quantity {
+    fn to_json(x: Quantity, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.text)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Quantity fails { std.json.Bad } {
+        Quantity { text: quantity_text(bytes, mut at, 0)? }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Quantity fails { std.json.Bad } {
+        Quantity { text: quantity_text(bytes, mut at, depth)? }
+    }
+
+    fn absent() -> Quantity fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "quantity", found: .Missing }
+    }
+}
+
+priv fn quantity_text(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start < bytes.len && bytes[start] == '"' {
+        return std.json.get_str(bytes, mut at)?
+    }
+    if start < bytes.len && (bytes[start] == '-' || (bytes[start] >= '0' && bytes[start] <= '9')) {
+        at = start
+        std.json.skip_value_at(bytes, mut at, depth)?
+        return std.text.from_utf8_slice(bytes[start..at]) catch {
+            std.Malformed { .. } => fail std.json.Bad { at: start, field: .None, expected: "quantity", found: .Other }
+        }
+    }
+    fail std.json.Bad { at: start, field: .None, expected: "quantity", found: std.json.lex(bytes, mut at) }
+}
+
+/// Amounts by resource name, for example `cpu` and `memory`. `Quantity` describes the amounts.
+@derive(std.Eq, std.Show, std.Default)
+pub struct ResourceList {
+    priv amounts: marrow.core.StringMap = marrow.core.StringMap.new(),
+}
+
+/// Creates an empty `ResourceList`.
+pub fn ResourceList.new() -> ResourceList {
+    ResourceList {}
+}
+
+/// Fluent builder setting `resource` to `amount`: `ResourceList.new().with("cpu", "500m")`.
+pub fn ResourceList.with(move l: ResourceList, resource: str, amount: str) -> ResourceList {
+    l.set(resource, amount)
+    l
+}
+
+/// Sets `resource` to `amount`.
+pub fn ResourceList.set(mut l: ResourceList, resource: str, amount: str) {
+    l.amounts.set(resource, amount)
+}
+
+/// Removes `resource`, returning its amount if it was present.
+pub fn ResourceList.remove(mut l: ResourceList, resource: str) -> Option<str> {
+    l.amounts.remove(resource)
+}
+
+/// Borrows the amount of `resource`.
+pub fn ResourceList.get_view(l: ResourceList, resource: str) -> Option<view str> from { l } {
+    l.amounts.get_view(resource)
+}
+
+/// Returns the resource names in ascending order.
+pub fn ResourceList.names(l: ResourceList) -> Vec<str> {
+    l.amounts.sorted_keys()
+}
+
+/// Returns the number of resources.
+pub fn ResourceList.len(l: ResourceList) -> u64 {
+    l.amounts.len()
+}
+
+/// Returns `true` when no resource is listed.
+pub fn ResourceList.is_empty(l: ResourceList) -> bool {
+    l.amounts.is_empty()
+}
+
+impl std.Json for ResourceList {
+    fn to_json(x: ResourceList, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.amounts, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ResourceList fails { std.json.Bad } {
+        ResourceList.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ResourceList fails { std.json.Bad } {
+        let list = ResourceList.new()
+        let start = std.json.skip_ws(bytes, at)
+        let open = std.json.lex(bytes, mut at)
+        if !(open is .Open) {
+            fail std.json.Bad { at: start, field: .None, expected: "{", found: open }
+        }
+        let first = std.json.skip_ws(bytes, at)
+        if first < bytes.len && bytes[first] == '}' {
+            at = first + 1
+            return list
+        }
+        while true {
+            let name = std.json.get_str(bytes, mut at)?
+            let colon_at = std.json.skip_ws(bytes, at)
+            let colon = std.json.lex(bytes, mut at)
+            if !(colon is .Colon) {
+                fail std.json.Bad { at: colon_at, field: .Some(name), expected: ":", found: colon }
+            }
+            let amount = quantity_text(bytes, mut at, depth + 1)?
+            list.set(name, amount)
+            let next_at = std.json.skip_ws(bytes, at)
+            let next = std.json.lex(bytes, mut at)
+            match next {
+                .Comma => {}
+                .Close => return list
+                _ => fail std.json.Bad { at: next_at, field: .None, expected: ", or }", found: next }
+            }
+        }
+        list
+    }
+
+    fn absent() -> ResourceList fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "object", found: .Missing }
+    }
+}

@@ -1,0 +1,867 @@
+namespace marrow.ctrl
+
+priv const SEC: u64 = 1_000_000_000u64
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct SiteSpec {
+    secret: str = "",
+    note: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct SiteStatus {
+    observed_generation: u64 = 0,
+}
+
+impl ObservedGeneration for SiteStatus {
+    fn stamp_observed_generation(_status: SiteStatus, generation: u64) -> SiteStatus {
+        SiteStatus { observed_generation: generation }
+    }
+}
+
+/// Primary type of the first controller.
+@derive(std.Eq, std.Show, std.Json)
+priv struct Site {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: SiteSpec = SiteSpec {},
+    status: SiteStatus = SiteStatus {},
+}
+
+/// Primary type of the second controller.
+@derive(std.Eq, std.Show, std.Json)
+priv struct Database {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    status: SiteStatus = SiteStatus {},
+}
+
+/// A cluster-scoped primary type.
+@derive(std.Eq, std.Show, std.Json)
+priv struct Zone {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+}
+
+/// Owned by a `Site`.
+@derive(std.Eq, std.Show, std.Json)
+priv struct Deploy {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+}
+
+/// Has no `metadata.generation`, like a Secret or a ConfigMap.
+@derive(std.Eq, std.Show, std.Json)
+priv struct Token {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    data: str = "",
+}
+
+impl marrow.kube.Resource for Site {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("t.io", "v1", "Site") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("t.io", "v1", "sites") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: Site) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+impl marrow.kube.Resource for Database {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("t.io", "v1", "Database") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("t.io", "v1", "databases") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: Database) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+impl marrow.kube.Resource for Zone {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("t.io", "v1", "Zone") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("t.io", "v1", "zones") }
+    fn is_namespaced() -> bool { false }
+    fn meta(obj: Zone) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+impl marrow.kube.Resource for Deploy {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("t.io", "v1", "Deploy") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("t.io", "v1", "deploys") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: Deploy) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+impl marrow.kube.Resource for Token {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("t.io", "v1", "Token") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("t.io", "v1", "tokens") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: Token) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+impl StatusResource for Site {
+    fn get_status_json(obj: Site) -> str { std.json.encode(obj.status) }
+    fn with_status_json(obj: Site, status_json: str) -> Site fails { Error } {
+        let next = obj.clone()
+        next.status = std.json.decode<SiteStatus>(status_json) catch { err => fail Error.decode("Site", err.format()) }
+        next
+    }
+}
+impl StatusResource for Database {
+    fn get_status_json(obj: Database) -> str { std.json.encode(obj.status) }
+    fn with_status_json(obj: Database, _status_json: str) -> Database fails { Error } { obj.clone() }
+}
+impl StatusResource for Zone {
+    fn get_status_json(_obj: Zone) -> str { "{}" }
+    fn with_status_json(obj: Zone, _status_json: str) -> Zone fails { Error } { obj.clone() }
+}
+
+/// A token concerns the database that it is labelled with.
+impl Mapper<Token> for Database {
+    fn keys_for(obj: Token) -> Vec<marrow.core.NamespacedName> {
+        let .Some(name) = obj.metadata.label("database") else { return [] }
+        [marrow.core.NamespacedName.new(obj.metadata.ns, name.to_owned())]
+    }
+}
+
+priv fn site_named(ns: str, name: str, token: str) -> Site {
+    Site {
+        metadata: marrow.core.ObjectMeta.named(ns, name),
+        spec: SiteSpec { secret: token.clone(), note: "" },
+    }
+}
+
+/// Everything a test wants to see afterwards, in virtual time.
+priv struct LabState {
+    /// `<seconds> <what>`, in order.
+    events: Vec<str>,
+    /// Requests by `<verb> <resource> <namespace>`.
+    calls: Map<str, u64>,
+    /// Resources whose LIST is denied.
+    denied: Set<str>,
+    /// How long a LIST of a resource takes.
+    slow: Map<str, u64>,
+    /// How long a reconcile by a controller takes.
+    hold: Map<str, u64>,
+    /// Seconds after which the watch of a resource fails for good.
+    invalid_watch: Map<str, u64>,
+}
+
+priv struct Lab { state: std.sync.Shared<std.sync.Mutex<LabState>> }
+
+priv fn lab_new() -> Lab {
+    Lab {
+        state: std.sync.Shared.new_mutex<LabState>(LabState {
+            events: [],
+            calls: Map.new<str, u64>(),
+            denied: Set.new<str>(),
+            slow: Map.new<str, u64>(),
+            hold: Map.new<str, u64>(),
+            invalid_watch: Map.new<str, u64>(),
+        }),
+    }
+}
+
+priv fn lab_close(move lab: Lab) {
+    let Lab { state } = move lab
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn note(lab: Lab, what: str) {
+    let now = std.tasks.fiber_now()
+    lab.state.with_mutex { mut st => st.events.push("${now / SEC} ${what}") }
+}
+
+/// The events that contain `part`, without their time.
+priv fn events_of(lab: Lab, part: str) -> Vec<str> {
+    lab.state.with_mutex { mut st =>
+        let out: Vec<str> = []
+        for i in 0..st.events.len() {
+            if !st.events[i].contains(part) { continue }
+            let text = st.events[i].clone()
+            let at = 0u64
+            while text.byte(at) != ' ' { at += 1 }
+            out.push(text[at + 1..text.len()].clone())
+        }
+        out
+    }
+}
+
+/// The virtual second of the first event that contains `part`.
+priv fn second_of(lab: Lab, part: str) -> Option<u64> {
+    let first: Option<str> = lab.state.with_mutex { mut st =>
+        let found: Option<str> = .None
+        for i in 0..st.events.len() {
+            if st.events[i].contains(part) { found = .Some(st.events[i].split(" ")[0].clone()); break }
+        }
+        found
+    }
+    let .Some(text) = first else { return .None }
+    try std.num.parse_u64(text)
+}
+
+priv fn calls_of(lab: Lab, call: str) -> u64 {
+    lab.state.with_mutex { mut st => st.calls.lookup(call) ?? 0u64 }
+}
+
+priv fn hold_cancelable(ns: u64) -> bool {
+    if ns == 0 { return false }
+    let started = std.tasks.fiber_now()
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_cancel(.Some(ns))
+    std.sync.WaitFlag.close(move flag)
+    std.tasks.fiber_now() - started < ns
+}
+
+/// Records requests, and denies or delays LISTs as the lab says.
+priv layer LabApi(lab: Lab): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        if gvr.resource == "leases" { note(lab, "lease read") }
+        marrow.kube.Api.get(gvr, ns, name)?
+    }
+    fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        let (denied, slow) = lab.state.with_mutex { mut st =>
+            let call = "list ${gvr.resource} ${ns}"
+            st.calls.insert(call.clone(), (st.calls.lookup(call) ?? 0u64) + 1)
+            (st.denied.contains(gvr.resource), st.slow.lookup(gvr.resource) ?? 0u64)
+        }
+        if denied { fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(403, "denied")) }
+        let _ = hold_cancelable(slow)
+        marrow.kube.Api.list(gvr, ns, options)?
+    }
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        if gvr.resource == "leases" { note(lab, "lease created") }
+        marrow.kube.Api.create(gvr, ns, body)?
+    }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
+        if gvr.resource == "leases" && !body.contains("holderIdentity") { note(lab, "lease released") }
+        marrow.kube.Api.update(gvr, ns, name, body)?
+    }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch_status(gvr, ns, name, kind, body)? }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update_status(gvr, ns, name, body)? }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.apply(gvr, ns, name, options, body)? }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } { marrow.kube.Api.delete(gvr, ns, name, options)? }
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } {
+        let invalid_after = lab.state.with_mutex { mut st =>
+            let call = "watch ${gvr.resource} ${ns}"
+            st.calls.insert(call.clone(), (st.calls.lookup(call) ?? 0u64) + 1)
+            st.invalid_watch.lookup(gvr.resource)
+        }
+        if invalid_after is .Some(secs) {
+            let _ = hold_cancelable(secs * SEC)
+            fail marrow.kube.Error.InvalidRequest { message: "bad watch", hint: "" }
+        }
+        marrow.kube.Api.watch(gvr, ns, options)?
+    }
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_next(id)? }
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_try_next(id)? }
+    fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
+}
+
+/// Notes the begin and end of every reconcile, and takes as long as the lab says.
+priv layer LabReconciler(lab: Lab, controller: str): ReconcileHandler {
+    fn finalizer_name() -> Option<str> { .None }
+    fn apply_raw(obj_json: str, _now_rfc3339: str) -> RawApplyResult fails { Error } {
+        let meta = marrow.core.peek_meta(obj_json) catch { err => fail Error.decode("lab", std.text.show(err)) }
+        let what = "${controller} ${meta.ns_view(obj_json)}/${meta.name_view(obj_json)}"
+        note(lab, "begin ${what}")
+        let ns = lab.state.with_mutex { mut st => st.hold.lookup(controller) ?? 0u64 }
+        let cut = hold_cancelable(ns)
+        note(lab, if cut { "cut ${what}" } else { "end ${what}" })
+        RawApplyResult { outcome: .Done, updated_status_json: .None }
+    }
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { Error } { .Cleaned }
+}
+
+priv fn lab_cluster() -> marrow.kube.MemoryCluster {
+    marrow.kube.MemoryCluster.new()
+        .with_resource(marrow.kube.Resource.gvr<Site>(), marrow.kube.ResourceOptions.namespaced_with_status())
+        .with_resource(marrow.kube.Resource.gvr<Database>(), marrow.kube.ResourceOptions.namespaced_with_status())
+        .with_resource(marrow.kube.Resource.gvr<Zone>(), marrow.kube.ResourceOptions.cluster_scoped())
+        .with_resource(marrow.kube.Resource.gvr<Deploy>(), marrow.kube.ResourceOptions.namespaced())
+        .with_resource(marrow.kube.Resource.gvr<Token>(), marrow.kube.ResourceOptions.namespaced())
+        .with_resource(marrow.kube.Resource.gvr<Lease>(), marrow.kube.ResourceOptions.namespaced())
+}
+
+@derive(Copy)
+priv enum Part { Sites, Databases, Zones, Broken }
+
+priv fn site_controller() -> ControllerSpec<Site> {
+    ControllerSpec.new<Site>("site")
+        .owns(kind<Deploy>())
+        .references(kind<Token>(), { site => [marrow.core.NamespacedName.new(site.metadata.ns, site.spec.secret)] })
+}
+
+priv fn database_controller() -> ControllerSpec<Database> {
+    ControllerSpec.new<Database>("database").maps(mapped<Token, Database>())
+}
+
+priv struct LabRun {
+    result: Result<(), Error>,
+    /// Readiness report just before the stop.
+    ready: ProbeReport,
+    /// Virtual seconds from the stop to the return.
+    stop_secs: u64,
+    /// Virtual second of the return.
+    returned: u64,
+    prometheus: str,
+}
+
+/// Runs `parts` as one operator, calls `during` once they run, and then asks them to stop.
+priv fn run_lab(
+    lab: Lab,
+    cluster: marrow.kube.MemoryCluster,
+    options: RunOptions,
+    parts: [Part],
+    during: () -> (),
+) -> LabRun needs { std.tasks.Tasks, std.sys.Clock } {
+    let probes = ProbeRegistry.new()
+    defer ProbeRegistry.close(move probes)
+    let metrics = MetricsRegistry.new()
+    defer MetricsRegistry.close(move metrics)
+    let cache = RawCache.new()
+    defer RawCache.close(move cache)
+    let src = std.tasks.CancelSource.new()
+    defer src.close()
+    let tok = src.token()
+    provide { marrow.kube.Api.Memory(cluster), LabApi(lab), ApiCached(cache), std.Log.Null } {
+        scope {
+            let operator = fork {
+                let res = try run_controllers(options, probes, metrics, cache, tok, parts) { part, slot =>
+                    match part {
+                        .Sites => provide { LabReconciler(lab, "site") } { slot.run(site_controller()) }
+                        .Databases => provide { LabReconciler(lab, "database") } { slot.run(database_controller()) }
+                        .Zones => provide { LabReconciler(lab, "zone") } {
+                            slot.run(ControllerSpec.new<Zone>("zone").owns(kind<Deploy>()))
+                        }
+                        .Broken => slot.abandon(Error.reconcile("no reconciler"))
+                    }
+                }
+                (move res, std.tasks.fiber_now())
+            }
+            during()
+            let ready = probes.check_ready()
+            let asked = std.tasks.fiber_now()
+            src.cancel()
+            let (result, returned) = operator.join_ok()
+            LabRun {
+                result: move result,
+                ready: move ready,
+                stop_secs: if returned > asked { (returned - asked) / SEC } else { 0u64 },
+                returned: returned / SEC,
+                prometheus: metrics.render_prometheus(),
+            }
+        }
+    }
+}
+
+priv fn wait_secs(secs: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.seconds(secs))
+}
+
+priv fn leased_options() -> RunOptions {
+    let options = RunOptions.new("op")
+    options.manager = options.manager.with_leader_election(
+        LeaseConfig.new("default", "op-leader", "pod-a").with_timings(10, 6, 2),
+    )
+    options
+}
+
+priv fn owned_by(meta: marrow.core.ObjectMeta, kind_name: str, owner: str) -> marrow.core.ObjectMeta {
+    meta.clone().with_owner(marrow.core.OwnerReference {
+        api_version: "t.io/v1",
+        kind: kind_name.clone(),
+        name: owner.clone(),
+        uid: "uid-${owner}",
+        controller: .Some(true),
+    })
+}
+
+test "Two controllers share one lease, taken once and only after every cache has synced" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
+        let _ = cluster.seed<Database>("default", Database { metadata: marrow.core.ObjectMeta.named("default", "b") })?
+        // Only the second controller needs the slowest type.
+        lab.state.with_mutex { mut st => st.slow.insert("databases", 7u64 * SEC) }
+        let run = run_lab(lab, cluster, leased_options(), [Part.Sites, Part.Databases]) { => wait_secs(20) }
+        assert run.result is .Ok(_)
+        assert second_of(lab, "lease read") == .Some(7u64)
+        assert events_of(lab, "lease created").len() == 1
+        assert events_of(lab, "lease released").len() == 1
+        assert second_of(lab, "begin site") == .Some(7u64)
+        assert events_of(lab, "begin") .len() == 2
+        assert run.prometheus.contains("marrow_leader{controller=\"op\"} 0\n")
+    }
+}
+
+test "Losing the lease cuts the work of every controller before a rival can lead" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
+        let _ = cluster.seed<Database>("default", Database { metadata: marrow.core.ObjectMeta.named("default", "b") })?
+        lab.state.with_mutex { mut st =>
+            st.hold.insert("site", 29u64 * SEC)
+            st.hold.insert("database", 29u64 * SEC)
+        }
+        let run = run_lab(lab, cluster, leased_options(), [Part.Sites, Part.Databases]) { =>
+            wait_secs(5)
+            provide { marrow.kube.Api.Memory(cluster) } { let _ = (try take_over_lease("op-leader", "pod-b")).is_ok() }
+            wait_secs(20)
+        }
+        assert run.result is .Err(.LeaseLost { .. })
+        // The renewal at 6 s finds the rival. It must not wait for the grace period.
+        let cut = events_of(lab, "cut")
+        cut.sort()
+        assert cut == ["cut database default/b", "cut site default/a"]
+        assert second_of(lab, "cut site") == .Some(6u64)
+        assert second_of(lab, "cut database") == .Some(6u64)
+        assert events_of(lab, "lease released").is_empty()
+    }
+}
+
+test "A stop lets every controller finish, and only then gives up the lease" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
+        let _ = cluster.seed<Database>("default", Database { metadata: marrow.core.ObjectMeta.named("default", "b") })?
+        lab.state.with_mutex { mut st =>
+            st.hold.insert("site", 8u64 * SEC)
+            st.hold.insert("database", 14u64 * SEC)
+        }
+        let run = run_lab(lab, cluster, leased_options(), [Part.Sites, Part.Databases]) { => wait_secs(3) }
+        assert run.result is .Ok(_)
+        assert second_of(lab, "end site") == .Some(8u64)
+        assert second_of(lab, "end database") == .Some(14u64)
+        assert events_of(lab, "cut").is_empty()
+        let last = events_of(lab, "")
+        assert last[last.len() - 1] == "lease released"
+        assert run.stop_secs < 13
+    }
+}
+
+test "One grace period covers all controllers together" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
+        let _ = cluster.seed<Database>("default", Database { metadata: marrow.core.ObjectMeta.named("default", "b") })?
+        lab.state.with_mutex { mut st =>
+            st.hold.insert("site", 1000u64 * SEC)
+            st.hold.insert("database", 1000u64 * SEC)
+        }
+        let options = leased_options()
+        options.reconcile_timeout = std.time.seconds(3600)
+        options.manager = options.manager.with_shutdown_grace(std.time.seconds(10))
+        let run = run_lab(lab, cluster, options, [Part.Sites, Part.Databases]) { => wait_secs(3) }
+        assert run.result is .Ok(_)
+        assert events_of(lab, "cut").len() == 2
+        assert run.stop_secs >= 10
+        assert run.stop_secs < 12
+        let last = events_of(lab, "")
+        assert last[last.len() - 1] == "lease released"
+    }
+}
+
+test "A controller that cannot run ends the operator with its error" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
+        let run = run_lab(lab, cluster, leased_options(), [Part.Sites, Part.Broken]) { => wait_secs(5) }
+        assert run.result is .Err(.Reconcile { .. })
+        assert events_of(lab, "begin").is_empty()
+        assert events_of(lab, "lease").is_empty()
+
+        let twice = run_lab(lab, cluster, RunOptions.new("op"), [Part.Sites, Part.Sites]) { => wait_secs(5) }
+        assert twice.result is .Err(.InvalidConfig { .. })
+        let none: Vec<Part> = []
+        let empty = run_lab(lab, cluster, RunOptions.new("op"), none) { => wait_secs(5) }
+        assert empty.result is .Err(.InvalidConfig { .. })
+    }
+}
+
+test "A watch that fails for good stops all controllers, which finish first" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
+        let _ = cluster.seed<Database>("default", Database { metadata: marrow.core.ObjectMeta.named("default", "b") })?
+        lab.state.with_mutex { mut st =>
+            st.invalid_watch.insert("deploys", 3u64)
+            st.hold.insert("site", 5u64 * SEC)
+            st.hold.insert("database", 7u64 * SEC)
+        }
+        let run = run_lab(lab, cluster, leased_options(), [Part.Sites, Part.Databases]) { => wait_secs(20) }
+        assert run.result is .Err(.Api(.InvalidRequest { .. }))
+        assert run.returned == 7
+        assert events_of(lab, "end").len() == 2
+        assert events_of(lab, "cut").is_empty()
+        let last = events_of(lab, "")
+        assert last[last.len() - 1] == "lease released"
+    }
+}
+
+test "A stuck controller does not hold up the others" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        for i in 0..20 { let _ = cluster.seed<Site>("default", site_named("default", "s${i}", "t"))? }
+        for i in 0..5 {
+            let _ = cluster.seed<Database>("default", Database { metadata: marrow.core.ObjectMeta.named("default", "b${i}") })?
+        }
+        lab.state.with_mutex { mut st => st.hold.insert("site", 1000u64 * SEC) }
+        let run = run_lab(lab, cluster, RunOptions.new("op"), [Part.Sites, Part.Databases]) { => wait_secs(3) }
+        assert run.result is .Ok(_)
+        assert events_of(lab, "end database").len() == 5
+        assert second_of(lab, "end database") == .Some(0u64)
+        assert events_of(lab, "begin site").len() == 1
+        assert run.prometheus.contains("marrow_reconcile_total{controller=\"database\",result=\"ok\"} 5\n")
+    }
+}
+
+test "Readiness names the controller whose caches have not synced" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
+        lab.state.with_mutex { mut st => let _ = st.denied.insert("databases") }
+        let run = run_lab(lab, cluster, leased_options(), [Part.Sites, Part.Databases]) { => wait_secs(12) }
+        assert run.result is .Ok(_)
+        assert run.ready.details == "[-] controller/database failed\n"
+        // Not even the healthy half may work.
+        assert events_of(lab, "begin").is_empty()
+        assert events_of(lab, "lease").is_empty()
+    }
+}
+
+test "Controllers that watch the same type share one LIST and one watch per namespace" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("a", site_named("a", "one", "shared"))?
+        let _ = cluster.seed<Database>("a", Database { metadata: marrow.core.ObjectMeta.named("a", "db") })?
+        let _ = cluster.seed<Site>("c", site_named("c", "unwatched", "shared"))?
+        let options = RunOptions.new("op")
+        options.namespaces = ["a", " b ", "a", ""]
+        let run = run_lab(lab, cluster, options, [Part.Sites, Part.Databases]) { =>
+            wait_secs(3)
+            note(lab, "token")
+            provide { marrow.kube.Api.Memory(cluster) } {
+                let token = Token {
+                    metadata: marrow.core.ObjectMeta.named("a", "shared").with_label("database", "db"),
+                    data: "1",
+                }
+                let _ = (try marrow.kube.create<Token>("a", token)).is_ok()
+            }
+            wait_secs(3)
+        }
+        assert run.result is .Ok(_)
+        for ns in ["a", "b"] {
+            assert calls_of(lab, "list tokens ${ns}") == 1
+            assert calls_of(lab, "watch tokens ${ns}") == 1
+        }
+        assert calls_of(lab, "list tokens ") == 0
+        assert calls_of(lab, "list tokens c") == 0
+        // Both controllers hear of the one event.
+        let begun = events_of(lab, "begin")
+        begun.sort()
+        assert begun == ["begin database a/db", "begin database a/db", "begin site a/one", "begin site a/one"]
+    }
+}
+
+priv fn change_everything() needs { marrow.kube.Api, std.tasks.Tasks } fails { marrow.kube.Error } {
+    // An owned object appears, moves to another owner, and goes.
+    let child = Deploy { metadata: owned_by(marrow.core.ObjectMeta.named("default", "d"), "Site", "one") }
+    let stored = marrow.kube.create<Deploy>("default", child)?
+    wait_secs(2)
+    let moved = Deploy { metadata: owned_by(marrow.core.ObjectMeta.named("default", "d"), "Site", "two") }
+    moved.metadata.resource_version = stored.metadata.resource_version.clone()
+    let _ = marrow.kube.replace<Deploy>(moved)?
+    wait_secs(2)
+    marrow.kube.delete<Deploy>("default", "d", marrow.kube.DeleteOptions.new())?
+    wait_secs(2)
+    // Site two starts to use the token of site one.
+    let two = marrow.kube.get<Site>("default", "two")?
+    two.spec.secret = "t1"
+    let _ = marrow.kube.replace<Site>(two)?
+    wait_secs(2)
+    let token = marrow.kube.get<Token>("default", "t1")?
+    token.data = "new"
+    let _ = marrow.kube.replace<Token>(token)?
+    wait_secs(2)
+    // Nobody uses this one any more.
+    let unused = marrow.kube.get<Token>("default", "t2")?
+    unused.data = "new"
+    let _ = marrow.kube.replace<Token>(unused)?
+    wait_secs(2)
+}
+
+test "Owned, referenced and reassigned objects reconcile exactly the primaries they concern" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "one", "t1"))?
+        let _ = cluster.seed<Site>("default", site_named("default", "two", "t2"))?
+        for name in ["t1", "t2"] {
+            let _ = cluster.seed<Token>("default", Token { metadata: marrow.core.ObjectMeta.named("default", name), data: "" })?
+        }
+        let changed = std.sync.Atomic.new<bool>(false)
+        let run = run_lab(lab, cluster, RunOptions.new("op"), [Part.Sites]) { =>
+            wait_secs(1)
+            provide { marrow.kube.Api.Memory(cluster) } {
+                changed.store((try change_everything()).is_ok(), std.sync.Ordering.SeqCst)
+            }
+        }
+        assert run.result is .Ok(_)
+        assert changed.load(std.sync.Ordering.SeqCst)
+        let after = lab.state.with_mutex { mut st =>
+            let out: Vec<str> = []
+            for i in 0..st.events.len() {
+                if st.events[i].contains("begin") && !st.events[i].starts_with("0 ") { out.push(st.events[i].clone()) }
+            }
+            out
+        }
+        after.sort()
+        assert after == [
+            "1 begin site default/one",
+            "3 begin site default/one",
+            "3 begin site default/two",
+            "5 begin site default/two",
+            "7 begin site default/two",
+            "9 begin site default/one",
+            "9 begin site default/two",
+        ]
+    }
+}
+
+test "A cluster-scoped owner is reconciled under one key, whatever the namespace of its child" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Zone>("", Zone { metadata: marrow.core.ObjectMeta.cluster_scoped("z") })?
+        for ns in ["a", "b"] {
+            let child = Deploy { metadata: owned_by(marrow.core.ObjectMeta.named(ns, "d"), "Zone", "z") }
+            let _ = cluster.seed<Deploy>(ns, child)?
+        }
+        lab.state.with_mutex { mut st => st.hold.insert("zone", 5u64 * SEC) }
+        let options = RunOptions.new("op")
+        options.concurrency = 4u64
+        let run = run_lab(lab, cluster, options, [Part.Zones]) { => wait_secs(3) }
+        assert run.result is .Ok(_)
+        // Three triggers, but never two reconciles of one object at once.
+        assert events_of(lab, "begin") == ["begin zone /z"]
+    }
+}
+
+priv fn one_feed() -> Vec<std.sync.Channel<FeedEvent>> {
+    let feeds = Vec.new_linear<std.sync.Channel<FeedEvent>>()
+    feeds.push_linear(std.sync.Channel.new<FeedEvent>(0))
+    move feeds
+}
+
+priv fn close_feeds(move feeds: Vec<std.sync.Channel<FeedEvent>>) {
+    feeds.drain_with { move feed => std.sync.Channel.release(move feed) }
+}
+
+test "A relist of one namespace leaves the objects of another alone" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let feeds = one_feed()
+        defer close_feeds(move feeds)
+        let hub = watch_hub_new()
+        hub_add_controller(mut hub, 0u64, [kind<Token>()], ["a", "b"])
+        let _ = hub.live.insert(0u64)
+        let in_a = read_watched_object("{\"metadata\":{\"namespace\":\"a\",\"name\":\"x\",\"resourceVersion\":\"1\"}}")?
+        let in_b = read_watched_object("{\"metadata\":{\"namespace\":\"b\",\"name\":\"x\",\"resourceVersion\":\"2\"}}")?
+        hub_replace(mut hub, feeds, 0u64, [in_a.clone()], "1")
+        assert !hub_synced(hub, 0u64)
+        hub_replace(mut hub, feeds, 1u64, [in_b.clone()], "2")
+        assert hub_synced(hub, 0u64)
+        // An unchanged LIST says nothing new. An empty one is about its own namespace only.
+        hub_replace(mut hub, feeds, 1u64, [in_b.clone()], "3")
+        hub_replace(mut hub, feeds, 0u64, [], "4")
+        assert hub.seen[0].items.is_empty()
+        assert hub.seen[1].items.contains(in_b.key)
+        assert hub.seen[1].last_rv == "3"
+        let got: Vec<str> = []
+        while feeds[0].try_recv() is .Ok(ev) { got.push("${ev.key.to_key()} ${ev.gone is .Some(_)}") }
+        assert got == ["a/x false", "b/x false", "a/x true"]
+    }
+}
+
+test "Watched objects are kept whole except for managedFields" {
+    let raw = "{\"kind\":\"Token\",\"metadata\":{\"managedFields\":[{\"manager\":\"x\"}],\"name\":\"n\",\"resourceVersion\":\"7\"},\"data\":\"a\\\"b\",\"extra\":{\"metadata\":{\"managedFields\":1}}}"
+    let want = "{\"kind\":\"Token\",\"metadata\":{\"name\":\"n\",\"resourceVersion\":\"7\"},\"data\":\"a\\\"b\",\"extra\":{\"metadata\":{\"managedFields\":1}}}"
+    let object = read_watched_object(raw)?
+    assert object.json == want
+    assert object.key.to_key() == "n"
+    assert object.rv == "7"
+    let page = read_watched_page("{\"items\":[${raw},${raw}],\"metadata\":{\"resourceVersion\":\"9\"}}")?
+    assert page.len() == 2
+    assert page[1].json == want
+    assert (try read_watched_object("{\"metadata\":{}}")).is_err()
+    assert (try read_watched_page("{\"items\":[{}]}")).is_err()
+}
+
+/// Feeds one state of `site`, or its deletion, to a controller that has seen the ones before.
+priv fn after_change(
+    spec: ControllerSpec<Site>,
+    mut seen: ControllerView<Site>,
+    site: Site,
+    deleted: bool,
+) -> u64 fails { Error } {
+    let json = std.json.encode(site)
+    let event = FeedEvent {
+        rule: 0u64,
+        key: site.metadata.key(),
+        gone: if deleted { .Some(json.clone()) } else { .None },
+    }
+    keys_to_reconcile(spec, mut seen, event, if deleted { .None } else { .Some(json) })?.len()
+}
+
+test "A controller names everything that its role must let it list and watch" {
+    let watched: Vec<str> = []
+    let gvrs = site_controller().watched()
+    for i in 0..gvrs.len() { watched.push(gvrs[i].resource.clone()) }
+    assert watched[0] == "sites"
+    assert watched.len() == site_controller().rules.len()
+}
+
+test "on_change decides which updates count, but never hides a deletion" {
+    let spec = ControllerSpec.new<Site>("site").on_change(Predicate.label_changed<Site>("tier"))
+    let seen = controller_view_new(spec)
+    let site = site_named("default", "a", "")
+    site.metadata.generation = 1
+    assert after_change(spec, mut seen, site, false)? == 0
+    site.metadata.generation = 2
+    assert after_change(spec, mut seen, site, false)? == 0
+    site.metadata.set_label("tier", "gold")
+    assert after_change(spec, mut seen, site, false)? == 1
+    site.metadata.deletion_timestamp = .Some("2026-01-01T00:00:00Z")
+    assert after_change(spec, mut seen, site, false)? == 1
+    assert after_change(spec, mut seen, site, true)? == 1
+    assert seen.primaries.is_empty()
+}
+
+test "By default a type without a generation is reconciled when its resourceVersion changes" {
+    let spec = ControllerSpec.new<Site>("site")
+    let seen = controller_view_new(spec)
+    let site = site_named("default", "a", "")
+    site.metadata.resource_version = "1"
+    assert after_change(spec, mut seen, site, false)? == 1
+    assert after_change(spec, mut seen, site, false)? == 0
+    site.metadata.resource_version = "2"
+    assert after_change(spec, mut seen, site, false)? == 1
+    // With a generation, a status write alone does not count.
+    site.metadata.generation = 1
+    let _ = after_change(spec, mut seen, site, false)?
+    site.metadata.resource_version = "3"
+    assert after_change(spec, mut seen, site, false)? == 0
+}
+
+test "A change that another controller wrote through the cache still arrives" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let cache = RawCache.new()
+        defer RawCache.close(move cache)
+        let feeds = one_feed()
+        defer close_feeds(move feeds)
+        let hub = watch_hub_new()
+        hub_add_controller(mut hub, 0u64, [kind<Site>()], [])
+        let source = hub.sources[0].clone()
+        let shared_hub = std.sync.Mutex.new<WatchHub>(move hub)
+        cache.replace_all(source.gvr, "", [], "1")
+        shared_hub.with { mut h => hub_subscribe(mut h, feeds, cache, 0u64) }
+        let site = site_named("default", "a", "")
+        site.metadata.resource_version = "5"
+        let json = std.json.encode(site)
+        cache.upsert(source.gvr, site.metadata.key(), json, "5")
+        let changed = try apply_source_event(shared_hub, feeds, 0u64, source, cache, marrow.kube.RawWatchEvent.added(json, "5"))
+        let _ = std.sync.Mutex.into_inner(move shared_hub)
+        assert changed?
+        assert feeds[0].try_recv() is .Ok(ev) && ev.key.name == "a"
+    }
+}
+
+test "An object that does not decode fails its own reconcile and nothing else" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "good", "t"))?
+        let _ = cluster.seed_json(marrow.kube.Resource.gvr<Site>(), "default", "{\"metadata\":{\"name\":\"bad\",\"namespace\":\"default\"},\"spec\":7}")?
+        let run = run_lab(lab, cluster, leased_options(), [Part.Sites]) { => wait_secs(3) }
+        assert run.result is .Ok(_)
+        assert run.ready.healthy
+        assert events_of(lab, "end") == ["end site default/good"]
+        assert run.prometheus.contains("marrow_reconcile_total{controller=\"site\",result=\"error\"}")
+    }
+}
+
+test "The periodic resync reaches every controller" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
+        let _ = cluster.seed<Database>("default", Database { metadata: marrow.core.ObjectMeta.named("default", "b") })?
+        let options = RunOptions.new("op")
+        options.resync_secs = 10u64
+        let run = run_lab(lab, cluster, options, [Part.Sites, Part.Databases]) { => wait_secs(25) }
+        assert run.result is .Ok(_)
+        assert events_of(lab, "begin site").len() == 3
+        assert events_of(lab, "begin database").len() == 3
+    }
+}
+
+test "resync_when leaves other objects out of the periodic resync" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let spec = ControllerSpec.new<Site>("site").resync_when({ site => site.spec.note != "paused" })
+        let seen = controller_view_new(spec)
+        let active = site_named("default", "active", "")
+        let paused = site_named("default", "paused", "")
+        paused.spec.note = "paused"
+        for site in [active, paused] { let _ = after_change(spec, mut seen, site, false)? }
+        let ctrl = Controller.new<Site>(ControllerConfig.new("site"))
+        defer Controller.close(move ctrl)
+        queue_all(spec, seen, ctrl)
+        let queue = ctrl.queue()
+        defer WorkQueue.close(move queue)
+        assert queue.len() == 1
+        let popped = queue.try_pop()
+        let .Some(ticket) = move popped else { assert false; return }
+        assert ticket.key().name == "active"
+        WorkTicket.ack(move ticket)
+    }
+}

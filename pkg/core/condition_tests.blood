@@ -30,7 +30,8 @@ test "Condition JSON wire round-trip and omit_empty" {
     assert decoded == c
 
     let minimal = Condition.new("Synced", .Unknown, "", "", "")
-    assert std.json.encode(minimal) == "{\"type\":\"Synced\",\"status\":\"Unknown\"}"
+    // The schema of conditions requires `message` and allows an empty one.
+    assert std.json.encode(minimal) == "{\"type\":\"Synced\",\"status\":\"Unknown\",\"message\":\"\"}"
     let decoded_min = std.json.decode<Condition>("{\"type\":\"Synced\",\"status\":\"Unknown\",\"extraField\":42}")?
     assert decoded_min == minimal
 }

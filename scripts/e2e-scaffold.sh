@@ -71,10 +71,11 @@ widget() { # name, message
 apiVersion: apps.acme.test/v1
 kind: Widget
 metadata: {name: $1}
-spec: {replicas: 1, message: "$2", color: teal}
+spec: {message: "$2", color: teal}
 YAML
 }
-ready_message() { k get "$crd/$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}'; }
+# The ConfigMap that the operator keeps for a Widget.
+config_message() { k get "configmap/$1-widget" -o jsonpath='{.data.message}'; }
 # Print one metric from every manager Pod. Only the leader reconciles, so the Service is no use here.
 metric() {
     local pod
@@ -100,8 +101,8 @@ import sys
 path = sys.argv[1]
 text = open(path).read()
 for old, new in (
-    ("    pub replicas: u32 = 1,\n", '    pub replicas: u32 = 1,\n    /// Color of the widget.\n    pub color: str = "",\n'),
-    ('        .opt("suspend"', '        .opt("color", marrow.schema.Schema.string())\n        .opt("suspend"'),
+    ('    pub message: str = "",\n', '    pub message: str = "",\n    /// Color of the widget.\n    pub color: str = "",\n'),
+    ('        .opt("message"', '        .opt("color", marrow.schema.Schema.string())\n        .opt("message"'),
 ):
     assert text.count(old) == 1, old
     text = text.replace(old, new)
@@ -120,9 +121,18 @@ check 'read the custom field back and reach Ready=True'
 widget first 'hello from the spec'
 [[ "$(k get "$crd/first" -o jsonpath='{.spec.color}')" == teal ]]
 k wait --for=condition=Ready "$crd/first" --timeout=60s
-[[ "$(ready_message first)" == 'hello from the spec' ]]
+[[ "$(config_message first)" == 'hello from the spec' ]]
 [[ -n "$(k get "$crd/first" -o jsonpath='{.metadata.finalizers[0]}')" ]]
 [[ -n "$(k get events --field-selector=involvedObject.name=first,reason=Reconciled -o name)" ]]
+
+check 'the operator repairs its ConfigMap and follows the spec'
+k patch configmap/first-widget --type merge -p '{"data":{"message":"changed by hand"}}'
+message_is() { [[ "$(config_message "$1")" == "$2" ]]; }
+eventually 30 message_is first 'hello from the spec'
+k delete configmap/first-widget
+eventually 30 message_is first 'hello from the spec'
+k patch "$crd/first" --type merge -p '{"spec":{"message":"a new message"}}'
+eventually 30 message_is first 'a new message'
 
 check 'one leader, and reconciles are counted'
 eventually 30 one_leader
@@ -160,7 +170,7 @@ k delete pods -l "app.kubernetes.io/name=$name" --timeout=60s
 k rollout status "deployment/$name" --timeout=120s
 widget second 'after the restart'
 k wait --for=condition=Ready "$crd/second" --timeout=60s
-[[ "$(ready_message second)" == 'after the restart' ]]
+[[ "$(config_message second)" == 'after the restart' ]]
 
 check 'delete: the operator removes its finalizers'
 k delete "$crd/first" "$crd/blocked" "$crd/second" --timeout=60s
@@ -185,12 +195,12 @@ port=$(docker port "$name-webhook" 9443/tcp | head -1 | sed 's/.*://')
 health=$(docker port "$name-webhook" 8081/tcp | head -1 | sed 's/.*://')
 call() { curl -4 -fsS --max-time 5 --cacert "$tmp/tls/tls.crt" "https://localhost:$port$1" "${@:2}"; }
 eventually 20 curl -4 -fsS --max-time 5 "http://localhost:$health/healthz"
-review() { # path, replicas
-    call "$1" -H 'Content-Type: application/json' -d '{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"r1","operation":"CREATE","object":{"apiVersion":"apps.acme.test/v1","kind":"Widget","metadata":{"name":"a"},"spec":{"replicas":'"$2"'}}}}'
+review() { # path, spec
+    call "$1" -H 'Content-Type: application/json' -d '{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"r1","operation":"CREATE","object":{"apiVersion":"apps.acme.test/v1","kind":"Widget","metadata":{"name":"a"},"spec":'"$2"'}}}'
 }
-review /validate-apps-acme-test-v1-widget 2 | grep -q '"allowed":true'
-review /validate-apps-acme-test-v1-widget 5000 | grep -q '"allowed":false'
-review /mutate-apps-acme-test-v1-widget 0 | grep -q '"patchType":"JSONPatch"'
+review /validate-apps-acme-test-v1-widget '{"message":"hi"}' | grep -q '"allowed":true'
+review /validate-apps-acme-test-v1-widget '{"message":7}' | grep -q '"allowed":false'
+review /mutate-apps-acme-test-v1-widget '{}' | grep -q '"patchType":"JSONPatch"'
 docker stop --time 8 "$name-webhook" >/dev/null
 [[ "$(docker inspect "$name-webhook" --format '{{.State.ExitCode}}')" == 0 ]]
 

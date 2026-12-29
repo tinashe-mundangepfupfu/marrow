@@ -752,6 +752,20 @@ test "a proof fails when the operator never did what the model expects" {
     }
 }
 
+test "the first scenarios change or delete something only after two reconciles" {
+    // The first reconcile adds the finalizer, the second creates the children.
+    let scenarios = build_canonical_scenarios(make_app_model_spec(), Config.quick())
+    let checked = 0u64
+    for i in 0..scenarios.len() {
+        for at in 0..scenarios[i].len() {
+            if !(scenarios[i][at] is .UserSpecUpdate { .. } | .ChildDeleted { .. }) { continue }
+            assert at >= 2 && scenarios[i][0] == .Reconcile && scenarios[i][1] == .Reconcile
+            checked += 1
+        }
+    }
+    assert checked == 2
+}
+
 /// Exactly the rights that `GoodReconciler` uses, plus those of its manager.
 priv fn good_role() -> Vec<marrow.schema.PolicyRule> {
     let apps = marrow.kube.Resource.gvr<TestApp>()
@@ -801,6 +815,32 @@ test "a proof runs under the declared role and reports none of the manager's rig
         }
         // A role does not outlive its proof.
         verify_model<TestApp>(spec, Config.quick()).assert_proved()
+    }
+}
+
+test "a proof fails when the role lacks list or watch for something the controller watches" {
+    let secrets = marrow.core.Gvr.core("v1", "secrets")
+    let children = marrow.kube.Resource.gvr<TestConfigMap>()
+    let spec = make_app_model_spec().with_watches([marrow.kube.Resource.gvr<TestApp>(), children, secrets.clone()])
+    provide { Runtime, GoodReconciler } {
+        for verb in [marrow.schema.Verb.List, marrow.schema.Verb.Watch] {
+            let rules = good_role()
+            rules.push(marrow.schema.PolicyRule.for_gvr(secrets, [verb]))
+            let missing = if verb == .List { "watch" } else { "list" }
+            let res = expect_violation<TestApp>("no ${missing}", .DeclaredRole, spec.clone().with_role(rules), Config.quick())
+            let .Some(ce) = res.verdict.counterexample() else { assert false; return }
+            assert ce.detail == "the declared role does not allow ${missing} on secrets"
+        }
+        let rules = good_role()
+        rules.push(marrow.schema.PolicyRule.for_gvr(secrets, [.List, .Watch]))
+        let verdict = verify_model<TestApp>(spec.with_role(rules), Config.quick())
+        verdict.assert_proved()
+        assert verdict.unused_rights() == []
+
+        // A controller that forgot to watch its child has rights it does not use.
+        let forgot = make_app_model_spec().with_role(good_role()).with_watches([marrow.kube.Resource.gvr<TestApp>()])
+        let unused = verify_model<TestApp>(forgot, Config.quick()).unused_rights()
+        assert unused.len() == 2 && unused[0].render() == "list on configmaps" && unused[1].render() == "watch on configmaps"
     }
 }
 
@@ -878,7 +918,7 @@ test "a refusal that the operator swallows still fails the proof" {
 }
 
 priv fn rule_allows(rule: marrow.schema.PolicyRule, group: str, resource: str, verb: marrow.schema.Verb, name: str) -> bool {
-    let gate = new_role_gate([rule.clone()], marrow.core.Gvr.new("g", "v1", "apps"), .None)
+    let gate = new_role_gate([rule.clone()], [marrow.core.Gvr.new("g", "v1", "apps")], .None)
     role_refusal(mut gate, group, resource, verb, name).is_none()
 }
 

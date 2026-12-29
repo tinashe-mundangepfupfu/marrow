@@ -1,0 +1,367 @@
+namespace marrow.ctrl
+
+priv const LIST_PAGE_SIZE: u64 = 500u64
+priv const WATCH_TIMEOUT_SECS: u64 = 60u64
+
+/// One object as the shared watches keep it.
+priv struct WatchedObject {
+    key: marrow.core.NamespacedName,
+    rv: str,
+    /// Everything but `metadata.managedFields`, which no reconciler needs and which can be half of
+    /// the object. Unlike a decoded type this serves every Blood type of the resource.
+    json: str,
+}
+
+priv fn put_member(mut out: std.bytes.Bytes, mut first: bool, key: [u8]) {
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_byte('"')
+    out.push_bytes(key)
+    out.push_str("\":")
+}
+
+/// Copies one JSON object from `p` to `out`, without `metadata.managedFields`.
+priv fn copy_object(mut p: std.json.Pull, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    p.enter_object()?
+    out.push_byte('{')
+    let first = true
+    while true {
+        let .Some(key) = p.next_field_key()? else { break }
+        let is_metadata = std.json.key_eq(key, "metadata")
+        put_member(mut out, mut first, key)
+        if !is_metadata || !(p.peek_kind()? is .Object) {
+            out.push_bytes(p.read_raw()?)
+            continue
+        }
+        p.enter_object()?
+        out.push_byte('{')
+        let first_meta = true
+        while true {
+            let .Some(meta_key) = p.next_field_key()? else { break }
+            if std.json.key_eq(meta_key, "managedFields") {
+                p.skip_value()?
+                continue
+            }
+            put_member(mut out, mut first_meta, meta_key)
+            out.push_bytes(p.read_raw()?)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+priv fn watched_object(move bytes: std.bytes.Bytes, context: str) -> WatchedObject fails { Error } {
+    let json = bytes.to_str() catch { std.Malformed { .. } => fail Error.decode(context, "invalid UTF-8") }
+    let meta = marrow.core.peek_meta(json) catch { err => fail Error.decode(context, std.text.show(err)) }
+    let key = marrow.core.NamespacedName.new(meta.ns_view(json).to_owned(), meta.name_view(json).to_owned())
+    if key.name.is_empty() { fail Error.decode(context, "object without metadata.name") }
+    let rv = meta.resource_version_view(json).to_owned()
+    WatchedObject { key: move key, rv: move rv, json: move json }
+}
+
+priv fn read_watched_object(json: str) -> WatchedObject fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    try {
+        let p = std.json.Cursor.new(json).to_pull()?
+        copy_object(mut p, mut out)?
+    } catch {
+        err => fail Error.decode("watch event", err.format())
+    }
+    watched_object(move out, "watch event")?
+}
+
+/// Splits a LIST response into its objects.
+priv fn read_watched_page(page: str) -> Vec<WatchedObject> fails { Error } {
+    let objects: Vec<std.bytes.Bytes> = []
+    try {
+        let p = std.json.Cursor.new(page).to_pull()?
+        p.enter_object()?
+        while true {
+            let .Some(key) = p.next_field_key()? else { break }
+            if !std.json.key_eq(key, "items") || !(p.peek_kind()? is .Array) {
+                p.skip_value()?
+                continue
+            }
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                let out = std.bytes.Bytes.new()
+                copy_object(mut p, mut out)?
+                objects.push(move out)
+            }
+        }
+    } catch {
+        err => fail Error.decode("list response", err.format())
+    }
+    let items: Vec<WatchedObject> = []
+    for out in move objects { items.push(watched_object(move out, "list item")?) }
+    items
+}
+
+/// One LIST and watch, shared by every rule that needs its resource in its namespace.
+priv struct WatchSource {
+    gvr: marrow.core.Gvr,
+    /// Empty for all namespaces, and for cluster-scoped resources.
+    ns: str,
+    listeners: Vec<WatchListener>,
+}
+
+/// A rule of a controller. Rule 0 is the primary type.
+@derive(Copy)
+priv struct WatchListener {
+    controller: u64,
+    rule: u64,
+}
+
+/// Which version of each object a source has seen. Each namespace has its own record, so a relist of
+/// one cannot prune another. The objects themselves are in the `RawCache`, which cannot replace this
+/// record: it also holds this process's own writes, and a controller must still hear of a change
+/// that another controller made.
+priv struct SeenVersions {
+    items: Map<marrow.core.NamespacedName, str>,
+    last_rv: str,
+    synced: bool,
+}
+
+/// The sources of an operator and what they have seen. Both lists have the same order.
+priv struct WatchHub {
+    sources: Vec<WatchSource>,
+    seen: Vec<SeenVersions>,
+    /// Controllers that hear of changes. The others start from the cache when they subscribe.
+    live: Set<u64>,
+}
+
+priv fn watch_hub_new() -> WatchHub {
+    WatchHub { sources: [], seen: [], live: Set.new<u64>() }
+}
+
+/// Adds the watches of one controller, joining the sources that already exist.
+priv fn hub_add_controller(
+    mut hub: WatchHub,
+    controller: u64,
+    kinds: Vec<WatchedKind>,
+    namespaces: Vec<str>,
+) {
+    for rule in 0..kinds.len() {
+        let listener = WatchListener { controller: controller, rule: rule }
+        if kinds[rule].namespaced && !namespaces.is_empty() {
+            for n in 0..namespaces.len() { hub_listen(mut hub, kinds[rule].gvr, namespaces[n], listener) }
+        } else {
+            hub_listen(mut hub, kinds[rule].gvr, "", listener)
+        }
+    }
+}
+
+priv fn hub_listen(mut hub: WatchHub, gvr: marrow.core.Gvr, ns: str, listener: WatchListener) {
+    for s in 0..hub.sources.len() {
+        if hub.sources[s].gvr == gvr && hub.sources[s].ns == ns {
+            hub.sources[s].listeners.push(listener)
+            return
+        }
+    }
+    hub.sources.push(WatchSource { gvr: gvr.clone(), ns: ns.clone(), listeners: [listener] })
+    hub.seen.push(SeenVersions {
+        items: Map.new<marrow.core.NamespacedName, str>(),
+        last_rv: "",
+        synced: false,
+    })
+}
+
+priv fn hub_synced(hub: WatchHub, controller: u64) -> bool {
+    for s in 0..hub.sources.len() {
+        if hub.seen[s].synced { continue }
+        for l in 0..hub.sources[s].listeners.len() {
+            if hub.sources[s].listeners[l].controller == controller { return false }
+        }
+    }
+    true
+}
+
+priv fn send_change(
+    hub: WatchHub,
+    feeds: Vec<std.sync.Channel<FeedEvent>>,
+    s: u64,
+    key: marrow.core.NamespacedName,
+    gone: Option<str>,
+) {
+    for l in 0..hub.sources[s].listeners.len() {
+        let listener = hub.sources[s].listeners[l]
+        if !hub.live.contains(listener.controller) { continue }
+        // Fails only once the controller has ended, and then nobody needs the change.
+        let _ = feeds[listener.controller].try_send(FeedEvent {
+            rule: listener.rule,
+            key: key.clone(),
+            gone: gone.clone(),
+        })
+    }
+}
+
+/// Lets `controller` hear of changes from now on, and sends it every cached object as if it had just
+/// been added. Its primary objects come first, so references are known before anything else.
+///
+/// The cache is written before the hub, so nothing falls between the two: a change can only arrive
+/// twice.
+priv fn hub_subscribe(
+    mut hub: WatchHub,
+    feeds: Vec<std.sync.Channel<FeedEvent>>,
+    cache: RawCache,
+    controller: u64,
+) {
+    let _ = hub.live.insert(controller)
+    for primaries in [true, false] {
+        for s in 0..hub.sources.len() {
+            for l in 0..hub.sources[s].listeners.len() {
+                let listener = hub.sources[s].listeners[l]
+                if listener.controller != controller || (listener.rule == 0) != primaries { continue }
+                let keys = raw_cache_keys(cache, hub.sources[s].gvr, hub.sources[s].ns)
+                for i in 0..keys.len() {
+                    let _ = feeds[controller].try_send(FeedEvent {
+                        rule: listener.rule,
+                        key: keys[i].clone(),
+                        gone: .None,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Records a full LIST of source `s` and sends what it changes.
+priv fn hub_replace(
+    mut hub: WatchHub,
+    feeds: Vec<std.sync.Channel<FeedEvent>>,
+    s: u64,
+    items: Vec<WatchedObject>,
+    rv: str,
+) {
+    let next = Map.new<marrow.core.NamespacedName, str>()
+    for i in 0..items.len() {
+        next.insert(items[i].key.clone(), items[i].rv.clone())
+        let known = hub.seen[s].items.get_view(items[i].key) is .Some(seen) && seen == items[i].rv
+        if !known || items[i].rv.is_empty() {
+            send_change(hub, feeds, s, items[i].key, .None)
+        }
+    }
+    let before = sorted_keys_of(hub.seen[s].items)
+    for i in 0..before.len() {
+        if !next.contains(before[i]) { send_change(hub, feeds, s, before[i], .Some("")) }
+    }
+    hub.seen[s] = SeenVersions { items: move next, last_rv: rv.clone(), synced: true }
+}
+
+/// Records one watch event of source `s` and sends it on.
+priv fn hub_apply(
+    mut hub: WatchHub,
+    feeds: Vec<std.sync.Channel<FeedEvent>>,
+    s: u64,
+    object: WatchedObject,
+    deleted: bool,
+) {
+    if deleted {
+        let _ = hub.seen[s].items.remove(object.key)
+    } else {
+        hub.seen[s].items.insert(object.key.clone(), object.rv.clone())
+    }
+    if !object.rv.is_empty() { hub.seen[s].last_rv = object.rv.clone() }
+    send_change(hub, feeds, s, object.key, if deleted { .Some(object.json.clone()) } else { .None })
+}
+
+/// Keeps source `s` current until `cancel` fires. The cache is written first, so a reconcile that a
+/// change triggers also reads that change.
+priv fn run_source(
+    hub: std.sync.Mutex<WatchHub>,
+    feeds: Vec<std.sync.Channel<FeedEvent>>,
+    s: u64,
+    source: WatchSource,
+    cache: RawCache,
+    metrics: MetricsRegistry,
+    cancel: std.tasks.CancelToken,
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } fails { Error } {
+    let config = ReflectorConfig.new().with_ns(source.ns).with_page_size(LIST_PAGE_SIZE)
+    config.watch_timeout_seconds = .Some(WATCH_TIMEOUT_SECS)
+    touch_informer_contact(metrics, source.gvr, source.ns, false)
+    let target = ReflectorTarget { cfg: move config, gvr: source.gvr.clone(), ns: source.ns.clone() }
+    reflect(
+        target,
+        false,
+        cancel,
+        { => try list_source(hub, feeds, s, target, cache) },
+        { => source_last_rv(hub, s) },
+        { raw => try apply_source_event(hub, feeds, s, source, cache, raw) },
+        { => touch_informer_contact(metrics, source.gvr, source.ns, true) },
+    )?
+}
+
+priv fn source_last_rv(hub: std.sync.Mutex<WatchHub>, s: u64) -> str {
+    hub.with { mut h => h.seen[s].last_rv.clone() }
+}
+
+priv fn list_source(
+    hub: std.sync.Mutex<WatchHub>,
+    feeds: Vec<std.sync.Channel<FeedEvent>>,
+    s: u64,
+    target: ReflectorTarget,
+    cache: RawCache,
+) needs { marrow.kube.Api } fails { Error } {
+    let items: Vec<WatchedObject> = []
+    let rv = list_pages(target.cfg, target.gvr, target.ns) { page =>
+        items.append_move(read_watched_page(page.raw_json)?)
+    }?
+    // The hub needs only the versions, so the text moves instead of existing twice.
+    let raw_items: Vec<(marrow.core.NamespacedName, str)> = []
+    for i in 0..items.len() {
+        raw_items.push((items[i].key.clone(), std.mem.replace(mut items[i].json, "")))
+    }
+    cache.replace_all(target.gvr, target.ns, move raw_items, rv)
+    hub.with { mut h => hub_replace(mut h, feeds, s, items, rv) }
+}
+
+/// What a watch event did to the cache.
+priv enum CachedEvent {
+    /// The object is now in the cache, or no longer when `deleted` is set.
+    Object { object: WatchedObject, deleted: bool },
+    /// A bookmark with the version to watch from.
+    Version(str),
+}
+
+/// Writes a watch event to `cache`. The object is kept whole, whatever type its readers use.
+priv fn cache_watch_event(
+    cache: RawCache,
+    gvr: marrow.core.Gvr,
+    raw: marrow.kube.RawWatchEvent,
+) -> CachedEvent fails { Error } {
+    if raw.kind is .Bookmark | .Error {
+        let event = marrow.kube.decode_watch_event<OwnedObject>(raw) catch { err => fail Error.from_api(err) }
+        let .Bookmark { resource_version: rv } = event else { return .Version("") }
+        raw_cache_set_rv(cache, gvr, rv)
+        return .Version(rv.clone())
+    }
+    let object = read_watched_object(raw.object_json)?
+    let deleted = raw.kind is .Deleted
+    if deleted {
+        cache.delete(gvr, object.key, object.rv)
+    } else {
+        cache.upsert(gvr, object.key, object.json, object.rv)
+    }
+    .Object { object: move object, deleted: deleted }
+}
+
+/// Returns whether `raw` carried an object.
+priv fn apply_source_event(
+    hub: std.sync.Mutex<WatchHub>,
+    feeds: Vec<std.sync.Channel<FeedEvent>>,
+    s: u64,
+    source: WatchSource,
+    cache: RawCache,
+    raw: marrow.kube.RawWatchEvent,
+) -> bool fails { Error } {
+    match cache_watch_event(cache, source.gvr, raw)? {
+        .Object { object, deleted } => {
+            hub.with { mut h => hub_apply(mut h, feeds, s, object, deleted) }
+            true
+        }
+        .Version(rv) => {
+            if !rv.is_empty() { hub.with { mut h => h.seen[s].last_rv = rv.clone() } }
+            false
+        }
+    }
+}

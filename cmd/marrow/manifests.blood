@@ -88,8 +88,7 @@ priv fn render_manifests_package_blood(slug: str) -> str {
 }
 
 /// Renders the program that turns the project's own spec functions into manifest files.
-/// Projects made by older CLIs may list several kinds; they share one role and one configuration
-/// per webhook type, as the file names do.
+/// All APIs share one role, and one configuration for each webhook type.
 priv fn render_manifests_main_blood(cfg: ProjectConfig) -> str {
     let slug = ident_slug(cfg.name)
     let out: str = ""
@@ -108,41 +107,26 @@ priv fn render_manifests_main_blood(cfg: ProjectConfig) -> str {
     out.push("priv fn render() -> Output fails { marrow.schema.Error } {\n")
     out.push("    let files: Vec<File> = []\n")
 
-    let kinds: Vec<str> = []
-    for i in 0..cfg.apis.len() {
-        let snake = camel_to_snake(cfg.apis[i].kind)
-        if !kinds.contains(snake) {
-            kinds.push(snake)
-        }
-    }
-    for i in 0..kinds.len() {
-        out.push("    let crd_${i} = ${slug}.reconciler.${kinds[i]}_crd()\n")
-        out.push("    files.push(File { path: \"crd/$${crd_${i}.crd_name()}.yaml\", content: crd_${i}.to_yaml()? })\n")
-    }
-    for i in 0..kinds.len() {
-        let call = "${slug}.reconciler.${kinds[i]}_rbac(\"${cfg.name}-manager-role\")"
-        if i == 0 {
-            out.push("    let role = ${call}\n")
-        } else {
-            out.push("    role = role.rules(${call}.rules.clone())\n")
-        }
-    }
-    if !kinds.is_empty() {
+    if !cfg.apis.is_empty() {
+        out.push("    let crds = ${slug}.reconciler.operator_crds()\n")
+        out.push("    for i in 0..crds.len() {\n")
+        out.push("        files.push(File { path: \"crd/$${crds[i].crd_name()}.yaml\", content: crds[i].to_yaml()? })\n")
+        out.push("    }\n")
+        out.push("    let role = ${slug}.reconciler.operator_role(\"${cfg.name}-manager-role\")\n")
         out.push("    files.push(File { path: \"rbac/role.yaml\", content: role.to_yaml()? })\n")
     }
-    // The manager's lease rights are namespaced. Only a ClusterRole needs a second role for them.
-    if !cfg.apis.is_empty() && cfg.apis[0].scope == "Cluster" {
-        out.push("    let leader = ${slug}.reconciler.${kinds[0]}_leader_rbac(\"${cfg.name}-leader-role\")\n")
+    if needs_cluster_role(cfg) {
+        out.push("    let leader = ${slug}.reconciler.operator_leader_role(\"${cfg.name}-leader-role\")\n")
         out.push("    files.push(File { path: \"rbac/leader-role.yaml\", content: leader.to_yaml()? })\n")
     }
     let validating: Vec<str> = []
     let mutating: Vec<str> = []
     for i in 0..cfg.webhooks.len() {
         let snake = camel_to_snake(cfg.webhooks[i].kind)
-        if cfg.webhooks[i].validating && !validating.contains(snake) {
+        if cfg.webhooks[i].validating {
             validating.push(snake.clone())
         }
-        if cfg.webhooks[i].defaulting && !mutating.contains(snake) {
+        if cfg.webhooks[i].defaulting {
             mutating.push(snake)
         }
     }

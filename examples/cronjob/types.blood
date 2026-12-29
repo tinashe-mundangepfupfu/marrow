@@ -161,129 +161,27 @@ pub enum JobPhase {
     Failed,
 }
 
-/// Container definition inside a `batch/v1` `Job` pod template (`core/v1` `Container`).
-@derive(std.Json, std.Eq, std.Show)
-@std.Json(rename_all: "camelCase")
-pub struct JobContainer {
-    /// Container name within the pod.
-    pub name: str = "worker",
-    /// Container image reference.
-    pub image: str = "busybox:latest",
-    /// Optional entrypoint command arguments.
-    @std.Json(omit_empty)
-    pub command: Vec<str> = [],
-}
-
-/// Pod specification inside a `batch/v1` `Job` pod template (`core/v1` `PodSpec`).
-@derive(std.Json, std.Eq, std.Show)
-@std.Json(rename_all: "camelCase")
-pub struct JobPodSpec {
-    /// Pod restart policy (`"OnFailure"` or `"Never"`).
-    pub restart_policy: str = "OnFailure",
-    /// Containers executed by the Job pod.
-    pub containers: Vec<JobContainer> = [],
-}
-
-/// Pod template inside a `batch/v1` `Job` (`core/v1` `PodTemplateSpec`).
-@derive(std.Json, std.Eq, std.Show)
-@std.Json(rename_all: "camelCase")
-pub struct JobPodTemplateSpec {
-    /// Desired pod specification for pods created by the Job.
-    pub spec: JobPodSpec = JobPodSpec {},
-}
-
-/// Kubernetes `batch/v1` `JobSpec`.
-@derive(std.Json, std.Eq, std.Show)
-@std.Json(rename_all: "camelCase")
-pub struct JobSpec {
-    /// Pod template executed by this Job.
-    pub template: JobPodTemplateSpec = JobPodTemplateSpec {},
-}
-
-/// Status condition entry on a `batch/v1` `Job` (`batch/v1` `JobCondition`).
-@derive(std.Json, std.Eq, std.Show)
-@std.Json(rename_all: "camelCase")
-pub struct JobCondition {
-    /// Condition type (for example `"Complete"` or `"Failed"`).
-    @std.Json(rename: "type")
-    pub cond_type: str = "",
-    /// Condition status (`"True"`, `"False"`, or `"Unknown"`).
-    pub status: str = "",
-}
-
-/// Kubernetes `batch/v1` `JobStatus`.
-@derive(std.Json, std.Eq, std.Show)
-@std.Json(rename_all: "camelCase")
-pub struct JobStatus {
-    /// Number of pending and running pods.
-    @std.Json(omit_empty)
-    pub active: Option<u32> = .None,
-    /// Number of pods which reached phase Succeeded.
-    @std.Json(omit_empty)
-    pub succeeded: Option<u32> = .None,
-    /// Number of pods which reached phase Failed.
-    @std.Json(omit_empty)
-    pub failed: Option<u32> = .None,
-    /// Optional RFC 3339 completion timestamp when the Job finishes successfully.
-    @std.Json(omit_empty)
-    pub completion_time: Option<str> = .None,
-    /// Latest available observations of the Job's current state.
-    @std.Json(omit_empty)
-    pub conditions: Vec<JobCondition> = [],
-}
-
-/// Child `batch/v1` `Job` resource managed by `CronJobReconciler`.
-@derive(std.Json, std.Eq, std.Show)
-@std.Json(rename_all: "camelCase")
-pub struct Job {
-    /// Kubernetes `apiVersion` and `kind`.
-    @std.Json(flatten)
-    pub type_meta: marrow.core.TypeMeta,
-    /// Standard Kubernetes object metadata (including controller `OwnerReference`).
-    pub metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
-    /// Desired Job workload configuration.
-    pub spec: JobSpec = JobSpec {},
-    /// Observed Job lifecycle status.
-    pub status: JobStatus = JobStatus {},
-}
-
-/// Derives the lifecycle `JobPhase` from Kubernetes `batch/v1` `JobStatus` conditions and counters.
-pub fn Job.phase(j: Job) -> JobPhase {
-    for i in 0..j.status.conditions.len() {
-        let c = j.status.conditions[i]
-        if c.cond_type == "Complete" && c.status == "True" {
-            return .Succeeded
-        }
-        if c.cond_type == "Failed" && c.status == "True" {
-            return .Failed
+/// Derives the lifecycle `JobPhase` from the conditions and counters in the status of `job`.
+pub fn job_phase(job: marrow.k8s.Job) -> JobPhase {
+    let .Some(status) = job.status else { return .Running }
+    if status.conditions is .Some(conditions) {
+        for i in 0..conditions.len() {
+            if conditions[i].status != .Some("True") { continue }
+            if conditions[i].r#type == .Some("Complete") { return .Succeeded }
+            if conditions[i].r#type == .Some("Failed") { return .Failed }
         }
     }
-    if (j.status.succeeded ?? 0u32) > 0u32 {
-        return .Succeeded
-    }
-    if (j.status.failed ?? 0u32) > 0u32 {
-        return .Failed
-    }
+    if (status.succeeded ?? 0) > 0 { return .Succeeded }
+    if (status.failed ?? 0) > 0 { return .Failed }
     .Running
 }
 
 /// Returns the UTC epoch second recorded in `SCHEDULED_AT_ANNOTATION`, or `0` when absent/invalid.
-pub fn Job.scheduled_at_epoch_secs(j: Job) -> u64 {
-    match j.metadata.annotation(SCHEDULED_AT_ANNOTATION) {
+pub fn scheduled_at_epoch_secs(job: marrow.k8s.Job) -> u64 {
+    match job.metadata.annotation(SCHEDULED_AT_ANNOTATION) {
         .Some(ts) => parse_rfc3339_epoch_secs(ts) ?? 0u64
         .None => 0u64
     }
-}
-
-impl marrow.kube.Resource for Job {
-    fn gvk() -> marrow.core.Gvk {
-        marrow.core.Gvk.new("batch", "v1", "Job")
-    }
-    fn gvr() -> marrow.core.Gvr {
-        marrow.core.Gvr.new("batch", "v1", "jobs")
-    }
-    fn is_namespaced() -> bool { true }
-    fn meta(obj: Job) -> view marrow.core.ObjectMeta { obj.metadata }
 }
 
 /// Builds the Single-Source-of-Truth `marrow.schema.CrdSpec` for `batch.example.io/v1` `CronJob`.
@@ -389,12 +287,12 @@ pub fn crd_spec() -> marrow.schema.CrdSpec {
         .version(move v1)
 }
 
-/// Builds the least-privilege `ClusterRoleSpec` derived directly from `crd_spec()` and `Job.gvr()`.
+/// Builds the least-privilege `ClusterRoleSpec` derived directly from `crd_spec()` and `marrow.k8s.Job`.
 /// Events and leases are used by the manager itself, for event recording and leader election.
 pub fn rbac_spec() -> marrow.schema.ClusterRoleSpec {
     let crd = crd_spec()
     let cj_gvr = crd.gvr("v1")
-    let job_gvr = marrow.kube.Resource.gvr<Job>()
+    let job_gvr = marrow.kube.Resource.gvr<marrow.k8s.Job>()
     let events_gvr = marrow.core.Gvr.core("v1", "events")
     let leases_gvr = marrow.core.Gvr.new("coordination.k8s.io", "v1", "leases")
 

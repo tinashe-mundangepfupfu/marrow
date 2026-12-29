@@ -51,7 +51,7 @@ The manifests run two replicas with `--leader-elect`. One leads and does the wor
 - **Rolling update.** New replicas start before old ones stop. A version that cannot read the API never becomes ready, so its rollout stalls while the old replicas keep working.
 - **One replica** works too, with `replicaCount=1` in the chart. It still uses the lease, and the chart then leaves out the PodDisruptionBudget, which would block node drains. With Kustomize, remove the budget yourself.
 
-The lease is in the namespace given with `--ns`. An operator that watches all namespaces keeps it in the namespace of its own pod. Set `--leader-elect-namespace` for another one. To change it on a running operator, scale to zero first: replicas that use different namespaces do not see each other's lease, so two could lead.
+The lease is in the namespace given with `--ns`. An operator that watches several namespaces (`--ns a,b`) or all of them keeps it in the namespace of its own pod. Set `--leader-elect-namespace` for another one. To change it on a running operator, scale to zero first: replicas that use different namespaces do not see each other's lease, so two could lead.
 
 Scrape each pod, not the Service, which answers for a random replica.
 

@@ -580,3 +580,10 @@ pub fn CrdSpec.to_yaml(c: CrdSpec) -> str fails { Error } {
         std.Malformed { .. } => fail Error.new("crd", "emitted YAML is not valid UTF-8", "check string fields for valid UTF-8")
     }
 }
+
+/// Renders several CRDs as one YAML stream, for `kubectl apply -f -`.
+pub fn crds_to_yaml(crds: Vec<CrdSpec>) -> str fails { Error } {
+    let documents: Vec<str> = []
+    for i in 0..crds.len() { documents.push(crds[i].to_yaml()?) }
+    std.text.join(documents, "---\n")
+}

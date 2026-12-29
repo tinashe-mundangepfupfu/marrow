@@ -265,6 +265,48 @@ test "modify sends a merge patch with the resourceVersion it read" {
     assert reqs[1].body == "{\"metadata\":{\"labels\":{\"a/b\":\"c\"},\"resourceVersion\":\"41\"},\"spec\":{\"suspend\":null}}"
 }
 
+priv fn partial_job(name: str) -> PartialJob {
+    PartialJob {
+        type_meta: marrow.core.TypeMeta.new("batch/v1", "Job"),
+        metadata: marrow.core.ObjectMeta.named("default", name),
+    }
+}
+
+test "create_or_modify creates once, then changes only what differs" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        for name in ["new", "j"] {
+            let empty = partial_job(name)
+            for writes in [1u64, 0u64] {
+                cluster.reset_counters()
+                let got = create_or_modify<PartialJob>(empty) { job =>
+                    let next = job.clone()
+                    next.spec.parallelism = 4
+                    next
+                }?
+                assert got.spec.parallelism == 4
+                assert cluster.write_count() == writes
+            }
+        }
+        // The stored one kept its undeclared fields.
+        assert raw_job()?.contains("\"serviceAccountName\":\"runner\"")
+    }
+}
+
+test "create_or_modify never creates when it could not read" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+    script.push_response(HttpResponse.new(403, "{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"Forbidden\",\"code\":403}"))
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let empty = partial_job("j")
+        assert (try create_or_modify<PartialJob>(empty) { job => job.clone() }) is .Err(_)
+    }
+    assert script.recorded_requests().len() == 1
+}
+
 test "a merge patch between two encodings holds only what differs" {
     // Before, after and the patch, empty when nothing is sent.
     let cases = [

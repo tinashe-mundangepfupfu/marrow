@@ -2,7 +2,7 @@
 
 `marrow init` and `marrow create api` give you a complete operator: a manager, a Dockerfile, and a README with every command up to a running Pod on kind. Follow that README first. `scripts/e2e-scaffold.sh` runs the same commands in a disposable cluster.
 
-This page covers `scripts/scaffold-deployment.py`, the step that writes `deploy/config` (Kustomize) and `deploy/chart` (Helm). It supports namespaced APIs. The CRD and the permissions come from your own code through `marrow gen manifests`; the permissions of the CronJob example are left out.
+This page covers `scripts/scaffold-deployment.py`, the step that writes `deploy/config` (Kustomize) and `deploy/chart` (Helm). It supports namespaced APIs, one or more. The CRDs and the permissions come from your own code through `marrow gen manifests`; the permissions of the CronJob example are left out.
 
 Run it in a project whose `vendor/` and `package.lock` exist, with `MARROW` set to the Marrow checkout, `PROJECT` to your project, and `marrow` on your `PATH`:
 
@@ -16,7 +16,7 @@ helm lint "$PROJECT/deploy/chart"
 
 `--leader-elect` runs two replicas, of which one reconciles while the other stands by with its data loaded.
 
-The generated permissions are a Role in the operator's own namespace. `get` and `update` on leases apply only to the lease `<name>-leader`. RBAC cannot limit `create` by name, so the operator may create other leases in that namespace. For a cluster-scoped API, `marrow gen manifests` writes a ClusterRole without lease rights to `config/rbac/role.yaml` and the lease rules as a Role to `config/rbac/leader-role.yaml`.
+The generated permissions are one Role in the operator's own namespace, which unites the rights of every API. `get` and `update` on leases apply only to the lease `<name>-leader`. RBAC cannot limit `create` by name, so the operator may create other leases in that namespace. If any API is cluster-scoped, `marrow gen manifests` writes a ClusterRole without lease rights to `config/rbac/role.yaml` and the lease rules as a Role to `config/rbac/leader-role.yaml`.
 
 The generator checks the manifests against your code before it writes. It refuses to overwrite an existing `deploy/`. After a change to the API, move `deploy/` aside, generate it again, and review the difference before you restore your own changes.
 

@@ -22,7 +22,7 @@ priv fn format_log_line(timestamp: str, level: std.log.Level, msg: str, fields: 
 }
 
 /// Writes `Info` and more severe log records to stderr as `timestamp level message key=value`.
-/// The operator runtime binds this layer so failed reconciles appear in the container log.
+/// Provide it around `run_manager`, so failed reconciles appear in the container log.
 pub layer StderrLog: std.Log needs { std.sys.Stdio, std.sys.Clock } {
     fn enabled(level: std.log.Level, _target: str) -> bool {
         level.severity() >= std.log.Level.Info.severity()

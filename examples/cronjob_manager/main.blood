@@ -28,15 +28,21 @@ impl cli.Command for ManagerArgs {
     }
 }
 
-/// Suspended objects wait for a change, so the optional periodic resync skips them.
-priv fn should_resync(obj: examples.cronjob.CronJob) -> bool { !obj.spec.suspend }
+/// The controllers of this operator, one for each API. They share this process, its lease and its
+/// watches, and each has its own queue.
+@derive(Copy)
+priv enum Part { CronJob }
 
-priv fn run_controller(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
+priv fn run_controllers(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
     marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
-    provide { marrow.ctrl.EventRecorder.Live(NAME), examples.cronjob.CronJobReconciler } {
-        try marrow.ctrl.http.run_runtime_with_child<examples.cronjob.CronJob, examples.cronjob.Job>(rt, should_resync)
+    provide { marrow.ctrl.EventRecorder.Live(NAME) } {
+        try marrow.ctrl.http.run_manager(rt, [Part.CronJob]) { part, slot =>
+            match part {
+                .CronJob => provide { examples.cronjob.CronJobReconciler } { slot.run(examples.cronjob.cronjob_controller()) }
+            }
+        }
     }
 }
 
@@ -53,10 +59,10 @@ priv fn run_operator(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.
             let cache = rt.raw_cache()
             defer marrow.ctrl.RawCache.close(move cache)
             provide { marrow.ctrl.ApiCached(cache) } {
-                run_controller(rt)
+                run_controllers(rt)
             }
         } else {
-            run_controller(rt)
+            run_controllers(rt)
         }
     }
 }
@@ -68,7 +74,7 @@ priv fn dispatch(args: ManagerArgs) -> u8 needs {
     std.tasks.Tasks,
 } {
     if args.operator.print_crd {
-        return marrow.ctrl.http.print_manifest(NAME, try examples.cronjob.crd_spec().to_yaml())
+        return marrow.ctrl.http.print_manifest(NAME, try marrow.schema.crds_to_yaml([examples.cronjob.crd_spec()]))
     }
     if args.operator.print_rbac {
         return marrow.ctrl.http.print_manifest(NAME, try examples.cronjob.rbac_spec().to_yaml())

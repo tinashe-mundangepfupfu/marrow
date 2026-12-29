@@ -1,0 +1,113 @@
+namespace marrow.k8s
+
+/// Reads `text` as the API server would return it, writes it back unchanged with `replace` and
+/// compares every field. Without /status isolation the status passes through the type as well.
+priv fn check_kind<T: marrow.kube.Resource + std.Json>(api_version: str, plural: str, body: str) needs { std.test.Asserts } fails { std.json.Bad, marrow.kube.Error } {
+    let gvr = marrow.kube.Resource.gvr<T>()
+    let gvk = marrow.kube.Resource.gvk<T>()
+    assert gvk.api_version() == api_version && gvr.resource == plural
+    assert gvr.group == gvk.group && gvr.version == gvk.version && marrow.kube.Resource.is_namespaced<T>()
+    let text = "{\"apiVersion\":\"$api_version\",\"kind\":\"${gvk.kind}\",$METADATA,$body}"
+    check_round_trip<T>(text)?
+
+    let cluster = marrow.kube.MemoryCluster.new().with_resource(gvr, marrow.kube.ResourceOptions.namespaced())
+    defer cluster.close()
+    let stored = cluster.seed_json(gvr, "prod", text)?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, marrow.kube.Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let _ = marrow.kube.replace<T>(marrow.kube.get<T>("prod", "web")?)?
+        let written = marrow.kube.Api.get(gvr, "prod", "web")?
+        // The in-memory cluster counts a new member order as a change of the spec, so a write in the
+        // order of the type raises the generation. An API server does not see the order.
+        let want = stored.replace("\"resourceVersion\":\"1\"", "\"resourceVersion\":\"2\"").replace("\"generation\":1,", "")
+        let got = written.replace("\"generation\":1,", "").replace("\"generation\":2,", "")
+        let found = json_difference(want, got)?
+        if !found.is_empty() { std.test.fail_msg(found) }
+    }
+}
+
+priv const METADATA: str = r##""metadata":{"name":"web","namespace":"prod","uid":"5b1c","resourceVersion":"812","generation":4,"creationTimestamp":"2026-01-02T03:04:05Z","labels":{"app.kubernetes.io/name":"web"},"annotations":{"example.io/note":"a \"quoted\" ü"},"finalizers":["example.io/hold"],"managedFields":[{"manager":"kubectl","operation":"Apply","apiVersion":"v1","time":"2026-01-02T03:04:05Z","fieldsType":"FieldsV1","fieldsV1":{"f:metadata":{"f:labels":{"f:app.kubernetes.io/name":{}}},"f:spec":{"k:{\"name\":\"web\"}":{".":{}}}}}]}"##
+
+priv const POD_ALWAYS: str = r##"{"serviceAccountName":"web","automountServiceAccountToken":false,"terminationGracePeriodSeconds":0,"dnsPolicy":"ClusterFirst","restartPolicy":"Always","schedulerName":"default-scheduler","enableServiceLinks":false,"nodeSelector":{"kubernetes.io/os":"linux"},"securityContext":{"runAsNonRoot":true,"runAsUser":0,"fsGroup":2000,"supplementalGroups":[4294967295],"seccompProfile":{"type":"RuntimeDefault"}},"affinity":{"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchExpressions":[{"key":"app","operator":"In","values":["web"]}]},"namespaceSelector":{}}}]}},"tolerations":[{"operator":"Exists"},{"key":"node.kubernetes.io/not-ready","operator":"Exists","effect":"NoExecute","tolerationSeconds":0}],"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"app":"web"}}}],"volumes":[{"name":"tmp","emptyDir":{}},{"name":"cache","emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}},{"name":"config","configMap":{"name":"web","defaultMode":420,"optional":false}},{"name":"all","projected":{"defaultMode":292,"sources":[{"serviceAccountToken":{"path":"token","expirationSeconds":3607}},{"downwardAPI":{"items":[{"path":"cpu","resourceFieldRef":{"containerName":"web","resource":"limits.cpu","divisor":"1m"}}]}}]}}],"initContainers":[{"name":"init","image":"busybox:1.37","command":["sh","-c","true"],"restartPolicy":"Always","resources":{}}],"containers":[{"name":"web","image":"nginx:1.27","imagePullPolicy":"IfNotPresent","args":[],"env":[{"name":"EMPTY","value":""},{"name":"KEY","valueFrom":{"secretKeyRef":{"name":"web","key":"key","optional":true}}},{"name":"IP","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"status.podIP"}}}],"envFrom":[{"prefix":"","configMapRef":{"name":"web"}}],"ports":[{"name":"http","containerPort":8080,"protocol":"TCP"}],"resources":{"limits":{"memory":"128Mi","example.com/gpu":"1"},"requests":{"cpu":"0","memory":"64Mi"}},"livenessProbe":{"httpGet":{"path":"/healthz","port":"http","scheme":"HTTP","httpHeaders":[{"name":"X-Probe","value":""}]},"periodSeconds":10,"initialDelaySeconds":0},"readinessProbe":{"tcpSocket":{"port":8080}},"lifecycle":{"preStop":{"sleep":{"seconds":0}}},"securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"tmp","mountPath":"/tmp"},{"name":"config","mountPath":"/etc/web","readOnly":true,"subPath":""}]}]}"##
+
+priv const POD_NEVER: str = r##"{"serviceAccountName":"web","automountServiceAccountToken":false,"terminationGracePeriodSeconds":0,"dnsPolicy":"ClusterFirst","restartPolicy":"Never","schedulerName":"default-scheduler","enableServiceLinks":false,"nodeSelector":{"kubernetes.io/os":"linux"},"securityContext":{"runAsNonRoot":true,"runAsUser":0,"fsGroup":2000,"supplementalGroups":[4294967295],"seccompProfile":{"type":"RuntimeDefault"}},"affinity":{"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchExpressions":[{"key":"app","operator":"In","values":["web"]}]},"namespaceSelector":{}}}]}},"tolerations":[{"operator":"Exists"},{"key":"node.kubernetes.io/not-ready","operator":"Exists","effect":"NoExecute","tolerationSeconds":0}],"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"app":"web"}}}],"volumes":[{"name":"tmp","emptyDir":{}},{"name":"cache","emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}},{"name":"config","configMap":{"name":"web","defaultMode":420,"optional":false}},{"name":"all","projected":{"defaultMode":292,"sources":[{"serviceAccountToken":{"path":"token","expirationSeconds":3607}},{"downwardAPI":{"items":[{"path":"cpu","resourceFieldRef":{"containerName":"web","resource":"limits.cpu","divisor":"1m"}}]}}]}}],"initContainers":[{"name":"init","image":"busybox:1.37","command":["sh","-c","true"],"restartPolicy":"Always","resources":{}}],"containers":[{"name":"web","image":"nginx:1.27","imagePullPolicy":"IfNotPresent","args":[],"env":[{"name":"EMPTY","value":""},{"name":"KEY","valueFrom":{"secretKeyRef":{"name":"web","key":"key","optional":true}}},{"name":"IP","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"status.podIP"}}}],"envFrom":[{"prefix":"","configMapRef":{"name":"web"}}],"ports":[{"name":"http","containerPort":8080,"protocol":"TCP"}],"resources":{"limits":{"memory":"128Mi","example.com/gpu":"1"},"requests":{"cpu":"0","memory":"64Mi"}},"livenessProbe":{"httpGet":{"path":"/healthz","port":"http","scheme":"HTTP","httpHeaders":[{"name":"X-Probe","value":""}]},"periodSeconds":10,"initialDelaySeconds":0},"readinessProbe":{"tcpSocket":{"port":8080}},"lifecycle":{"preStop":{"sleep":{"seconds":0}}},"securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"tmp","mountPath":"/tmp"},{"name":"config","mountPath":"/etc/web","readOnly":true,"subPath":""}]}]}"##
+
+test "a Deployment survives a round trip and a replace" {
+    let head = r##""spec":{"replicas":0,"paused":false,"minReadySeconds":5,"revisionHistoryLimit":0,"progressDeadlineSeconds":600,"selector":{"matchLabels":{"app":"web"}},"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":"25%","maxUnavailable":0}},"template":{"metadata":{"labels":{"app":"web"},"annotations":{"rev":"1"}},"spec":"##
+    let tail = r##"}},"status":{"observedGeneration":4,"replicas":3,"readyReplicas":2,"conditions":[{"type":"Available","status":"True","reason":"MinimumReplicasAvailable","message":"","lastUpdateTime":"2026-01-02T03:04:05Z","lastTransitionTime":"2026-01-02T03:04:05Z"}]}"##
+    check_kind<Deployment>("apps/v1", "deployments", "$head${POD_ALWAYS}$tail")?
+}
+
+test "a StatefulSet survives a round trip and a replace" {
+    let head = r##""spec":{"replicas":3,"serviceName":"","podManagementPolicy":"Parallel","selector":{"matchLabels":{"app":"web"}},"ordinals":{"start":0},"persistentVolumeClaimRetentionPolicy":{"whenDeleted":"Delete","whenScaled":"Retain"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":0}},"template":{"metadata":{"labels":{"app":"web"},"annotations":{"rev":"1"}},"spec":"##
+    let tail = r##"},"volumeClaimTemplates":[{"metadata":{"name":"data"},"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"","resources":{"requests":{"storage":"10Gi"}}},"status":{"phase":"Pending"}}]},"status":{"replicas":0,"currentRevision":"web-1","collisionCount":0}"##
+    check_kind<StatefulSet>("apps/v1", "statefulsets", "$head${POD_ALWAYS}$tail")?
+}
+
+test "a DaemonSet survives a round trip and a replace" {
+    let head = r##""spec":{"selector":{"matchLabels":{"app":"web"}},"updateStrategy":{"type":"OnDelete"},"template":{"metadata":{"labels":{"app":"web"},"annotations":{"rev":"1"}},"spec":"##
+    let tail = r##"}},"status":{"currentNumberScheduled":0,"desiredNumberScheduled":0,"numberMisscheduled":0,"numberReady":0}"##
+    check_kind<DaemonSet>("apps/v1", "daemonsets", "$head${POD_ALWAYS}$tail")?
+}
+
+test "a Job survives a round trip and a replace" {
+    let head = r##""spec":{"parallelism":0,"completions":5,"backoffLimit":0,"backoffLimitPerIndex":1,"completionMode":"Indexed","activeDeadlineSeconds":9223372036854775807,"ttlSecondsAfterFinished":0,"suspend":false,"manualSelector":false,"podFailurePolicy":{"rules":[{"action":"FailJob","onExitCodes":{"containerName":"web","operator":"In","values":[1,42]}},{"action":"Ignore","onPodConditions":[{"type":"DisruptionTarget","status":"True"}]}]},"template":{"metadata":{"labels":{"app":"web"},"annotations":{"rev":"1"}},"spec":"##
+    let tail = r##"}},"status":{"active":0,"failed":2,"succeeded":3,"terminating":0,"completedIndexes":"0-2","startTime":"2026-01-02T03:04:05Z","uncountedTerminatedPods":{},"conditions":[{"type":"Failed","status":"False","lastProbeTime":"2026-01-02T03:04:05Z"}]}"##
+    check_kind<Job>("batch/v1", "jobs", "$head${POD_NEVER}$tail")?
+}
+
+test "a CronJob survives a round trip and a replace" {
+    let head = r##""spec":{"schedule":"*/5 * * * *","timeZone":"Etc/UTC","startingDeadlineSeconds":0,"concurrencyPolicy":"Forbid","suspend":false,"successfulJobsHistoryLimit":0,"failedJobsHistoryLimit":1,"jobTemplate":{"metadata":{"labels":{"a":"b"}},"spec":{"parallelism":0,"completions":5,"backoffLimit":0,"backoffLimitPerIndex":1,"completionMode":"Indexed","activeDeadlineSeconds":9223372036854775807,"ttlSecondsAfterFinished":0,"suspend":false,"manualSelector":false,"podFailurePolicy":{"rules":[{"action":"FailJob","onExitCodes":{"containerName":"web","operator":"In","values":[1,42]}},{"action":"Ignore","onPodConditions":[{"type":"DisruptionTarget","status":"True"}]}]},"template":{"metadata":{"labels":{"app":"web"},"annotations":{"rev":"1"}},"spec":"##
+    let tail = r##"}}}},"status":{"active":[{"apiVersion":"batch/v1","kind":"Job","name":"web-1","namespace":"prod","resourceVersion":"7","uid":"u"}],"lastScheduleTime":"2026-01-02T03:04:05Z"}"##
+    check_kind<CronJob>("batch/v1", "cronjobs", "$head${POD_NEVER}$tail")?
+}
+
+test "a Pod survives a round trip and a replace" {
+    let head = r##""spec":"##
+    let tail = r##","status":{"phase":"Running","qosClass":"Burstable","hostIP":"10.0.0.1","hostIPs":[{"ip":"10.0.0.1"}],"podIP":"10.1.0.9","podIPs":[{"ip":"10.1.0.9"},{"ip":"fd00::9"}],"startTime":"2026-01-02T03:04:05Z","conditions":[{"type":"Ready","status":"True","observedGeneration":0,"lastTransitionTime":"2026-01-02T03:04:05Z"}],"containerStatuses":[{"name":"web","image":"nginx:1.27","imageID":"","ready":false,"started":false,"restartCount":0,"state":{"waiting":{"reason":"ContainerCreating"}},"lastState":{"terminated":{"exitCode":0,"signal":0,"reason":"Completed","startedAt":"2026-01-02T03:04:05Z"}},"allocatedResources":{"cpu":"0"},"resources":{}}]}"##
+    check_kind<Pod>("v1", "pods", "$head${POD_ALWAYS}$tail")?
+}
+
+test "a Service survives a round trip and a replace" {
+    check_kind<Service>("v1", "services", r##""spec":{"type":"ClusterIP","clusterIP":"None","clusterIPs":["None"],"ipFamilies":["IPv4"],"ipFamilyPolicy":"SingleStack","internalTrafficPolicy":"Cluster","sessionAffinity":"ClientIP","sessionAffinityConfig":{"clientIP":{"timeoutSeconds":10800}},"publishNotReadyAddresses":false,"allocateLoadBalancerNodePorts":false,"selector":{"app":"web"},"ports":[{"name":"http","port":80,"protocol":"TCP","targetPort":"http","nodePort":0},{"name":"alt","port":81,"targetPort":8081,"appProtocol":""}]},"status":{"loadBalancer":{"ingress":[{"ip":"1.2.3.4","ipMode":"VIP","ports":[{"port":80,"protocol":"TCP","error":""}]}]},"conditions":[{"type":"Ready","status":"True","reason":"Ok","message":"","lastTransitionTime":"2026-01-02T03:04:05Z","observedGeneration":4}]}"##)?
+}
+
+test "a ConfigMap survives a round trip and a replace" {
+    check_kind<ConfigMap>("v1", "configmaps", r##""immutable":false,"data":{"empty":"","web.conf":"line 1\n\tline 2\u0000"},"binaryData":{"blob":"AAH/"}"##)?
+}
+
+test "a Secret survives a round trip and a replace" {
+    check_kind<Secret>("v1", "secrets", r##""type":"kubernetes.io/tls","immutable":true,"data":{"tls.crt":"LS0tLS1CRUdJTg==","tls.key":"AAH/","empty":""}"##)?
+}
+
+test "a ServiceAccount survives a round trip and a replace" {
+    check_kind<ServiceAccount>("v1", "serviceaccounts", r##""automountServiceAccountToken":false,"secrets":[{"name":"web-token"}],"imagePullSecrets":[{"name":"registry"}]"##)?
+}
+
+test "a PersistentVolumeClaim survives a round trip and a replace" {
+    check_kind<PersistentVolumeClaim>("v1", "persistentvolumeclaims", r##""spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"","volumeMode":"Filesystem","volumeName":"pv-1","dataSource":{"apiGroup":"snapshot.storage.k8s.io","kind":"VolumeSnapshot","name":"s"},"dataSourceRef":{"apiGroup":"snapshot.storage.k8s.io","kind":"VolumeSnapshot","name":"s","namespace":"other"},"resources":{"requests":{"storage":"10Gi"}},"selector":{"matchLabels":{"tier":"fast"}}},"status":{"phase":"Bound","accessModes":["ReadWriteOnce"],"capacity":{"storage":"10Gi"},"allocatedResources":{"storage":"12Gi"},"allocatedResourceStatuses":{"storage":"NodeResizePending"},"conditions":[{"type":"Resizing","status":"True","lastProbeTime":"2026-01-02T03:04:05Z"}]}"##)?
+}
+
+test "a Role survives a round trip and a replace" {
+    check_kind<Role>("rbac.authorization.k8s.io/v1", "roles", r##""rules":[{"apiGroups":["","apps"],"resources":["pods","deployments/status"],"resourceNames":["web"],"verbs":["get","*"]},{"nonResourceURLs":["/metrics"],"verbs":["get"]}]"##)?
+}
+
+test "a RoleBinding survives a round trip and a replace" {
+    check_kind<RoleBinding>("rbac.authorization.k8s.io/v1", "rolebindings", r##""roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"web"},"subjects":[{"kind":"ServiceAccount","name":"web","namespace":"prod"},{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"jane"}]"##)?
+}
+
+test "a Ingress survives a round trip and a replace" {
+    check_kind<Ingress>("networking.k8s.io/v1", "ingresses", r##""spec":{"ingressClassName":"nginx","defaultBackend":{"resource":{"apiGroup":"k8s.example.com","kind":"StorageBucket","name":"static"}},"tls":[{"hosts":["web.example.io"],"secretName":"web-tls"}],"rules":[{"host":"web.example.io","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"web","port":{"number":80}}}},{"pathType":"Exact","path":"/x","backend":{"service":{"name":"web","port":{"name":"http"}}}}]}},{}]},"status":{"loadBalancer":{"ingress":[{"hostname":"lb.example.io","ports":[{"port":443,"protocol":"TCP"}]}]}}"##)?
+}
+
+test "a NetworkPolicy survives a round trip and a replace" {
+    check_kind<NetworkPolicy>("networking.k8s.io/v1", "networkpolicies", r##""spec":{"podSelector":{},"policyTypes":["Ingress","Egress"],"ingress":[],"egress":[{},{"to":[{"ipBlock":{"cidr":"10.0.0.0/8","except":["10.1.0.0/16"]}},{"namespaceSelector":{},"podSelector":{"matchLabels":{"app":"db"}}}],"ports":[{"port":53,"protocol":"UDP"},{"port":"https"},{"port":32000,"endPort":32768}]}]}"##)?
+}
+
+test "a PodDisruptionBudget survives a round trip and a replace" {
+    check_kind<PodDisruptionBudget>("policy/v1", "poddisruptionbudgets", r##""spec":{"maxUnavailable":"50%","selector":{},"unhealthyPodEvictionPolicy":"AlwaysAllow"},"status":{"currentHealthy":0,"desiredHealthy":0,"disruptionsAllowed":0,"expectedPods":0,"disruptedPods":{"web-1":"2026-01-02T03:04:05Z"},"conditions":[{"type":"DisruptionAllowed","status":"False","reason":"InsufficientPods","message":"","lastTransitionTime":"2026-01-02T03:04:05Z"}]}"##)?
+}
+
+test "a HorizontalPodAutoscaler survives a round trip and a replace" {
+    check_kind<HorizontalPodAutoscaler>("autoscaling/v2", "horizontalpodautoscalers", r##""spec":{"minReplicas":0,"maxReplicas":10,"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"web"},"metrics":[{"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":80}}},{"type":"External","external":{"metric":{"name":"queue","selector":{"matchLabels":{"q":"web"}}},"target":{"type":"AverageValue","averageValue":"30"}}}],"behavior":{"scaleDown":{"stabilizationWindowSeconds":0,"selectPolicy":"Disabled","tolerance":"0"},"scaleUp":{"policies":[{"type":"Percent","value":100,"periodSeconds":15}]}}},"status":{"currentReplicas":0,"desiredReplicas":0,"currentMetrics":[{"type":"Resource","resource":{"name":"cpu","current":{"averageUtilization":0,"averageValue":"0"}}}],"conditions":[{"type":"AbleToScale","status":"True"}]}"##)?
+}

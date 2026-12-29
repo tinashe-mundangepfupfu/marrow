@@ -66,6 +66,11 @@ jobs:
           python3 scripts/test_verify_release.py
           python3 scripts/test_release_order.py
 
+      - name: Check that pkg/k8s matches the pinned Kubernetes API definition
+        run: |
+          python3 scripts/test_k8s_types.py
+          python3 scripts/k8s_types.py --check
+
       - name: Check native HTTPS proxy handling
         run: python3 pkg/kube_ffitls/c/test_connect.py
 
@@ -79,6 +84,7 @@ jobs:
           blood test --engine vm pkg/core
           blood test --engine vm pkg/schema
           blood test --engine vm pkg/kube
+          blood test --engine vm pkg/k8s
           blood test --engine vm pkg/cron
           blood test --engine vm pkg/ctrl
           blood test --engine vm pkg/verify
@@ -126,10 +132,11 @@ jobs:
           trap 'rm -rf "$smoke_dir"' EXIT
           "$RUNNER_TEMP/marrow-ci" init --domain example.io --name smoke-op --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind CronJob --dir "$smoke_dir"
+          "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind Report --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create webhook --group batch --version v1 --kind CronJob --defaulting --validating --dir "$smoke_dir"
           # Manifests come from the project's own code, so vendor and lock before generating them.
           mkdir -p "$smoke_dir/vendor"
-          grep -o 'vendor/[a-z_]*' "$smoke_dir/workspace.blood" | sort -u | while read -r package; do
+          grep -o 'vendor/[a-z0-9_]*' "$smoke_dir/workspace.blood" | sort -u | while read -r package; do
             cp -R "pkg/${package#vendor/}" "$smoke_dir/$package"
           done
           cp LICENSE "$smoke_dir/vendor/"

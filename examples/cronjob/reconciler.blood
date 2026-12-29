@@ -55,7 +55,7 @@ pub fn job_name_for_tick(cronjob_name: str, tick_secs: u64) -> str {
     "${cronjob_name}-${tick_secs}"
 }
 
-priv fn build_child_job(owner: CronJob, tick_secs: u64) -> Job {
+priv fn build_child_job(owner: CronJob, tick_secs: u64) -> marrow.k8s.Job {
     let meta = marrow.core.ObjectMeta.named(owner.metadata.ns, job_name_for_tick(owner.metadata.name, tick_secs))
         .with_label("cronjob", owner.metadata.name)
         .with_annotation(SCHEDULED_AT_ANNOTATION, format_epoch_rfc3339(tick_secs))
@@ -64,40 +64,32 @@ priv fn build_child_job(owner: CronJob, tick_secs: u64) -> Job {
         owner.metadata.name,
         owner.metadata.uid,
     ))
-    Job {
-        type_meta: marrow.core.TypeMeta.new("batch/v1", "Job"),
-        metadata: move meta,
-        spec: JobSpec {
-            template: JobPodTemplateSpec {
-                spec: JobPodSpec {
-                    restart_policy: "OnFailure",
-                    containers: [JobContainer {
-                        name: "worker",
-                        image: owner.spec.job_image.clone(),
-                        command: owner.spec.job_command.clone(),
-                    }],
-                },
-            },
+    let worker = marrow.k8s.Container { name: "worker", image: .Some(owner.spec.job_image.clone()) }
+    if !owner.spec.job_command.is_empty() { worker.command = .Some(owner.spec.job_command.clone()) }
+    let job = marrow.k8s.Job.new("", "", marrow.k8s.JobSpec {
+        template: marrow.k8s.PodTemplateSpec {
+            spec: .Some(marrow.k8s.PodSpec { restart_policy: .Some("OnFailure"), containers: [move worker] }),
         },
-        status: JobStatus {},
-    }
+    })
+    job.metadata = move meta
+    job
 }
 
-priv fn cmp_jobs_oldest_first(a: Job, b: Job) -> Ordering {
-    let a_secs = a.scheduled_at_epoch_secs()
-    let b_secs = b.scheduled_at_epoch_secs()
+priv fn cmp_jobs_oldest_first(a: marrow.k8s.Job, b: marrow.k8s.Job) -> Ordering {
+    let a_secs = scheduled_at_epoch_secs(a)
+    let b_secs = scheduled_at_epoch_secs(b)
     if a_secs < b_secs { return .Less }
     if a_secs > b_secs { return .Greater }
     a.metadata.name.cmp(b.metadata.name)
 }
 
 priv fn delete_job_if_exists(ns: str, name: str) needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
-    if (try marrow.kube.delete<Job>(ns, name, marrow.kube.DeleteOptions.new())) is .Err(err) {
+    if (try marrow.kube.delete<marrow.k8s.Job>(ns, name, marrow.kube.DeleteOptions.new())) is .Err(err) {
         if !err.is_not_found() { fail marrow.ctrl.Error.from_api(err) }
     }
 }
 
-priv fn prune_history(jobs: Vec<Job>, limit: u32) -> u64 needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
+priv fn prune_history(jobs: Vec<marrow.k8s.Job>, limit: u32) -> u64 needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
     let lim = limit.to_u64()
     if jobs.len() <= lim { return 0u64 }
     let sorted = jobs.clone()
@@ -109,9 +101,9 @@ priv fn prune_history(jobs: Vec<Job>, limit: u32) -> u64 needs { marrow.kube.Api
     excess
 }
 
-priv fn list_owned_jobs(owner: CronJob) -> Vec<Job> needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
+priv fn list_owned_jobs(owner: CronJob) -> Vec<marrow.k8s.Job> needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
     let options = marrow.kube.ListOptions.new().with_owner(owner.metadata.uid)
-    let listed = marrow.kube.list<Job>(owner.metadata.ns, options) catch {
+    let listed = marrow.kube.list<marrow.k8s.Job>(owner.metadata.ns, options) catch {
         err => fail marrow.ctrl.Error.from_api(err)
     }
     if owner.metadata.uid.is_empty() {
@@ -121,7 +113,7 @@ priv fn list_owned_jobs(owner: CronJob) -> Vec<Job> needs { marrow.kube.Api } fa
     listed.items
 }
 
-priv fn has_job_named(jobs: Vec<Job>, name: str) -> bool {
+priv fn has_job_named(jobs: Vec<marrow.k8s.Job>, name: str) -> bool {
     for i in 0..jobs.len() {
         if jobs[i].metadata.name == name { return true }
     }
@@ -150,12 +142,12 @@ priv fn compute_due_tick(sched: marrow.cron.Schedule, obj: CronJob, now_secs: u6
     if sched.matches_epoch_secs(now_secs) { .Some((now_secs / 60u64) * 60u64) } else { .None }
 }
 
-priv fn compute_latest_successful_time(prev: Option<str>, succeeded: Vec<Job>) -> Option<str> {
+priv fn compute_latest_successful_time(prev: Option<str>, succeeded: Vec<marrow.k8s.Job>) -> Option<str> {
     let best = prev.clone()
     for i in 0..succeeded.len() {
-        let candidate = match succeeded[i].status.completion_time {
-            .Some(ct) => ct.clone()
-            .None => format_epoch_rfc3339(succeeded[i].scheduled_at_epoch_secs())
+        let candidate = format_epoch_rfc3339(scheduled_at_epoch_secs(succeeded[i]))
+        if succeeded[i].status is .Some(status) {
+            if status.completion_time is .Some(ct) { candidate = ct.clone() }
         }
         best = match best {
             .Some(cur) => if candidate > cur { .Some(move candidate) } else { .Some(cur) }
@@ -197,7 +189,7 @@ priv fn spawn_tick_job(
     mut active_names: Vec<str>,
 ) needs { marrow.kube.Api, marrow.ctrl.EventRecorder } fails { marrow.ctrl.Error } {
     let desired = build_child_job(obj, due_tick)
-    match try marrow.kube.create<Job>(obj.metadata.ns, desired) {
+    match try marrow.kube.create<marrow.k8s.Job>(obj.metadata.ns, desired) {
         .Ok(_) => {
             active_names.push(target_name.clone())
             emit_cronjob_event(.Normal, obj, "Scheduled", event_msg, now_rfc3339)
@@ -242,11 +234,11 @@ pub layer CronJobReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Ap
 
             // 2. List owned Jobs and partition into active / succeeded / failed.
             let owned = list_owned_jobs(obj)?
-            let active: Vec<Job> = []
-            let succeeded: Vec<Job> = []
-            let failed: Vec<Job> = []
+            let active: Vec<marrow.k8s.Job> = []
+            let succeeded: Vec<marrow.k8s.Job> = []
+            let failed: Vec<marrow.k8s.Job> = []
             for i in 0..owned.len() {
-                match owned[i].phase() {
+                match job_phase(owned[i]) {
                     .Running => active.push(owned[i].clone())
                     .Succeeded => succeeded.push(owned[i].clone())
                     .Failed => failed.push(owned[i].clone())
@@ -333,4 +325,12 @@ pub layer CronJobReconciler: marrow.ctrl.ReconcileHandler needs { marrow.kube.Ap
             .Cleaned
         }?
     }
+}
+
+/// Reconciles a CronJob when it or one of its Jobs changes. Suspended objects wait for a change, so
+/// the optional periodic resync skips them.
+pub fn cronjob_controller() -> marrow.ctrl.ControllerSpec<CronJob> {
+    marrow.ctrl.ControllerSpec.new<CronJob>("marrow-cronjob")
+        .owns(marrow.ctrl.kind<marrow.k8s.Job>())
+        .resync_when({ obj => !obj.spec.suspend })
 }

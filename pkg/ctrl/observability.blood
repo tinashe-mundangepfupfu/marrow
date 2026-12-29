@@ -46,6 +46,8 @@ priv struct DepthEntry {
 priv struct ContactEntry {
     group: str,
     resource: str,
+    /// Empty when all namespaces are watched, or the resource has none.
+    ns: str,
     at_ns: u64,
 }
 
@@ -227,17 +229,23 @@ pub fn MetricsRegistry.set_leader(r: MetricsRegistry, controller: str, leading: 
     }
 }
 
-/// Resets the contact age of `group`/`resource`, or only starts it when `overwrite` is unset.
-priv fn touch_informer_contact(r: MetricsRegistry, group: str, resource: str, overwrite: bool) {
+/// Resets the contact age of `gvr` in `ns` (empty for all namespaces), or only starts it when
+/// `overwrite` is unset.
+priv fn touch_informer_contact(r: MetricsRegistry, gvr: marrow.core.Gvr, ns: str, overwrite: bool) {
     let now_ns = ratelimit_now_ns()
     r.state.with_mutex { mut st =>
         for i in 0..st.contacts.len() {
-            if st.contacts[i].group == group && st.contacts[i].resource == resource {
+            if st.contacts[i].group == gvr.group && st.contacts[i].resource == gvr.resource && st.contacts[i].ns == ns {
                 if overwrite { st.contacts[i].at_ns = now_ns }
                 return
             }
         }
-        st.contacts.push(ContactEntry { group: group.clone(), resource: resource.clone(), at_ns: now_ns })
+        st.contacts.push(ContactEntry {
+            group: gvr.group.clone(),
+            resource: gvr.resource.clone(),
+            ns: ns.clone(),
+            at_ns: now_ns,
+        })
     }
 }
 
@@ -489,6 +497,10 @@ pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
                 push_prom_escaped(mut line, st.contacts[i].group)
                 line.push_str("\",resource=\"")
                 push_prom_escaped(mut line, st.contacts[i].resource)
+                if !st.contacts[i].ns.is_empty() {
+                    line.push_str("\",namespace=\"")
+                    push_prom_escaped(mut line, st.contacts[i].ns)
+                }
                 line.push_str("\"} ")
                 let at_ns = st.contacts[i].at_ns
                 push_ms_as_seconds(mut line, if now_ns > at_ns { (now_ns - at_ns) / 1_000_000u64 } else { 0u64 })
