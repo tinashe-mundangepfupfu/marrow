@@ -225,44 +225,97 @@ pub fn RawList.from_json(raw_json: str) -> RawList fails { Error } {
     RawList { raw_json: raw_json.clone(), metadata: move meta }
 }
 
-/// Decodes `list.raw_json` into a typed `marrow.core.ObjectList<T>`.
+/// Decodes `list.raw_json` into a typed `marrow.core.ObjectList<T>`. Fails when one of the items does
+/// not decode, and names it: a list without it would say that the object does not exist.
 pub fn RawList.decode<T: std.Json>(list: RawList) -> marrow.core.ObjectList<T> fails { Error } {
-    std.json.decode<marrow.core.ObjectList<T>>(list.raw_json) catch {
-        err => fail Error.Decode {
-            context: "RawList.decode",
-            detail: err.format(),
-        }
+    let whole = try std.json.decode<marrow.core.ObjectList<T>>(list.raw_json)
+    match move whole {
+        .Ok(decoded) => move decoded
+        .Err(_) => decode_each<T>(list, "")?
     }
 }
 
-priv fn extract_list_meta(raw_json: str) -> marrow.core.ListMeta fails { Error } {
-    let c = std.json.Cursor.new(raw_json)
-    let p = c.to_pull() catch { err => fail Error.Decode { context: "list response", detail: err.format() } }
-    p.enter_object() catch { err => fail Error.Decode { context: "list response", detail: err.format() } }
-    let meta = marrow.core.ListMeta {}
-    while true {
-        let key_opt = p.next_field_key() catch { err => fail Error.Decode { context: "list response", detail: err.format() } }
-        let .Some(key) = key_opt else { break }
-        if std.json.key_eq(key, "metadata") {
-            let k = p.peek_kind() catch { err => fail Error.Decode { context: "list.metadata", detail: err.format() } }
-            if k is .Null {
-                p.read_null() catch { err => fail Error.Decode { context: "list.metadata", detail: err.format() } }
-            } else if k is .Object {
-                let decoded = p.decode<marrow.core.ListMeta>() catch {
-                    err => fail Error.Decode { context: "list.metadata", detail: err.format() }
-                }
-                meta = move decoded
-            } else {
-                fail Error.Decode {
-                    context: "list.metadata",
-                    detail: "expected JSON object or null for list metadata",
-                }
-            }
-        } else {
-            p.skip_value() catch { err => fail Error.Decode { context: "list response", detail: err.format() } }
+/// Decodes a list that does not decode as a whole. With an `owner_uid` it takes only the objects of
+/// that owner, so another owner's broken object does not matter.
+priv fn decode_each<T: std.Json>(
+    list: RawList,
+    owner_uid: str,
+) -> marrow.core.ObjectList<T> fails { Error } {
+    let raw = list.raw_json
+    // One by one, because an object that nests up to the limit of `std.json` exceeds it as part of a
+    // list, and because the reader needs the name of the one that is broken.
+    let spans = marrow.core.list_item_spans(raw) catch { err => fail list_decode_error(err) }
+    let items: Vec<T> = []
+    for i in 0..spans.len() {
+        let item = spans[i].as_bytes(raw)
+        if !owner_uid.is_empty() {
+            let owners = marrow.core.owner_uids(item) catch { err => fail list_decode_error(err) }
+            if !owners.contains(owner_uid) { continue }
         }
+        let obj = std.json.decode_bytes<T>(item) catch {
+            err => fail Error.Decode {
+                context: "RawList.decode (object ${object_key_of_json(item) ?? "unknown"})",
+                detail: err.format(),
+            }
+        }
+        items.push(move obj)
     }
-    meta
+    marrow.core.ObjectList {
+        type_meta: list_type_meta(raw)?,
+        metadata: list.metadata.clone(),
+        items: move items,
+    }
+}
+
+priv fn list_decode_error(err: marrow.core.MetaParseError) -> Error {
+    Error.Decode { context: "list response", detail: std.text.show(err) }
+}
+
+/// Key of the object in `raw` for messages, or `.None` when it has no readable name.
+pub fn object_key_of_json(raw: [u8]) -> Option<str> {
+    let summary: Option<marrow.core.ObjectMetaSummary> = try marrow.core.extract_meta_summary(raw)
+    let .Some(meta) = summary else { return .None }
+    if meta.name.is_empty() { return .None }
+    .Some(marrow.core.NamespacedName.new(meta.ns, meta.name).to_key())
+}
+
+priv fn list_type_meta(raw: [u8]) -> marrow.core.TypeMeta fails { Error } {
+    let out = marrow.core.TypeMeta.new("", "")
+    try {
+        let s = marrow.core.JsonScan.new()
+        s.enter_object(raw)?
+        while s.next_key(raw)? is .Some(key) {
+            let value = s.skip(raw)?
+            if std.json.key_eq(key.as_bytes(raw), "apiVersion") {
+                out.api_version = marrow.core.json_string_at(raw, value) ?? ""
+            } else if std.json.key_eq(key.as_bytes(raw), "kind") {
+                out.kind = marrow.core.json_string_at(raw, value) ?? ""
+            }
+        }
+    } catch {
+        err => fail list_decode_error(err)
+    }
+    out
+}
+
+/// Reads only `metadata`, so the items may be anything that is valid JSON.
+priv fn extract_list_meta(raw: [u8]) -> marrow.core.ListMeta fails { Error } {
+    let found = marrow.core.ByteSpan.empty()
+    try {
+        let s = marrow.core.JsonScan.new()
+        s.enter_object(raw)?
+        while s.next_key(raw)? is .Some(key) {
+            let value = s.skip(raw)?
+            if std.json.key_eq(key.as_bytes(raw), "metadata") { found = value }
+        }
+        s.finish(raw)?
+    } catch {
+        err => fail list_decode_error(err)
+    }
+    if found.is_empty() || raw[found.start] == 'n' { return marrow.core.ListMeta {} }
+    std.json.decode_bytes<marrow.core.ListMeta>(found.as_bytes(raw)) catch {
+        err => fail Error.Decode { context: "list.metadata", detail: err.format() }
+    }
 }
 
 /// Discriminant for Kubernetes watch stream event frames.
@@ -489,123 +542,81 @@ priv fn trim_trailing_ws(raw: [u8], start: u64, end: u64) -> u64 {
     e
 }
 
-priv fn read_str_content_span(mut p: std.json.Pull, raw: [u8]) -> marrow.core.ByteSpan fails { Error } {
-    let k = p.peek_kind() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
-    if k is .Null {
-        p.read_null() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
-        return marrow.core.ByteSpan.empty()
-    }
-    if !(k is .Str) {
-        fail Error.Decode { context: "watch frame", detail: "expected JSON string or null" }
-    }
-    let start = std.json.skip_ws(raw, p.offset())
-    let slice = p.read_str_raw() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
-    marrow.core.ByteSpan { start: start + 1, end: start + 1 + slice.len }
+/// Span of the text of a string, or an empty span for a value of another type.
+priv fn text_span(raw: [u8], value: marrow.core.ByteSpan) -> marrow.core.ByteSpan {
+    if raw[value.start] != '"' { return marrow.core.ByteSpan.empty() }
+    marrow.core.ByteSpan { start: value.start + 1, end: value.end - 1 }
 }
 
-/// Scans a single NDJSON Kubernetes watch frame line (`{"type":"...","object":{...}}`) using
-/// `std.json.Cursor` and returns byte spans for `"type"`, `"object"`, and key `object.metadata`
-/// fields with zero heap allocations on valid input.
+/// Scans a single NDJSON Kubernetes watch frame line (`{"type":"...","object":{...}}`) and returns
+/// byte spans for `"type"`, `"object"`, and key `object.metadata` fields, with zero heap allocations
+/// on valid input that nests up to 128 levels. Deeper objects are read as well.
 pub fn peek_watch_frame(line: [u8]) -> WatchFrameHeader fails { Error } {
-    let c = std.json.Cursor.new(line)
-    let p = c.to_pull() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
-    p.enter_object() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
-
     let kind_opt: Option<WatchEventKind> = .None
-    let obj_span = marrow.core.ByteSpan.empty()
-    let rv_span = marrow.core.ByteSpan.empty()
-    let name_span = marrow.core.ByteSpan.empty()
-    let ns_span = marrow.core.ByteSpan.empty()
-
-    while true {
-        let key_opt = p.next_field_key() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
-        let .Some(key) = key_opt else { break }
-
-        if std.json.key_eq(key, "type") {
-            let k = p.peek_kind() catch { err => fail Error.Decode { context: "watch frame type", detail: err.format() } }
-            if !(k is .Str) {
-                fail Error.Decode { context: "watch frame type", detail: "expected string for watch frame 'type'" }
-            }
-            let raw_type = p.read_str_raw() catch { err => fail Error.Decode { context: "watch frame type", detail: err.format() } }
-            let .Some(parsed_kind) = parse_watch_kind_bytes(raw_type) else {
-                fail Error.Decode {
-                    context: "watch frame type",
-                    detail: "unrecognized watch event type (expected ADDED, MODIFIED, DELETED, BOOKMARK, or ERROR)",
+    let out = WatchFrameHeader { kind: .Error }
+    let s = marrow.core.JsonScan.new()
+    try {
+        s.enter_object(line)?
+        while s.next_key(line)? is .Some(key_span) {
+            let key = key_span.as_bytes(line)
+            if std.json.key_eq(key, "type") {
+                kind_opt = parse_watch_kind_bytes(text_span(line, s.skip(line)?).as_bytes(line))
+                if kind_opt is .None { break }
+            } else if std.json.key_eq(key, "object") {
+                if s.peek(line) == '{' {
+                    peek_frame_object(mut s, line, mut out)?
+                } else {
+                    out.object_span = s.skip(line)?
                 }
-            }
-            kind_opt = .Some(parsed_kind)
-        } else if std.json.key_eq(key, "object") {
-            let obj_start = std.json.skip_ws(line, p.offset())
-            let okind = p.peek_kind() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
-            if okind is .Object {
-                p.enter_object() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
-                while true {
-                    let ok_opt = p.next_field_key() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
-                    let .Some(ok) = ok_opt else { break }
-                    if std.json.key_eq(ok, "metadata") {
-                        let mk = p.peek_kind() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
-                        if mk is .Null {
-                            p.read_null() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
-                        } else if mk is .Object {
-                            p.enter_object() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
-                            while true {
-                                let fk_opt = p.next_field_key() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
-                                let .Some(fk) = fk_opt else { break }
-                                if std.json.key_eq(fk, "resourceVersion") {
-                                    rv_span = read_str_content_span(mut p, line)?
-                                } else if std.json.key_eq(fk, "name") {
-                                    name_span = read_str_content_span(mut p, line)?
-                                } else if std.json.key_eq(fk, "namespace") {
-                                    ns_span = read_str_content_span(mut p, line)?
-                                } else {
-                                    p.skip_value() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
-                                }
-                            }
-                        } else {
-                            p.skip_value() catch { err => fail Error.Decode { context: "watch frame object.metadata", detail: err.format() } }
-                        }
-                    } else {
-                        p.skip_value() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
-                    }
-                }
-                let obj_end = trim_trailing_ws(line, obj_start, p.offset())
-                obj_span = marrow.core.ByteSpan { start: obj_start, end: obj_end }
             } else {
-                p.skip_value() catch { err => fail Error.Decode { context: "watch frame object", detail: err.format() } }
-                let obj_end = trim_trailing_ws(line, obj_start, p.offset())
-                obj_span = marrow.core.ByteSpan { start: obj_start, end: obj_end }
+                let _ = s.skip(line)?
             }
-        } else {
-            p.skip_value() catch { err => fail Error.Decode { context: "watch frame", detail: err.format() } }
         }
-    }
-
-    if !p.at_end() {
-        fail Error.Decode {
-            context: "watch frame",
-            detail: "unexpected trailing data after watch frame JSON object",
-        }
+        if kind_opt is .Some(_) { s.finish(line)? }
+    } catch {
+        err => fail Error.Decode { context: "watch frame", detail: std.text.show(err) }
     }
 
     let .Some(kind) = kind_opt else {
         fail Error.Decode {
-            context: "watch frame",
-            detail: "watch frame is missing required 'type' field",
+            context: "watch frame type",
+            detail: "missing or unrecognized watch event type (expected ADDED, MODIFIED, DELETED, BOOKMARK, or ERROR)",
         }
     }
-
-    if obj_span.is_empty() {
+    if out.object_span.is_empty() {
         fail Error.Decode {
             context: "watch frame",
             detail: "watch frame is missing required 'object' field",
         }
     }
+    out.kind = kind
+    out
+}
 
-    WatchFrameHeader {
-        kind: kind,
-        object_span: obj_span,
-        resource_version: rv_span,
-        name: name_span,
-        ns: ns_span,
+priv fn peek_frame_object(
+    mut s: marrow.core.JsonScan,
+    line: [u8],
+    mut out: WatchFrameHeader,
+) fails { marrow.core.MetaParseError } {
+    out.object_span.start = s.position()
+    s.enter_object(line)?
+    while s.next_key(line)? is .Some(key) {
+        if !std.json.key_eq(key.as_bytes(line), "metadata") || s.peek(line) != '{' {
+            let _ = s.skip(line)?
+            continue
+        }
+        s.enter_object(line)?
+        while s.next_key(line)? is .Some(member) {
+            let text = text_span(line, s.skip(line)?)
+            let name = member.as_bytes(line)
+            if std.json.key_eq(name, "resourceVersion") {
+                out.resource_version = text
+            } else if std.json.key_eq(name, "name") {
+                out.name = text
+            } else if std.json.key_eq(name, "namespace") {
+                out.ns = text
+            }
+        }
     }
+    out.object_span.end = s.position()
 }

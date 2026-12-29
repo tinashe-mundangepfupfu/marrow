@@ -612,7 +612,8 @@ test "Informer lists again after a watch event it cannot decode" {
 
 test "Decode failures name the object that does not decode" {
     let list_json = "{\"items\":[{\"apiVersion\":\"demo.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"namespace\":\"a\",\"name\":\"ok\"}},{\"apiVersion\":\"demo.marrow.io/v1\",\"kind\":\"Widget\",\"metadata\":{\"namespace\":\"b\",\"name\":\"bad\"},\"spec\":{\"replicas\":\"many\"}}]}"
-    assert undecodable_item_key<TestWidget>(list_json) == .Some("b/bad")
+    let res = try marrow.kube.RawList.from_json(list_json)?.decode<TestWidget>()
+    assert res is .Err(err) && std.text.show(err).contains("object b/bad")
     let err = name_undecodable(marrow.kube.Error.decode("RawList.decode", "boom"), .Some("b/bad"))
     assert std.text.show(err).contains("b/bad")
 }

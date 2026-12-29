@@ -12,89 +12,100 @@ priv struct WatchedObject {
     json: str,
 }
 
-priv fn put_member(mut out: std.bytes.Bytes, mut first: bool, key: [u8]) {
+priv fn put_member(mut out: std.bytes.Bytes, mut first: bool, raw: [u8], key: marrow.core.ByteSpan) {
     if !first { out.push_byte(',') }
     first = false
     out.push_byte('"')
-    out.push_bytes(key)
+    out.push_bytes(key.as_bytes(raw))
     out.push_str("\":")
 }
 
-/// Copies one JSON object from `p` to `out`, without `metadata.managedFields`.
-priv fn copy_object(mut p: std.json.Pull, mut out: std.bytes.Bytes) fails { std.json.Bad } {
-    p.enter_object()?
+/// Copies one object from the scan's position, without `metadata.managedFields`. It checks the JSON
+/// and reads the key, and nothing else: whether a reconciler can use the object is for that object's
+/// own reconcile to find out. Only an object without a name fails, because it has no reconcile.
+priv fn copy_watched_object(
+    mut s: marrow.core.JsonScan,
+    raw: [u8],
+) -> WatchedObject fails { marrow.core.MetaParseError } {
+    let out = std.bytes.Bytes.new()
+    let (name, ns, rv) = ("", "", "")
+    let start = s.position()
+    s.enter_object(raw)?
     out.push_byte('{')
     let first = true
-    while true {
-        let .Some(key) = p.next_field_key()? else { break }
-        let is_metadata = std.json.key_eq(key, "metadata")
-        put_member(mut out, mut first, key)
-        if !is_metadata || !(p.peek_kind()? is .Object) {
-            out.push_bytes(p.read_raw()?)
+    while s.next_key(raw)? is .Some(key) {
+        put_member(mut out, mut first, raw, key)
+        if !std.json.key_eq(key.as_bytes(raw), "metadata") || s.peek(raw) != '{' {
+            out.push_bytes(s.skip(raw)?.as_bytes(raw))
             continue
         }
-        p.enter_object()?
+        s.enter_object(raw)?
         out.push_byte('{')
         let first_meta = true
-        while true {
-            let .Some(meta_key) = p.next_field_key()? else { break }
-            if std.json.key_eq(meta_key, "managedFields") {
-                p.skip_value()?
-                continue
+        while s.next_key(raw)? is .Some(member) {
+            let field = member.as_bytes(raw)
+            let value = s.skip(raw)?
+            if std.json.key_eq(field, "managedFields") { continue }
+            put_member(mut out, mut first_meta, raw, member)
+            out.push_bytes(value.as_bytes(raw))
+            if std.json.key_eq(field, "name") {
+                name = marrow.core.json_string_at(raw, value) ?? ""
+            } else if std.json.key_eq(field, "namespace") {
+                ns = marrow.core.json_string_at(raw, value) ?? ""
+            } else if std.json.key_eq(field, "resourceVersion") {
+                rv = marrow.core.json_string_at(raw, value) ?? ""
             }
-            put_member(mut out, mut first_meta, meta_key)
-            out.push_bytes(p.read_raw()?)
         }
         out.push_byte('}')
     }
     out.push_byte('}')
-}
-
-priv fn watched_object(move bytes: std.bytes.Bytes, context: str) -> WatchedObject fails { Error } {
-    let json = bytes.to_str() catch { std.Malformed { .. } => fail Error.decode(context, "invalid UTF-8") }
-    let meta = marrow.core.peek_meta(json) catch { err => fail Error.decode(context, std.text.show(err)) }
-    let key = marrow.core.NamespacedName.new(meta.ns_view(json).to_owned(), meta.name_view(json).to_owned())
-    if key.name.is_empty() { fail Error.decode(context, "object without metadata.name") }
-    let rv = meta.resource_version_view(json).to_owned()
-    WatchedObject { key: move key, rv: move rv, json: move json }
+    if name.is_empty() {
+        fail marrow.core.MetaParseError {
+            path: "object at byte ${start}",
+            message: "metadata.name is missing or not a string",
+            hint: "every Kubernetes object has a name",
+        }
+    }
+    let json = out.to_str() catch {
+        std.Malformed { .. } => fail marrow.core.MetaParseError {
+            path: "object ${ns}/${name}",
+            message: "invalid UTF-8",
+            hint: "the API server sends valid UTF-8",
+        }
+    }
+    WatchedObject { key: marrow.core.NamespacedName.new(ns, name), rv: move rv, json: move json }
 }
 
 priv fn read_watched_object(json: str) -> WatchedObject fails { Error } {
-    let out = std.bytes.Bytes.with_capacity(json.len())
+    let s = marrow.core.JsonScan.new()
     try {
-        let p = std.json.Cursor.new(json).to_pull()?
-        copy_object(mut p, mut out)?
+        let object = copy_watched_object(mut s, json)?
+        s.finish(json)?
+        move object
     } catch {
-        err => fail Error.decode("watch event", err.format())
+        err => fail Error.decode("watch event", std.text.show(err))
     }
-    watched_object(move out, "watch event")?
 }
 
 /// Splits a LIST response into its objects.
 priv fn read_watched_page(page: str) -> Vec<WatchedObject> fails { Error } {
-    let objects: Vec<std.bytes.Bytes> = []
+    let objects: Vec<WatchedObject> = []
+    let s = marrow.core.JsonScan.new()
     try {
-        let p = std.json.Cursor.new(page).to_pull()?
-        p.enter_object()?
-        while true {
-            let .Some(key) = p.next_field_key()? else { break }
-            if !std.json.key_eq(key, "items") || !(p.peek_kind()? is .Array) {
-                p.skip_value()?
+        s.enter_object(page)?
+        while s.next_key(page)? is .Some(key) {
+            if !std.json.key_eq(key.as_bytes(page), "items") || s.peek(page) != '[' {
+                let _ = s.skip(page)?
                 continue
             }
-            p.enter_array()?
-            while p.next_elem_kind()? is .Some(_) {
-                let out = std.bytes.Bytes.new()
-                copy_object(mut p, mut out)?
-                objects.push(move out)
-            }
+            s.enter_array(page)?
+            while s.next_item(page)? { objects.push(copy_watched_object(mut s, page)?) }
         }
+        s.finish(page)?
     } catch {
-        err => fail Error.decode("list response", err.format())
+        err => fail Error.decode("list response", std.text.show(err))
     }
-    let items: Vec<WatchedObject> = []
-    for out in move objects { items.push(watched_object(move out, "list item")?) }
-    items
+    objects
 }
 
 /// One LIST and watch, shared by every rule that needs its resource in its namespace.
