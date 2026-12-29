@@ -6,7 +6,6 @@ priv const MAX_CONNECTIONS: u32 = 512u32
 priv const HEADROOM_BYTES: u64 = 1_048_576u64
 priv const HANDSHAKE_MS: i64 = 10_000
 priv const FIRST_BYTE_MS: i64 = 10_000
-priv const IDLE_MS: i64 = 90_000
 /// How long connections may take to deliver their last bytes once the HTTP side has finished.
 priv const FLUSH_MS: i64 = 1_000
 
@@ -51,7 +50,6 @@ priv shareable extern service Native {
         large_bytes: u64,
         handshake_ms: i64,
         first_byte_ms: i64,
-        idle_ms: i64,
         mut subject: u32,
         mut text: [u8],
     ) -> u64 = "marrow_whtls_start";
@@ -273,7 +271,7 @@ priv layer OpenSslServer: Server needs {
             ip, port.to_u32(), upstream_port.to_u32(),
             std.bytes.of_str(first.cert_pem), mut first.key_pem,
             MAX_CONNECTIONS, config.max_buffered_bytes, config.max_body_bytes + HEADROOM_BYTES,
-            HANDSHAKE_MS, FIRST_BYTE_MS, IDLE_MS,
+            HANDSHAKE_MS, FIRST_BYTE_MS,
             mut subject, mut text,
         )
         first.wipe()

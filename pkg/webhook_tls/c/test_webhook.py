@@ -259,19 +259,18 @@ def protocol():
         with Server(cert + ".crt", cert + ".key") as server:
             for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
                 context = client_context(ca, version)
-                with connect(server, context) as sock:
-                    assert sock.selected_alpn_protocol() == "http/1.1", sock.selected_alpn_protocol()
-                    assert sock.compression() is None
-                    assert sock.version() == {771: "TLSv1.2", 772: "TLSv1.3"}[version.value]
-                    # Two requests on one connection, the second one split into small records.
-                    for uid in ("one", "two"):
+                # The second time the request arrives in small records.
+                for uid, step in (("one", 1 << 20), ("two", 50)):
+                    with connect(server, context) as sock:
+                        assert sock.selected_alpn_protocol() == "http/1.1", sock.selected_alpn_protocol()
+                        assert sock.compression() is None
+                        assert sock.version() == {771: "TLSv1.2", 772: "TLSv1.3"}[version.value]
                         raw = request_bytes(review(uid))
-                        step = len(raw) if uid == "one" else 50
                         for i in range(0, len(raw), step):
                             sock.sendall(raw[i:i + step])
                         status, body = read_response(sock)
                         assert status == 200 and json.loads(body)["response"]["uid"] == uid
-                    assert not sock.session or not sock.session.has_ticket
+                        assert not sock.session or not sock.session.has_ticket
                 check_review(server, "no-alpn", client_context(ca, version, alpn=()))
 
     with Server() as server:
@@ -335,6 +334,30 @@ def bodies():
                   "-w", "%{http_code}", f"https://localhost:{server.port}{VALIDATE}", "--resolve",
                   f"localhost:{server.port}:{HOST}")
         assert done.stdout == "413", done.stdout
+        # curl waits for "100 Continue" before it sends a body of this size.
+        with open(path("big"), "wb") as f:
+            f.write(review("curl", padding=12_000_000))
+        done = sh("curl", "-sv", "--cacert", path("a.crt"), "--data-binary", "@" + path("big"), "-o", "/dev/null",
+                  "-H", "Expect: 100-continue", "--expect100-timeout", "20", "-m", "10", "-w", "%{http_code}",
+                  f"https://localhost:{server.port}{VALIDATE}", "--resolve", f"localhost:{server.port}:{HOST}")
+        assert done.stdout == "200" and "100 Continue" in done.stderr, done.stderr
+
+
+def clients_that_reuse_connections():
+    """The API server keeps connections for reuse unless told otherwise. One that ends without notice
+    fails the write that was about to use it, so each answer has to announce it."""
+    with Server() as server:
+        for size in (0, 20_000, 40_000, 70_000, 300_000, 2_000_000):
+            client = http.client.HTTPSConnection(HOST, server.port, context=client_context(), timeout=10)
+            for i in range(20):
+                client.request("POST", VALIDATE, review(f"reuse-{i}", padding=size))
+                response = client.getresponse()
+                body = response.read()
+                assert response.status == 200 and json.loads(body)["response"]["uid"] == f"reuse-{i}"
+                if response.will_close:
+                    client.close()  # as any HTTP client does; request() then connects again
+                time.sleep(0.005)
+            client.close()
 
 
 def unread_client(server, size):
@@ -450,7 +473,7 @@ def request_budget():
             assert MODE != "plain" or peak < 400, f"{peak} MiB"
             status, _ = post(server, review("large-after", padding=12_000_000))
             assert status == 200, status
-    # Bytes sent behind a request are not covered by its answer: the connection ends after it.
+    # Bytes sent behind a request are dropped with the connection, which ends after one answer.
     with Server() as server:
         with connect(server) as sock:
             # The first one alone is over the free 32 KiB, so the outcome does not depend on timing.
@@ -488,11 +511,9 @@ def is_closed(sock):
 
 def idle_clients_make_room():
     with Server() as server:
-        idle = [connect(server) for _ in range(512)]
-        for sock in idle:  # one after the other, so the first is the oldest
-            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
-            assert read_response(sock)[0] == 200
-        time.sleep(0.2)
+        idle = []
+        for _ in range(512):
+            idle.append(connect(server))
         for i in range(30):
             check_review(server, f"during-{i}")
         # Few had to go, and they are among the oldest. Times are kept in milliseconds, so not
@@ -573,28 +594,29 @@ def private_key_is_wiped():
 
 def rotation():
     with Server() as server:
-        kept = connect(server)
-
-        def use_kept(uid):
-            kept.sendall(request_bytes(review(uid)))
-            status, body = read_response(kept)
-            assert status == 200 and json.loads(body)["response"]["uid"] == uid
-
-        use_kept("before")
         install(server.dir, "b.crt", None)
         end = time.monotonic() + 21  # two looks at the files
         while time.monotonic() < end:
             assert served_name(server) == "a", "a half-rotated pair was served"
-            use_kept("half")
+            check_review(server, "half")
             time.sleep(1)
         assert server.log().count("not reloaded") == 1, server.log()
         install(server.dir, None, "b.key")
         started = time.monotonic()
+        # Requests that are still arriving while the certificate changes. A gap over 10 s ends one, so
+        # they get a byte per second, and the last byte only after the reload.
+        raw = request_bytes(review("across", padding=1000))
+        kept = connect(server)
+        sent = len(raw) - 40
+        kept.sendall(raw[:sent])
         while served_name(server) != "b":
-            use_kept("during")
             assert time.monotonic() - started < 15, "the completed pair was not served within 15 s"
-            time.sleep(0.2)
-        use_kept("after")
+            kept.sendall(raw[sent:sent + 1])
+            sent += 1
+            time.sleep(0.5)
+        kept.sendall(raw[sent:])
+        status, body = read_response(kept)
+        assert status == 200 and json.loads(body)["response"]["uid"] == "across"
         kept.close()
         check_review(server, "new", client_context("b.crt"))
         assert server.log().count("webhook certificate reloaded") == 1, server.log()
@@ -662,9 +684,6 @@ def load():
 
 def drain():
     with Server() as server:
-        idle_http = connect(server)
-        idle_http.sendall(request_bytes(review("idle")))
-        assert read_response(idle_http)[0] == 200
         silent = connect(server)
         handshaking = socket.create_connection((HOST, server.port))
         slow = connect(server)
@@ -684,7 +703,7 @@ def drain():
         status, body = read_response(slow)
         assert status == 200 and json.loads(body)["response"]["uid"] == "slow", (status, body[:200])
         seconds = server.finish(7.0, started)
-        for sock in (idle_http, silent, handshaking, slow):
+        for sock in (silent, handshaking, slow):
             sock.close()
         print(f"     drained in {seconds:.1f} s")
     # A client that never finishes its request must not hold the process beyond the cap.
@@ -810,20 +829,6 @@ def swallow(call):
         pass
 
 
-def keep_alive_limit(result):
-    """Runs next to the other tests because it takes the whole 90 s."""
-    try:
-        with Server() as server:
-            sock = connect(server, timeout=100)
-            sock.sendall(request_bytes(review("idle")))
-            assert read_response(sock)[0] == 200
-            seconds = closed_after(sock, 100)
-            assert 88 <= seconds <= 94, f"idle connection closed after {seconds:.1f} s"
-        result.append(None)
-    except BaseException as error:  # reported by the main thread
-        result.append(error)
-
-
 def attack_running_server(port, ca):
     """Used against the release image under its documented memory limit."""
     context = ssl.create_default_context(cafile=ca)
@@ -845,7 +850,7 @@ def main():
     for name in ("a", "b"):
         make_pair(name)
     make_pair("ec", key=("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"))
-    tests = [startup_refusals, protocol, admission, bodies, backpressure, hung_up_upstream, request_budget,
+    tests = [startup_refusals, protocol, admission, bodies, clients_that_reuse_connections, backpressure, hung_up_upstream, request_budget,
              idle_clients_make_room, handshake_failures_are_logged, expiry_is_logged, key_update_flood,
              private_key_is_wiped, rotation, stalled_clients, load,
              low_descriptor_limit, drain, first_connections, concurrent_reloads]
@@ -853,10 +858,6 @@ def main():
     if chosen:
         tests = [test for test in tests if test.__name__ in chosen]
         assert len(tests) == len(chosen), f"unknown test in {chosen}"
-    result = []
-    background = threading.Thread(target=keep_alive_limit, args=(result,), daemon=True)
-    if not chosen:
-        background.start()
     failed = 0
     for test in tests:
         started = time.monotonic()
@@ -867,14 +868,6 @@ def main():
             failed += 1
             print(f"FAIL {test.__name__}: {type(error).__name__}: {error}", flush=True)
     total = len(tests)
-    if not chosen:
-        total += 1
-        background.join(120)
-        if result == [None]:
-            print("ok   keep_alive_limit")
-        else:
-            failed += 1
-            print(f"FAIL keep_alive_limit: {result or 'no result'}")
     shutil.rmtree(TMP, ignore_errors=True)
     print(f"{MODE}: {total - failed} passed, {failed} failed")
     return 1 if failed else 0

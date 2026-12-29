@@ -21,7 +21,7 @@ priv fn exchange(port: u16, raw: str) -> str needs { std.sys.Net } fails { std.s
 
 priv fn post(body_bytes: u64) -> str {
     let body = "x".repeat(body_bytes)
-    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body_bytes}\r\nConnection: close\r\n\r\n${body}"
+    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body_bytes}\r\n\r\n${body}"
 }
 
 test "serve_webhooks refuses a configured certificate instead of serving it as plain HTTP" {
@@ -62,6 +62,7 @@ test "serve_webhooks_on enforces max_body_bytes and returns once stopped" {
             move got
         }
         assert answers.0.starts_with("HTTP/1.1 200")
+        assert answers.0.contains("Connection: close")
         assert answers.1.starts_with("HTTP/1.1 413")
     }
 }

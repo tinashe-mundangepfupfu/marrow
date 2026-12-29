@@ -522,6 +522,9 @@ priv fn route_conflict(detail: str) -> marrow.webhook.Error {
 /// Serves plain HTTP on the caller's `listener` until `stop` becomes `true`, then gives requests in
 /// flight up to 5 s to finish. The caller keeps ownership of `listener` and closes it afterwards.
 ///
+/// Every answer carries `Connection: close`. A relay cannot tell which bytes an answer covers, so
+/// only a connection that ends returns the memory a client may have filled behind its request.
+///
 /// `config.bind_addr`, `cert_path` and `key_path` are not used here: this is the half of an HTTPS
 /// server behind a TLS terminator such as `marrow.webhook.tls`, so `listener` must be on loopback.
 pub fn serve_webhooks_on(
@@ -532,7 +535,7 @@ pub fn serve_webhooks_on(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { marrow.webhook.Error } {
     validate_server_config(config)?
     let opts = http.ServeOptions {
-        config: connection_limits(config),
+        config: http.Config { max_requests: 1u64, ..connection_limits(config) },
         max_conns: MAX_RELAYED_CONNS,
         tick_ms: .Some(50u64),
         drain_ms: DRAIN_MS,
