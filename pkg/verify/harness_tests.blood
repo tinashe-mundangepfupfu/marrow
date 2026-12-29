@@ -945,3 +945,54 @@ test "role rules match like the Kubernetes authorizer" {
     assert rule_allows(named, "g", "jobs", .List, selected_name("metadata.name==x"))
     assert !rule_allows(named, "g", "jobs", .List, selected_name("status.phase=x"))
 }
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct Credentials {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    data: marrow.core.StringMap = marrow.core.StringMap.new(),
+}
+
+impl marrow.kube.Resource for Credentials {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("", "v1", "Secret") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.core("v1", "secrets") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: Credentials) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+/// Becomes Ready only once the Secret it refers to is there with a password.
+priv layer NeedsSecret: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api } {
+    fn finalizer_name() -> Option<str> { .None }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { obj, mut status =>
+            let found = marrow.kube.get_opt<Credentials>(obj.metadata.ns, "login") catch {
+                err => fail marrow.ctrl.Error.from_api(err)
+            }
+            let ready = if found is .Some(secret) { secret.data.get_view("password") is .Some(_) } else { false }
+            let _ = status.set_ready(ready, "Checked", "", now_rfc3339)
+            .Done
+        }?
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } { .Cleaned }
+}
+
+test "A proof can start with an object that the operator only refers to" {
+    let spec = make_app_model_spec()
+    spec.child_gvr = .None
+    let secret = Credentials {
+        type_meta: marrow.core.TypeMeta.new("v1", "Secret"),
+        metadata: marrow.core.ObjectMeta.named(spec.key.ns, "login"),
+        data: marrow.core.StringMap.new().with("password", "aHVudGVyMg=="),
+    }
+    provide { Runtime, NeedsSecret } {
+        assert !verify_model<TestApp>(spec.clone(), Config.quick()).is_proved()
+        verify_model<TestApp>(spec.clone().with_object(secret), Config.quick()).assert_proved()
+        let nameless = secret.clone()
+        nameless.metadata.name = ""
+        let verdict = verify_model<TestApp>(spec.with_object(nameless), Config.quick())
+        assert verdict.render().contains("failed to create the secrets object from with_object")
+    }
+}

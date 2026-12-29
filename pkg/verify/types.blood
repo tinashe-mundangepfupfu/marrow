@@ -438,6 +438,17 @@ pub struct RequiredUse {
     pub verb: marrow.schema.Verb,
 }
 
+/// An object that a proof starts with. See `ModelSpec.with_object`.
+@derive(std.Eq, std.Show)
+pub struct GivenObject {
+    /// Resource of the object.
+    pub gvr: marrow.core.Gvr,
+    /// Namespace, empty for a cluster-scoped object.
+    pub ns: str,
+    /// The object as JSON.
+    pub json: str,
+}
+
 /// Declarative specification of a controller model under verification.
 @derive(std.Eq, std.Show)
 pub struct ModelSpec {
@@ -464,6 +475,8 @@ pub struct ModelSpec {
     pub required_uses: Vec<RequiredUse> = [],
     /// Resources that the operator watches besides its primary one.
     pub watches: Vec<marrow.core.Gvr> = [],
+    /// Objects that exist before the operator starts, besides the primary one.
+    pub given: Vec<GivenObject> = [],
     /// RBAC rules that the operator runs under. Without them every call is allowed.
     pub role: Option<Vec<marrow.schema.PolicyRule>> = .None,
 }
@@ -538,6 +551,17 @@ pub fn ModelSpec.with_required_use(move spec: ModelSpec, gvr: marrow.core.Gvr, v
 /// informers unless `with_watches` names them. Namespaces are not compared.
 pub fn ModelSpec.with_role(move spec: ModelSpec, rules: Vec<marrow.schema.PolicyRule>) -> ModelSpec {
     spec.role = .Some(rules.clone())
+    spec
+}
+
+/// Puts `obj` into the cluster before the operator starts, for example a Secret that the primary object
+/// refers to. Call it once for each object. Nothing in the proof changes or deletes it.
+pub fn ModelSpec.with_object<T: marrow.kube.Resource + std.Json>(move spec: ModelSpec, obj: T) -> ModelSpec {
+    spec.given.push(GivenObject {
+        gvr: marrow.kube.Resource.gvr<T>(),
+        ns: if marrow.kube.Resource.is_namespaced<T>() { marrow.kube.Resource.meta(obj).ns.clone() } else { "" },
+        json: std.json.encode(obj),
+    })
     spec
 }
 

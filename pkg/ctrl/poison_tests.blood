@@ -329,13 +329,16 @@ test "Only an object without a name makes a page unreadable" {
 }
 
 test "The answer to a write is cached without managedFields, like an object from the watch" {
-    let gvr = marrow.core.Gvr.core("v1", "configmaps")
-    let deep = "${"[".repeat(200)}${"]".repeat(200)}"
-    let answer = "{\"metadata\":{\"name\":\"a\",\"namespace\":\"ns\",\"resourceVersion\":\"7\",\"managedFields\":[{\"fieldsV1\":${deep}}]},\"data\":{\"k\":\"v\"}}"
-    let cache = RawCache.new()
-    defer RawCache.close(move cache)
-    cache.replace_all(gvr, "ns", [], "1")
-    raw_cache_write_through(cache, gvr, "ns", "a", answer)
-    let cached = cache.get(gvr, "ns", "a") ?? ""
-    assert cached == "{\"metadata\":{\"name\":\"a\",\"namespace\":\"ns\",\"resourceVersion\":\"7\"},\"data\":{\"k\":\"v\"}}"
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.core.Gvr.core("v1", "configmaps")
+        let deep = "${std.text.repeat("[", 200)}${std.text.repeat("]", 200)}"
+        let answer = "{\"metadata\":{\"name\":\"a\",\"namespace\":\"ns\",\"resourceVersion\":\"7\",\"managedFields\":[{\"fieldsV1\":${deep}}]},\"data\":{\"k\":\"v\"}}"
+        let cache = RawCache.new()
+        defer RawCache.close(move cache)
+        cache.replace_all(gvr, "ns", [], "1")
+        raw_cache_write_through(cache, gvr, "ns", "a", answer)
+        let cached = cache.get(gvr, "ns", "a") ?? ""
+        assert cached == "{\"metadata\":{\"name\":\"a\",\"namespace\":\"ns\",\"resourceVersion\":\"7\"},\"data\":{\"k\":\"v\"}}"
+    }
 }

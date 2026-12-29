@@ -991,6 +991,18 @@ priv fn run_trace_checks<T: marrow.kube.Resource + marrow.ctrl.StatusResource + 
         }
     }
 
+    for i in 0..spec.given.len() {
+        let given = spec.given[i]
+        if (try HarnessControl.seed_json(given.gvr, given.ns, given.json)) is .Err(err) {
+            return make_violation(
+                .Convergence,
+                "failed to create the ${given.gvr.resource} object from with_object: ${std.text.show(err)}",
+                actions,
+                config.seed,
+            )
+        }
+    }
+
     let expected_spec = extract_spec_json(seeded_json)
     let deleted = false
     let conflict_injected = false

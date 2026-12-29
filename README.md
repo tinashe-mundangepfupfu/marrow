@@ -19,6 +19,7 @@ This list is about v0.5.0 ([release notes](docs/releases/v0.5.0.md)).
 
 Works, and is tested on disposable kind clusters:
 
+- Several controllers and resource types in one operator, under one lease.
 - Two replicas with leader election: handover on shutdown and after a freeze, rolling updates, and a broken version that stalls its own rollout. [Details](docs/DEPLOYMENT.md#replicas-and-leader-election)
 - Recovery without a restart by hand from rejected writes, dropped watches, rotated tokens and an unreachable API server.
 - Admission webhooks over HTTPS with certificate reload, on Linux. [Details](docs/WEBHOOKS.md)
@@ -31,7 +32,6 @@ Not ready:
 - Blood is pre-1.0, so a compiler upgrade can break your code.
 - The C code for webhook HTTPS is new. Nobody outside the project has audited it.
 - Tested up to 5,000 CronJobs with 10,000 Jobs, against a fake API server. The longest soak test ran 15 minutes, so slow leaks and behavior over days are unknown.
-- An operator with several controllers has run against the in-memory and the fake API server only, not yet on a cluster.
 - A proof covers one reconciler at a time, not how several work together.
 
 ## Install the CronJob operator
@@ -161,6 +161,7 @@ The [verification harness](pkg/verify) checks idempotency, convergence, finalize
 
 - `with_role` runs the proof under the operator's own role. A call that the role does not allow fails the proof, which names the verb and the resource. `verdict.unused_rights()` lists what the role allows and the proof never used.
 - `with_watches` fails a proof whose role does not let the operator list and watch everything that its controller watches. The proof does not check the lease rights.
+- `with_object` puts an object into the cluster before the operator starts, such as a Secret that your resource refers to.
 - `with_required_use` fails a proof that never made that call. Without it, a proof still fails when the operator never wrote to its child type.
 
 A proof covers the situations it explored, not every possible one.
