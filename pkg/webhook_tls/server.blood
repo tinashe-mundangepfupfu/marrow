@@ -1,6 +1,9 @@
 namespace marrow.webhook.tls
 
 priv const MAX_CONNECTIONS: u32 = 512u32
+/// Room reserved for one request of the largest size: its body plus headers and framing. The
+/// configuration check in `marrow.webhook.http` asks for the same headroom.
+priv const HEADROOM_BYTES: u64 = 1_048_576u64
 priv const HANDSHAKE_MS: i64 = 10_000
 priv const FIRST_BYTE_MS: i64 = 10_000
 priv const IDLE_MS: i64 = 90_000
@@ -45,6 +48,7 @@ priv shareable extern service Native {
         mut key: [u8],
         max_connections: u32,
         budget_bytes: u64,
+        large_bytes: u64,
         handshake_ms: i64,
         first_byte_ms: i64,
         idle_ms: i64,
@@ -158,7 +162,7 @@ priv fn report_counts(before: Vec<u64>, now: Vec<u64>, last_failure: str) needs 
     let messages = [
         (COUNT_EVICTED_IDLE, "webhook server full, oldest inactive connections closed"),
         (COUNT_REFUSED, "webhook server full, new connections refused"),
-        (COUNT_EVICTED_BUDGET, "webhook request buffer exhausted, largest requests closed"),
+        (COUNT_EVICTED_BUDGET, "webhook request buffer exhausted, oldest requests closed"),
         (COUNT_TIMED_OUT, "webhook requests not completed in time"),
         (COUNT_ABUSE, "webhook connections closed for too many TLS control messages"),
     ]
@@ -268,7 +272,8 @@ priv layer OpenSslServer: Server needs {
         let handle = Native.start(
             ip, port.to_u32(), upstream_port.to_u32(),
             std.bytes.of_str(first.cert_pem), mut first.key_pem,
-            MAX_CONNECTIONS, config.max_buffered_bytes, HANDSHAKE_MS, FIRST_BYTE_MS, IDLE_MS,
+            MAX_CONNECTIONS, config.max_buffered_bytes, config.max_body_bytes + HEADROOM_BYTES,
+            HANDSHAKE_MS, FIRST_BYTE_MS, IDLE_MS,
             mut subject, mut text,
         )
         first.wipe()

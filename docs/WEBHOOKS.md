@@ -75,7 +75,7 @@ Register the paths `/mutate-batch-v1-cronjob` and `/validate-batch-v1-cronjob` i
 | Shutdown | stops accepting, then up to 5 s for requests in flight |
 
 - Handlers run one at a time on one thread, so a slow handler delays every other request. Keep them short and do not call other services from them.
-- When the request buffer is full, requests over 32 KiB wait. After a second the largest one is closed, so smaller reviews still get through. A connection that sent more than 32 KiB is closed after its answer.
+- When the request buffer is full, requests over 32 KiB wait, and after a second the oldest of them is closed. Requests over 1 MiB take turns, two at a time by default. Smaller reviews still get through. A connection that sent more than 32 KiB is closed after its answer.
 - With these defaults, attacks with unfinished and unread requests used at most about 190 MiB here, handlers included. Keep the 512 MiB limit for your own handlers, and raise it together with the buffer.
 - Evicted connections, closed requests and failed handshakes are logged as counts, at most every 10 s. A certificate that nears its end without being renewed is logged every 6 hours.
 - The PEM private key is wiped after loading. OpenSSL keeps the parsed key in memory while it serves.

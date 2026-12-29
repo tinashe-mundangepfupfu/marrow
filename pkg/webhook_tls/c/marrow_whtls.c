@@ -6,6 +6,8 @@
  *
  * Memory: the HTTP server buffers whole requests, so this file bounds them. Each connection may have
  * FREE_BYTES without an answer; what exceeds that is charged to one budget for all connections.
+ * Beyond MEDIUM_BYTES a request must first reserve room for one of the largest size. Without that,
+ * several large requests could each hold a part of the budget and wait for the others forever.
  * Charges are given back only after the HTTP server has closed its side and freed the bytes.
  *
  * Threads: one acceptor plus one thread per connection. Every thread is joined, so none outlives
@@ -72,8 +74,11 @@
 /* From the first request byte to the first answer byte, and again from there to the last one. The
  * API server never waits longer than 30 s for a webhook. */
 #define REQUEST_MS 30000
-/* How long a connection waits for budget before the largest holder is closed. */
+#define MEDIUM_BYTES (1024 * 1024)
+/* How long a connection waits for budget before the oldest request that holds some is closed. */
 #define BUDGET_WAIT_MS 1000
+/* How long a large request may keep its reservation while another one waits for it. */
+#define LARGE_TURN_MS 5000
 #define BUDGET_POLL_MS 20
 #define EVICTION_POLL_MS 1000
 /* A request may be sacrificed for a new connection after the API server's default timeout. */
@@ -115,6 +120,7 @@ typedef struct conn {
     int64_t idle_since; /* 0 while a request is in progress */
     int64_t busy_since; /* 0 while none is */
     size_t charged;     /* bytes of the budget this connection holds */
+    int64_t large_since; /* when it reserved room for a large request, or 0 */
     atomic_bool evicted;
     /* Only used by the connection's own thread. */
     bool established;
@@ -142,6 +148,9 @@ typedef struct server {
     conn_t *done_list;       /* finished threads that still have to be joined; guarded by mu */
     uint32_t active;         /* running connection threads; guarded by mu */
     size_t budget;           /* bytes all connections together may be charged */
+    size_t large_bytes;      /* reservation of one large request */
+    uint32_t large_max;      /* how many may hold one at a time */
+    uint32_t large_active;   /* guarded by mu */
     size_t charged;          /* sum over the slots; guarded by mu */
     uint64_t counts[COUNTS]; /* guarded by mu */
     char last_failure[96];   /* latest failed handshake; guarded by mu */
@@ -426,23 +435,32 @@ static void set_busy(conn_t *c, bool busy) {
     pthread_mutex_unlock(&s->mu);
 }
 
-/* Charges `c` for `pending` unanswered bytes. False when the budget has no room for them. */
-static bool try_charge(conn_t *c, size_t pending) {
+enum charge_result { CHARGED, NO_ROOM, NO_LARGE_TURN };
+
+/* Charges `c` for `pending` unanswered bytes, or says what it has to wait for. */
+static enum charge_result try_charge(conn_t *c, size_t pending) {
     server_t *s = c->server;
     size_t want = pending > FREE_BYTES ? pending - FREE_BYTES : 0;
-    bool ok = true;
-    /* Only this thread changes c->charged, so reading it without the lock is fine. */
-    if (want <= c->charged) return true;
+    /* Only this thread changes c->charged and c->large_since, so it may read them without mu. */
+    if (want <= c->charged) return CHARGED;
+    bool becomes_large = want > MEDIUM_BYTES && c->large_since == 0;
+    if (becomes_large && want < s->large_bytes) want = s->large_bytes;
+    enum charge_result result = CHARGED;
     pthread_mutex_lock(&s->mu);
-    size_t more = want - c->charged;
-    if (more <= s->budget - s->charged) {
-        s->charged += more;
-        c->charged = want;
+    if (becomes_large && s->large_active >= s->large_max) {
+        result = NO_LARGE_TURN;
+    } else if (want - c->charged > s->budget - s->charged) {
+        result = NO_ROOM;
     } else {
-        ok = false;
+        s->charged += want - c->charged;
+        c->charged = want;
+        if (becomes_large) {
+            s->large_active++;
+            c->large_since = now_ms();
+        }
     }
     pthread_mutex_unlock(&s->mu);
-    return ok;
+    return result;
 }
 
 static void release_charge(conn_t *c) {
@@ -450,20 +468,27 @@ static void release_charge(conn_t *c) {
     pthread_mutex_lock(&s->mu);
     s->charged -= c->charged;
     c->charged = 0;
+    if (c->large_since != 0) s->large_active--;
+    c->large_since = 0;
     pthread_mutex_unlock(&s->mu);
 }
 
-/* Closes the connection that holds most of the budget, possibly the caller's own. One that was
- * already told to go is not replaced by another victim until it has given its share back. */
-static void evict_largest(server_t *s) {
+/*
+ * Closes the oldest request that holds what `reason` says is missing, possibly the caller's own.
+ * Honest requests finish quickly, so the oldest one is the most likely to be stalling on purpose.
+ * Does nothing while an evicted one has not given its share back, or a large one is in its turn.
+ */
+static void evict_oldest_holder(server_t *s, enum charge_result reason) {
+    int64_t now = now_ms();
     pthread_mutex_lock(&s->mu);
     conn_t *victim = NULL;
     bool one_is_leaving = false;
     for (uint32_t i = 0; i < s->slot_count; i++) {
         conn_t *c = &s->slots[i];
         if (c->charged == 0) continue;
+        if (reason == NO_LARGE_TURN && (c->large_since == 0 || now - c->large_since < LARGE_TURN_MS)) continue;
         if (atomic_load(&c->evicted)) one_is_leaving = true;
-        else if (victim == NULL || c->charged > victim->charged) victim = c;
+        else if (victim == NULL || c->busy_since < victim->busy_since) victim = c;
     }
     if (victim != NULL && !one_is_leaving) {
         s->counts[COUNT_EVICTED_BUDGET]++;
@@ -605,7 +630,8 @@ static bool relay(conn_t *c, SSL *ssl, int fd, int up, uint8_t *in, size_t in_le
         /* Not while answering: the next request must not mix with the bytes this answer covers. */
         if (!client_done && !answering && in_off == in_len) {
             /* Room first, so bytes are never taken from the socket without being accounted for. */
-            bool room = try_charge(c, pending + CHUNK);
+            enum charge_result charge = try_charge(c, pending + CHUNK);
+            bool room = charge == CHARGED;
             /* A complete request that waits for its answer has nothing to read and needs no room. */
             starved = !room && (SSL_has_pending(ssl) || is_readable(fd));
             if (!room && !starved) {
@@ -614,7 +640,7 @@ static bool relay(conn_t *c, SSL *ssl, int fd, int up, uint8_t *in, size_t in_le
             } else if (starved) {
                 if (starved_since == 0) starved_since = now_ms();
                 if (now_ms() - starved_since >= BUDGET_WAIT_MS) {
-                    evict_largest(s);
+                    evict_oldest_holder(s, charge);
                     starved_since = now_ms();
                     continue;
                 }
@@ -889,6 +915,8 @@ static conn_t *take_slot(server_t *s, int fd, uint32_t peer_ip) {
         c->open = true;
         c->idle_since = now_ms();
         c->busy_since = 0;
+        c->charged = 0;
+        c->large_since = 0;
         c->established = false;
         c->post_handshake_messages = 0;
         atomic_store(&c->evicted, false);
@@ -1046,7 +1074,7 @@ static server_t *from_handle(uint64_t handle) { return (server_t *)(uintptr_t)ha
  */
 uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
                             const uint8_t *cert, size_t cert_len, uint8_t *key, size_t key_len,
-                            uint32_t max_connections, uint64_t budget_bytes,
+                            uint32_t max_connections, uint64_t budget_bytes, uint64_t large_bytes,
                             int64_t handshake_ms, int64_t first_byte_ms, int64_t idle_ms,
                             uint32_t *subject, uint8_t *text, size_t text_len) {
     report_t r = {.text = text, .len = text_len, .subject = subject};
@@ -1056,7 +1084,7 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
     SSL_CTX *ctx = load_pair(cert, cert_len, key, key_len, &r); /* first, so the key is always wiped */
     if (ctx == NULL) return 0;
     if (port > UINT16_MAX || upstream_port == 0 || upstream_port > UINT16_MAX || max_connections == 0 ||
-        max_connections > MAX_CONNECTIONS || budget_bytes < 2 * CHUNK || handshake_ms <= 0 || first_byte_ms <= 0 || idle_ms <= 0) {
+        max_connections > MAX_CONNECTIONS || large_bytes < 2 * CHUNK || budget_bytes < large_bytes || handshake_ms <= 0 || first_byte_ms <= 0 || idle_ms <= 0) {
         report(&r, SUBJECT_SYSTEM, "invalid argument", NULL);
         SSL_CTX_free(ctx);
         return 0;
@@ -1081,6 +1109,10 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
     s->first_byte_ms = first_byte_ms;
     s->idle_ms = idle_ms;
     s->budget = budget_bytes;
+    s->large_bytes = large_bytes;
+    /* A quarter stays for requests of medium size. */
+    uint64_t large_max = budget_bytes / 4 * 3 / large_bytes;
+    s->large_max = large_max == 0 ? 1 : large_max > MAX_CONNECTIONS ? MAX_CONNECTIONS : (uint32_t)large_max;
     s->listen_fd = -1;
     s->stop_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     s->quiesce_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);

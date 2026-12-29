@@ -450,11 +450,36 @@ def request_budget():
             assert MODE != "plain" or peak < 400, f"{peak} MiB"
             status, _ = post(server, review("large-after", padding=12_000_000))
             assert status == 200, status
+    # Bytes sent behind a request are not covered by its answer: the connection ends after it.
+    with Server() as server:
+        with connect(server) as sock:
+            sock.sendall(request_bytes(review("first")) + request_bytes(review("second", padding=200_000))[:150_000])
+            assert read_response(sock)[0] == 200
+            assert closed_after(sock, 5) < 3
     # Reviews that are not hostile wait for each other instead of being closed.
     with Server() as server:
-        with ThreadPoolExecutor(12) as pool:
-            answers = list(pool.map(lambda i: post(server, review(f"big-{i}", padding=12_000_000))[0], range(24)))
-        assert answers == [200] * 24, answers
+        def answer(size):
+            try:
+                return post(server, review("honest", padding=size))[0]
+            except (OSError, ssl.SSLError, http.client.HTTPException) as error:
+                return repr(error)
+        sizes = [15_000_000] * 24 + [12_000_000, 3_000_000, 900_000, 100_000] * 10
+        with ThreadPoolExecutor(20) as pool:
+            answers = list(pool.map(answer, sizes))
+        assert answers == [200] * len(sizes), answers
+        assert "exhausted" not in server.log(), server.log()
+
+
+def is_closed(sock):
+    sock.settimeout(0.01)
+    try:
+        return sock.recv(1) == b""
+    except (TimeoutError, ssl.SSLWantReadError):
+        return False
+    except OSError:
+        return True
+    finally:
+        sock.settimeout(30)
 
 
 def idle_clients_make_room():
@@ -466,8 +491,10 @@ def idle_clients_make_room():
         time.sleep(0.2)
         for i in range(30):
             check_review(server, f"during-{i}")
-        # The oldest had to go, the newest are still served.
-        assert closed_after(idle[0], 2) < 2
+        # Few had to go, and they are among the oldest. Times are kept in milliseconds, so not
+        # necessarily in the exact order.
+        gone = [i for i, sock in enumerate(idle) if is_closed(sock)]
+        assert 1 <= len(gone) <= 5 and max(gone) < 20, gone
         idle[-1].sendall(request_bytes(review("still-here")))
         assert read_response(idle[-1])[0] == 200
         time.sleep(0.5)

@@ -179,7 +179,8 @@ pub fn ServerConfig.with_max_body_bytes(move config: ServerConfig, bytes: u64) -
 }
 
 /// Sets how many request bytes all connections together may have buffered. When they reach it,
-/// connections that need more wait for a second, and then the one holding the most is closed.
+/// requests over 32 KiB wait for a second, and then the oldest one that uses it is closed. Requests
+/// over 1 MiB take turns in three quarters of it.
 /// Must be at least 1 MiB more than `max_body_bytes`. Raise the memory limit of the Pod with it.
 pub fn ServerConfig.with_max_buffered_bytes(move config: ServerConfig, bytes: u64) -> ServerConfig {
     config.max_buffered_bytes = bytes
