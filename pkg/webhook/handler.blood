@@ -180,6 +180,8 @@ pub fn handle_validate_with_schema(
 /// via `diff_json_patch`, base64-encoding it, and returning the encoded `AdmissionReview` response
 /// JSON.
 ///
+/// Fields of `request.object` that `T` does not declare are left as they are.
+///
 /// When the mutated object is semantically identical to `request.object`, `patch` and `patchType`
 /// are omitted from the response (zero-op mutation).
 pub fn handle_mutate<T: std.Json>(
@@ -194,9 +196,10 @@ pub fn handle_mutate<T: std.Json>(
     let obj = std.json.decode<T>(obj_raw) catch {
         err => fail Error.decode("request.object", err.format())
     }
+    let known_json = std.json.encode(obj)
     let mutated = mutate(obj, req.operation)?
     let mutated_json = std.json.encode(mutated)
-    let ops = diff_json_patch(obj_raw, mutated_json)?
+    let ops = diff_known_fields(obj_raw, known_json, mutated_json)?
     let resp = AdmissionResponse.allow_patch(uid, ops)
     encode_admission_review(AdmissionReview.for_response(move resp))
 }

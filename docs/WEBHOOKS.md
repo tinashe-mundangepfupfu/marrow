@@ -54,6 +54,7 @@ What you get:
 - Evicted connections, closed requests and failed handshakes are logged as counts, at most every 10 s. A certificate that nears its end without being renewed is logged every 6 hours.
 - The PEM private key is wiped after loading. OpenSSL keeps the parsed key in memory while it serves.
 - TLS ends inside the process, which relays to its own HTTP listener on `127.0.0.1`. Do not use `hostNetwork`, because every process on the node could then reach that listener. Containers in the same pod can reach it too.
+- Defaulting leaves fields alone that your type does not declare. List items are matched by position, so do not reorder or remove items that can carry such fields.
 - The server does not authenticate its callers. The NetworkPolicy above limits who can connect.
 
 `scripts/test-webhook-tls.sh` checks this behaviour in Linux containers, including under the address, undefined behaviour and thread sanitizers.

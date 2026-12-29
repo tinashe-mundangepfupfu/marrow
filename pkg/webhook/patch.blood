@@ -435,6 +435,9 @@ priv fn encode_json_node(node: JsonNode) -> str {
     std.json.Writer.finish(move w)
 }
 
+/// 2^53. Every integer below it has its own f64.
+priv const EXACT_F64_LIMIT: f64 = 9007199254740992.0
+
 priv fn numbers_semantically_equal(a: str, b: str) -> bool {
     if a == b {
         return true
@@ -447,7 +450,8 @@ priv fn numbers_semantically_equal(a: str, b: str) -> bool {
     let fa = try std.num.parse_f64(a)
     let fb = try std.num.parse_f64(b)
     if fa is .Ok(va) && fb is .Ok(vb) {
-        return va == vb
+        // Above 2^53 different integers share one f64. Calling them different is always safe.
+        return va == vb && va > -EXACT_F64_LIMIT && va < EXACT_F64_LIMIT
     }
     false
 }
@@ -618,6 +622,42 @@ pub fn diff_json_patch(old_json: str, new_json: str) -> Vec<JsonPatchOp> fails {
     diff_nodes(old_node, new_node, mut path, mut b)?
     let PatchBuilder { ops, bytes: _ } = move b
     ops
+}
+
+/// Computes the patch from `original` to `mutated`, where `mutated` went through a type that may not
+/// know every field. `known` is `original` after the same round trip: what it lost was never seen by
+/// the handler, so the patch does not remove it.
+///
+/// List items are matched by position, so an unknown field stays at its index when a handler inserts,
+/// removes or reorders items before it.
+priv fn diff_known_fields(original: str, known: str, mutated: str) -> Vec<JsonPatchOp> fails { Error } {
+    let ops = diff_json_patch(original, mutated)?
+    let removes = false
+    for i in 0..ops.len() { if ops[i].op == .Remove { removes = true } }
+    if !removes { return ops }
+
+    let lost: Vec<str> = []
+    let round_trip = diff_json_patch(original, known)?
+    for i in 0..round_trip.len() {
+        if round_trip[i].op == .Remove { lost.push(round_trip[i].path.clone()) }
+    }
+    lost.sort()
+    let kept: Vec<JsonPatchOp> = []
+    for i in 0..ops.len() {
+        if ops[i].op == .Remove && sorted_contains(lost, ops[i].path) { continue }
+        kept.push(ops[i].clone())
+    }
+    kept
+}
+
+priv fn sorted_contains(sorted: [str], wanted: str) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < wanted { lo = mid + 1 } else { hi = mid }
+    }
+    lo < sorted.len && sorted[lo] == wanted
 }
 
 /// Encodes `ops` as a compact RFC 6902 JSON Patch array string.

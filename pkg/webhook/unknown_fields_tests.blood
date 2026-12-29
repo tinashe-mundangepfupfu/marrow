@@ -1,0 +1,44 @@
+namespace marrow.webhook
+
+/// A type that knows less than the stored object, as after a CRD gained a field.
+@derive(std.Json, std.Eq, std.Show)
+struct Partial {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    size: i64 = 0,
+    note: Option<str> = .None,
+    parts: Vec<Part> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct Part { name: str = "" }
+
+priv const STORED: str = "{\"metadata\":{\"name\":\"a\",\"namespace\":\"n\",\"generateName\":\"a-\",\"managedFields\":[{\"manager\":\"kubectl\"}]},\"size\":1,\"note\":\"old\",\"extra\":{\"keep\":true},\"parts\":[{\"name\":\"p\",\"extra\":7}]}"
+
+priv fn review_of(object: str) -> str {
+    "{\"apiVersion\":\"admission.k8s.io/v1\",\"kind\":\"AdmissionReview\",\"request\":{\"uid\":\"u\",\"operation\":\"UPDATE\",\"object\":${object}}}"
+}
+
+/// The patch as text. An unchanged object has none.
+priv fn patch_for(change: (Partial) -> Partial) -> str fails { Error } {
+    let out = handle_mutate<Partial>(review_of(STORED)) { obj, _op => change(obj) }?
+    let review = parse_admission_review(out)?
+    let .Some(resp) = review.response else { fail Error.invalid_review("no response") }
+    if resp.patch_base64 is .Some(encoded) { decode_base64(encoded)? } else { "" }
+}
+
+test "defaulting keeps fields the type does not know" {
+    assert patch_for { obj => obj.clone() }? == ""
+
+    let patch = patch_for { obj => Partial { size: 2, note: .None, ..obj.clone() } }?
+    assert patch.contains("/size")
+    for unknown in ["managedFields", "generateName", "extra"] { assert !patch.contains(unknown) }
+    // A field the type knows can still be cleared.
+    assert patch.contains("/note")
+}
+
+test "integers beyond 64 bits signed are compared exactly" {
+    assert !json_semantically_equal("18446744073709551615", "18446744073709551614")?
+    assert !json_semantically_equal("9223372036854775809", "9223372036854775808.0")?
+    assert json_semantically_equal("1", "1.0")?
+    assert json_semantically_equal("100", "1e2")?
+}
