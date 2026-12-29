@@ -24,13 +24,14 @@ priv const SUBJECT_BIND: u32 = 4u32
 priv const REPORT_BYTES: u64 = 256u64
 
 /// Indexes into the totals of the C adapter; kept in step with `enum count` in marrow_whtls.c.
-priv const COUNTS: u64 = 6u64
+priv const COUNTS: u64 = 7u64
 priv const COUNT_EVICTED_IDLE: u64 = 0u64
 priv const COUNT_REFUSED: u64 = 1u64
 priv const COUNT_EVICTED_BUDGET: u64 = 2u64
 priv const COUNT_TIMED_OUT: u64 = 3u64
 priv const COUNT_HANDSHAKE: u64 = 4u64
 priv const COUNT_ABUSE: u64 = 5u64
+priv const COUNT_EVICTED_SOURCE: u64 = 6u64
 
 /// Clients decide how often connections fail, so those are summed up at most this often.
 priv const REPORT_INTERVAL_NS: u64 = 10_000_000_000u64
@@ -160,6 +161,7 @@ priv fn reload_native(
 priv fn report_counts(before: Vec<u64>, now: Vec<u64>, last_failure: str) needs { std.Log } {
     let messages = [
         (COUNT_EVICTED_IDLE, "webhook server full, oldest inactive connections closed"),
+        (COUNT_EVICTED_SOURCE, "webhook server full, unfinished requests of the busiest client closed"),
         (COUNT_REFUSED, "webhook server full, new connections refused"),
         (COUNT_EVICTED_BUDGET, "webhook request buffer exhausted, oldest requests closed"),
         (COUNT_TIMED_OUT, "webhook requests not completed in time"),

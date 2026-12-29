@@ -125,9 +125,9 @@ test "only totals that grew are reported" {
     let lines = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move lines)
     provide { LinesLog(lines) } {
-        report_counts([5u64, 0u64, 0u64, 0u64, 2u64, 0u64], [5u64, 0u64, 0u64, 0u64, 2u64, 0u64], "")
+        report_counts([5u64, 0u64, 0u64, 0u64, 2u64, 0u64, 0u64], [5u64, 0u64, 0u64, 0u64, 2u64, 0u64, 0u64], "")
         assert lines.with_mutex { l => l.is_empty() }
-        report_counts([5u64, 0u64, 0u64, 0u64, 2u64, 0u64], [6u64, 0u64, 0u64, 0u64, 9u64, 0u64], "http request from 10.0.0.1")
+        report_counts([5u64, 0u64, 0u64, 0u64, 2u64, 0u64, 0u64], [6u64, 0u64, 0u64, 0u64, 9u64, 0u64, 0u64], "http request from 10.0.0.1")
         assert lines.with_mutex { l => l.len() } == 2u64
     }
 }
