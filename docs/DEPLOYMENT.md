@@ -106,11 +106,11 @@ The version names the index, and each node pulls the image of its own architectu
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.4.1 \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.5.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
 sha256sum -c SHA256SUMS
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.4.1 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
+  --version 0.5.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
 ```
 
 From v0.5.0 on, check the image with its version or with the digest from `oci-digests.txt`. Its first line is the index, then come the AMD64 image, the ARM64 image and the chart. The signature of the index also covers the SBOM and provenance of both images, because the index names them by digest.

@@ -15,14 +15,15 @@ Marrow lets you run the same reconciler against an in-memory Kubernetes API and 
 
 ## What works and what is not ready
 
-This list is about v0.4.1 ([release notes](docs/releases/v0.4.1.md), which also list the defects of v0.4.0).
+This list is about v0.5.0 ([release notes](docs/releases/v0.5.0.md)).
 
 Works, and is tested on disposable kind clusters:
 
 - Two replicas with leader election: handover on shutdown and after a freeze, rolling updates, and a broken version that stalls its own rollout. [Details](docs/DEPLOYMENT.md#replicas-and-leader-election)
 - Recovery without a restart by hand from rejected writes, dropped watches, rotated tokens and an unreachable API server.
 - Admission webhooks over HTTPS with certificate reload, on Linux. [Details](docs/WEBHOOKS.md)
-- Manifests and roles generated from your own code, a proof that runs under that role, and a test that your types match their CRD schema.
+- CRD schemas, manifests and roles generated from your own code, and a proof that runs under that role.
+- Metrics with the names and meanings of controller-runtime. [All of them](docs/METRICS.md)
 - Ready-made types for 17 Kubernetes kinds, compared with the API definition of Kubernetes v1.38.0.
 
 Not ready:
@@ -32,11 +33,10 @@ Not ready:
 - Tested up to 5,000 CronJobs with 10,000 Jobs, against a fake API server. The longest soak test ran 15 minutes, so slow leaks and behavior over days are unknown.
 - An operator with several controllers has run against the in-memory and the fake API server only, not yet on a cluster.
 - A proof covers one reconciler at a time, not how several work together.
-- Release images up to v0.4.1 are for Linux AMD64 only. From v0.5.0 on they are for AMD64 and ARM64.
 
 ## Install the CronJob operator
 
-[Marrow v0.4.1](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.1) runs on **Linux AMD64** nodes. From v0.5.0 on, one image name covers **AMD64 and ARM64**, also in a cluster with both, without a node selector. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 before v0.5.0, [build locally with kind](#deploy-to-kind).
+[Marrow v0.5.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.5.0) runs on **Linux AMD64 and ARM64** nodes. One image name covers both, also in a cluster with both, without a node selector. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 before v0.5.0, [build locally with kind](#deploy-to-kind).
 
 Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
 
@@ -45,7 +45,7 @@ Check your target with `kubectl config current-context`, then choose **one** met
 ```sh
 helm upgrade --install marrow-cronjob \
   oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.4.1 \
+  --version 0.5.0 \
   --namespace marrow-system --create-namespace \
   --wait --timeout 3m
 ```
@@ -53,7 +53,7 @@ helm upgrade --install marrow-cronjob \
 ### kubectl
 
 ```sh
-kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.4.1/install.yaml
+kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.5.0/install.yaml
 ```
 
 ### Verify the installation
@@ -62,7 +62,7 @@ kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/downl
 kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
 ```
 
-[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.4.1/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
+[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.5.0/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
 
 ## Quickstart
 
