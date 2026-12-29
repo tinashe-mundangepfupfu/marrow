@@ -36,7 +36,7 @@ Breaking change since v0.3.0: the manifests run two replicas with leader electio
 
 ## Install the CronJob operator
 
-[Marrow v0.4.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.0) is a pre-release for **Linux AMD64** nodes. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
+[Marrow v0.4.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.0) runs on **Linux AMD64** nodes. Marrow is pre-1.0, so APIs can still change. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
 
 Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
 
