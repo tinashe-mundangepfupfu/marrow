@@ -112,91 +112,41 @@ priv fn peek_err_bad(path: str, bad: std.json.Bad) -> MetaParseError {
     }
 }
 
-priv fn read_opt_str_span(mut p: std.json.Pull, raw: [u8], path: str) -> ByteSpan fails { MetaParseError } {
-    let k = p.peek_kind() catch { err => fail peek_err_bad(path, err) }
-    if k is .Null {
-        p.read_null() catch { err => fail peek_err_bad(path, err) }
-        return ByteSpan.empty()
+/// Reads a string or null at the scan's position, and returns the span of its text.
+priv fn read_opt_str_span(mut s: JsonScan, raw: [u8], path: str) -> ByteSpan fails { MetaParseError } {
+    let quoted = s.peek(raw) == '"'
+    let value = s.skip(raw)?
+    if quoted { return ByteSpan { start: value.start + 1, end: value.end - 1 } }
+    if is_null_at(raw, value) { return ByteSpan.empty() }
+    fail MetaParseError {
+        path: path.clone(),
+        message: "expected JSON string or null",
+        hint: "check Kubernetes metadata field type",
     }
-    if !(k is .Str) {
-        fail MetaParseError {
-            path: path.clone(),
-            message: "expected JSON string or null",
-            hint: "check Kubernetes metadata field type",
-        }
-    }
-    let start = std.json.skip_ws(raw, p.offset())
-    let slice = p.read_str_raw() catch { err => fail peek_err_bad(path, err) }
-    ByteSpan { start: start + 1, end: start + 1 + slice.len }
 }
 
-/// Scans raw Kubernetes object JSON bytes using `std.json.Cursor` and extracts routing metadata
-/// spans (`apiVersion`, `kind`, `metadata.*`) with zero heap allocations on valid input.
-pub fn peek_meta(raw: [u8]) -> MetaPeek fails { MetaParseError } {
-    let c = std.json.Cursor.new(raw)
-    let p = c.to_pull() catch { err => fail peek_err_bad("$", err) }
-    p.enter_object() catch { err => fail peek_err_bad("$", err) }
+priv fn is_null_at(raw: [u8], value: ByteSpan) -> bool {
+    raw[value.start] == 'n'
+}
 
+/// Scans raw Kubernetes object JSON bytes and extracts routing metadata spans (`apiVersion`, `kind`,
+/// `metadata.*`) with zero heap allocations on valid input that nests up to 128 levels. Deeper
+/// objects are read as well.
+pub fn peek_meta(raw: [u8]) -> MetaPeek fails { MetaParseError } {
+    let s = JsonScan.new()
+    s.enter_object(raw)?
     let out = MetaPeek {}
 
-    while true {
-        let key_opt = p.next_field_key() catch { err => fail peek_err_bad("$", err) }
-        let .Some(key) = key_opt else { break }
-
+    while s.next_key(raw)? is .Some(key_span) {
+        let key = key_span.as_bytes(raw)
         if std.json.key_eq(key, "apiVersion") {
-            out.api_version = read_opt_str_span(mut p, raw, "$.apiVersion")?
+            out.api_version = read_opt_str_span(mut s, raw, "$.apiVersion")?
         } else if std.json.key_eq(key, "kind") {
-            out.kind = read_opt_str_span(mut p, raw, "$.kind")?
+            out.kind = read_opt_str_span(mut s, raw, "$.kind")?
         } else if std.json.key_eq(key, "metadata") {
-            let mk = p.peek_kind() catch { err => fail peek_err_bad("$.metadata", err) }
-            if mk is .Null {
-                p.read_null() catch { err => fail peek_err_bad("$.metadata", err) }
-            } else if mk is .Object {
-                p.enter_object() catch { err => fail peek_err_bad("$.metadata", err) }
-                while true {
-                    let fk_opt = p.next_field_key() catch { err => fail peek_err_bad("$.metadata", err) }
-                    let .Some(fk) = fk_opt else { break }
-                    if std.json.key_eq(fk, "name") {
-                        out.name = read_opt_str_span(mut p, raw, "$.metadata.name")?
-                    } else if std.json.key_eq(fk, "namespace") {
-                        out.ns = read_opt_str_span(mut p, raw, "$.metadata.namespace")?
-                    } else if std.json.key_eq(fk, "uid") {
-                        out.uid = read_opt_str_span(mut p, raw, "$.metadata.uid")?
-                    } else if std.json.key_eq(fk, "resourceVersion") {
-                        out.resource_version = read_opt_str_span(mut p, raw, "$.metadata.resourceVersion")?
-                    } else if std.json.key_eq(fk, "generation") {
-                        let gk = p.peek_kind() catch { err => fail peek_err_bad("$.metadata.generation", err) }
-                        if gk is .Null {
-                            p.read_null() catch { err => fail peek_err_bad("$.metadata.generation", err) }
-                        } else if gk is .Number {
-                            out.generation = p.read_u64() catch { err => fail peek_err_bad("$.metadata.generation", err) }
-                        } else {
-                            fail MetaParseError {
-                                path: "$.metadata.generation",
-                                message: "expected non-negative integer or null",
-                                hint: "metadata.generation must be a non-negative integer",
-                            }
-                        }
-                    } else if std.json.key_eq(fk, "deletionTimestamp") {
-                        let dk = p.peek_kind() catch { err => fail peek_err_bad("$.metadata.deletionTimestamp", err) }
-                        if dk is .Null {
-                            p.read_null() catch { err => fail peek_err_bad("$.metadata.deletionTimestamp", err) }
-                            out.has_deletion_timestamp = false
-                        } else if dk is .Str {
-                            let slice = p.read_str_raw() catch { err => fail peek_err_bad("$.metadata.deletionTimestamp", err) }
-                            out.has_deletion_timestamp = slice.len > 0
-                        } else {
-                            fail MetaParseError {
-                                path: "$.metadata.deletionTimestamp",
-                                message: "expected RFC 3339 string or null",
-                                hint: "metadata.deletionTimestamp must be a string or null",
-                            }
-                        }
-                    } else {
-                        p.skip_value() catch { err => fail peek_err_bad("$.metadata", err) }
-                    }
-                }
-            } else {
+            if s.peek(raw) == '{' {
+                peek_metadata(mut s, raw, mut out)?
+            } else if !is_null_at(raw, s.skip(raw)?) {
                 fail MetaParseError {
                     path: "$.metadata",
                     message: "expected JSON object or null",
@@ -204,19 +154,42 @@ pub fn peek_meta(raw: [u8]) -> MetaPeek fails { MetaParseError } {
                 }
             }
         } else {
-            p.skip_value() catch { err => fail peek_err_bad("$", err) }
+            let _ = s.skip(raw)?
         }
     }
-
-    if !p.at_end() {
-        fail MetaParseError {
-            path: "$",
-            message: "unexpected trailing data after JSON object",
-            hint: "provide a single valid Kubernetes JSON object",
-        }
-    }
-
+    s.finish(raw)?
     out
+}
+
+priv fn peek_metadata(mut s: JsonScan, raw: [u8], mut out: MetaPeek) fails { MetaParseError } {
+    s.enter_object(raw)?
+    while s.next_key(raw)? is .Some(key_span) {
+        let key = key_span.as_bytes(raw)
+        if std.json.key_eq(key, "name") {
+            out.name = read_opt_str_span(mut s, raw, "$.metadata.name")?
+        } else if std.json.key_eq(key, "namespace") {
+            out.ns = read_opt_str_span(mut s, raw, "$.metadata.namespace")?
+        } else if std.json.key_eq(key, "uid") {
+            out.uid = read_opt_str_span(mut s, raw, "$.metadata.uid")?
+        } else if std.json.key_eq(key, "resourceVersion") {
+            out.resource_version = read_opt_str_span(mut s, raw, "$.metadata.resourceVersion")?
+        } else if std.json.key_eq(key, "generation") {
+            let value = s.skip(raw)?
+            if !is_null_at(raw, value) {
+                out.generation = std.json.decode_bytes<u64>(value.as_bytes(raw)) catch {
+                    _ => fail MetaParseError {
+                        path: "$.metadata.generation",
+                        message: "expected non-negative integer or null",
+                        hint: "metadata.generation must be a non-negative integer",
+                    }
+                }
+            }
+        } else if std.json.key_eq(key, "deletionTimestamp") {
+            out.has_deletion_timestamp = !read_opt_str_span(mut s, raw, "$.metadata.deletionTimestamp")?.is_empty()
+        } else {
+            let _ = s.skip(raw)?
+        }
+    }
 }
 
 /// Owned summary of core Kubernetes routing metadata extracted from raw JSON bytes.

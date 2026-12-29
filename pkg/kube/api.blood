@@ -245,12 +245,19 @@ priv fn effective_ns<T: Resource>(ns: str) -> str {
     if Resource.is_namespaced<T>() { ns.clone() } else { "" }
 }
 
-priv fn decode_list<T: Resource + std.Json>(raw: RawList, options: ListOptions) -> marrow.core.ObjectList<T> fails { Error } {
-    let decoded = raw.decode<T>()?
-    if !options.owner_uid.is_empty() {
-        decoded.items.retain { item => Resource.meta(item).is_owned_by(options.owner_uid) }
+priv fn decode_list<T: Resource + std.Json>(
+    raw: RawList,
+    owner_uid: str,
+) -> marrow.core.ObjectList<T> fails { Error } {
+    if owner_uid.is_empty() { return raw.decode<T>()? }
+    let whole = try std.json.decode<marrow.core.ObjectList<T>>(raw.raw_json)
+    match move whole {
+        .Ok(decoded) => {
+            decoded.items.retain { item => Resource.meta(item).is_owned_by(owner_uid) }
+            move decoded
+        }
+        .Err(_) => decode_each<T>(raw, owner_uid)?
     }
-    decoded
 }
 
 /// Fetches a typed resource `T` by namespace and name via `Api`.
@@ -283,9 +290,13 @@ pub fn get_opt<T: Resource + std.Json>(ns: str, name: str) -> Option<T> needs { 
 ///
 /// `options.owner_uid` is applied here to the decoded items, so every `Api` layer gives the same
 /// answer whether or not it can narrow the list itself.
+///
+/// Fails when an object of the list does not decode, because it would seem to be missing. With
+/// `owner_uid` only objects of that owner matter, so prefer it: nobody else's broken object can then
+/// fail the call.
 pub fn list<T: Resource + std.Json>(ns: str, options: ListOptions) -> marrow.core.ObjectList<T> needs { Api } fails { Error } {
     let raw = Api.list(Resource.gvr<T>(), effective_ns<T>(ns), options)?
-    decode_list<T>(raw, options)?
+    decode_list<T>(raw, options.owner_uid)?
 }
 
 /// Creates a typed resource `T` in `ns` via `Api`.
@@ -451,7 +462,7 @@ pub fn read_get_opt<T: Resource + std.Json>(ns: str, name: str) -> Option<T> nee
 /// Lists typed resources `T` using only the narrow `ReadApi` capability.
 pub fn read_list<T: Resource + std.Json>(ns: str, options: ListOptions) -> marrow.core.ObjectList<T> needs { ReadApi } fails { Error } {
     let raw = ReadApi.list(Resource.gvr<T>(), effective_ns<T>(ns), options)?
-    decode_list<T>(raw, options)?
+    decode_list<T>(raw, options.owner_uid)?
 }
 
 /// Creates a typed resource `T` using only the narrow `WriteApi` capability.
