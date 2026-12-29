@@ -1,0 +1,11 @@
+Package {
+    name: "marrow_e2e_schemas"
+    entry: "marrow.e2e.schemas.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "marrow_core", caps: [] }
+        Dep { name: "marrow_schema", caps: [] }
+        Dep { name: "marrow_k8s", caps: [] }
+        Dep { name: "marrow_example_cronjob", caps: [] }
+    ]
+}

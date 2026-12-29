@@ -4,6 +4,7 @@
 !pkg/**/*.blood
 !cmd/**/*.blood
 !examples/**/*.blood
+!scripts/**/*.blood
 !pkg/kube_ffitls/c/*.c
 !pkg/kube_ffitls/c/*.h
 !pkg/webhook_tls/c/*.c
