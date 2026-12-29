@@ -52,7 +52,7 @@ What you get:
 - Health checks have their own plain HTTP port, 8081, which serves only `/healthz`. It keeps answering while the HTTPS port is full, and answers 503 when the TLS acceptor or the handlers have not moved for 10 s. The NetworkPolicy does not list it: the kubelet connects from the pod's own node, which Kubernetes always allows.
 - Handlers run one at a time on one thread, so a slow handler delays every other request. Keep them short and do not call other services from them.
 - When the request buffer is full, requests over 32 KiB wait, and after a second the oldest of them is closed. Requests over 1 MiB take turns, two at a time by default, and get 408 after waiting 10 s. Smaller reviews still get through.
-- With these defaults, attacks with unfinished and unread requests used at most about 190 MiB here, handlers included. Keep the 512 MiB limit for your own handlers, and raise it together with the buffer.
+- With these defaults, attacks with up to 1,200 clients that leave requests unfinished or answers unread, and reconnect when they are closed, used at most about 290 MiB here, handlers included. Keep the 512 MiB limit for your own handlers, and raise it together with the buffer.
 - Evicted connections, closed requests and failed handshakes are logged as counts, at most every 10 s. A certificate that nears its end without being renewed is logged every 6 hours.
 - The PEM private key is wiped after loading. OpenSSL keeps the parsed key in memory while it serves.
 - TLS ends inside the process, which relays to its own HTTP listener on `127.0.0.1`. Do not use `hostNetwork`, because every process on the node could then reach that listener. Containers in the same pod can reach it too.
