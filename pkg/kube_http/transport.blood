@@ -923,21 +923,32 @@ priv fn live_close_stream(
 ///
 /// Exposes zero `http.*` or `tls.*` types in its public signature (`AC-UPG-01`).
 ///
+/// Refreshes a bearer token from `config.token_file` the same way as `FfiTls`.
+///
 /// Note (`DEBT-004`): Blood `v0.0.26` `pkg/tls` is pre-alpha and unaudited; use `kubectl proxy`
 /// or Phase 6 `Transport.FfiTls` when audited production TLS is required.
 pub layer BloodHttp(
     config: marrow.kube.ClusterConfig,
-): marrow.kube.Transport needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+): marrow.kube.Transport needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
     let validated: () = validate_blood_http_config(config)?
+    let token: TokenSource = token_source_new(config)
+    defer token_source_close(move token)
     let streams: std.sync.Shared<std.sync.Mutex<LiveStreamTable>> = std.sync.Shared.new_mutex<LiveStreamTable>(live_stream_table_new())
     defer release_live_stream_table(move streams)
 
     fn request(req: marrow.kube.HttpRequest) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
-        live_execute_request(config, req)?
+        let sent = authorize(token, req)
+        let resp = live_execute_request(config, sent.req)?
+        if !should_retry_auth(token, sent, resp.status) { return resp }
+        live_execute_request(config, authorize(token, req).req)?
     }
 
     fn open_stream(req: marrow.kube.HttpRequest) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
-        live_open_stream(config, streams, req)?
+        let sent = authorize(token, req)
+        let opened = live_open_stream(config, streams, sent.req)?
+        if !should_retry_auth(token, sent, opened.status()) { return move opened }
+        live_close_stream(streams, opened.into_stream().into_raw_id())
+        live_open_stream(config, streams, authorize(token, req).req)?
     }
 
     fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
