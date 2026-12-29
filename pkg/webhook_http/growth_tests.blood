@@ -1,0 +1,101 @@
+namespace marrow.webhook.http
+
+// These compare the time for an input with the time for one four times as large. Linear work takes
+// about 4 times as long and quadratic work 16 times, on a fast or a slow machine alike.
+priv const MAX_GROWTH: u64 = 9u64
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct LabelledMeta {
+    pub labels: marrow.core.StringMap = marrow.core.StringMap.new(),
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct Labelled {
+    pub metadata: LabelledMeta,
+    pub extra: str = "defaulted",
+}
+
+priv fn best_of_three(run: |u64| -> bool, n: u64) -> u64 needs { std.sys.Clock } {
+    let best = std.u64.MAX
+    for _ in 0..3 {
+        let start = std.sys.Clock.now()
+        assert run(n)
+        let spent = std.sys.Clock.now() - start
+        if spent < best { best = spent }
+    }
+    best
+}
+
+priv fn assert_near_linear(run: |u64| -> bool, n: u64) needs { std.sys.Clock } {
+    let small = best_of_three(run, n)
+    let large = best_of_three(run, n * 4u64)
+    if large > small * MAX_GROWTH { dbg((small, large)) }
+    assert large <= small * MAX_GROWTH
+}
+
+/// `count` members in an order that is neither sorted nor reversed.
+priv fn labels(count: u64) -> str {
+    let parts: Vec<str> = Vec.with_capacity<str>(count)
+    for i in 0..count { parts.push("\"k${(i * 7_919u64) % count}-${i}\":\"v\"") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn review_of(object: str) -> str {
+    "{\"kind\":\"AdmissionReview\",\"request\":{\"uid\":\"u\",\"operation\":\"UPDATE\",\"object\":${object},\"oldObject\":${object}}}"
+}
+
+test "mutating and validating a review grows near-linearly with its keys" {
+    provide { std.sys.Host } {
+        assert_near_linear({ n =>
+            let review = review_of("{\"metadata\":{\"labels\":${labels(n)}}}")
+            let res = try marrow.webhook.handle_mutate<Labelled>(review) { obj, _op => obj.clone() }
+            res.is_ok()
+        }, 2_500u64)
+        let schema = marrow.schema.Schema.object()
+            .opt("data", marrow.schema.Schema.map_values(marrow.schema.Schema.string()))
+        assert_near_linear({ n =>
+            let review = review_of("{\"spec\":{\"data\":${labels(n)}}}")
+            let res = try marrow.webhook.handle_validate_with_schema(review, schema)
+            res.is_ok()
+        }, 2_500u64)
+    }
+}
+
+test "uniqueItems and long parent keys grow near-linearly" {
+    provide { std.sys.Host } {
+        let unique = marrow.schema.Schema.array(marrow.schema.Schema.any()).unique_items()
+        assert_near_linear({ n =>
+            let items: Vec<str> = []
+            for i in 0..n { items.push("{\"port\":${i}}") }
+            let res = try marrow.webhook.validate_against_schema(unique, "[${std.text.join(items, ",")}]", .None)
+            res.is_ok()
+        }, 1_500u64)
+        // Both the key and the number of its children grow, so copying the path per child is quadratic.
+        let nested = marrow.schema.Schema.map_values(marrow.schema.Schema.map_values(marrow.schema.Schema.string()))
+        assert_near_linear({ n =>
+            let doc = "{\"${"k".repeat(n * 40u64)}\":${labels(n)}}"
+            let findings = try marrow.webhook.validate_against_schema(nested, doc, .None)
+            let ops = try marrow.webhook.diff_json_patch(doc, doc)
+            findings.is_ok() && ops.is_ok()
+        }, 2_500u64)
+    }
+}
+
+priv fn allow_all(review: str) -> str fails { marrow.webhook.Error } {
+    marrow.webhook.handle_validate_raw(review) { _req => marrow.webhook.ValidationDecision.allow() }?
+}
+
+test "a review object with more than 10000 members is refused before it is decoded" {
+    assert allow_all(review_of("{\"data\":${labels(10_000u64)}}"))?.contains("\"allowed\":true")
+    let refused = try allow_all(review_of("{\"data\":${labels(10_001u64)}}"))
+    let .Err(err) = refused else { assert false; return }
+    assert std.text.show(err).contains("more than 10000 members")
+}
+
+test "a review with more than 150000 values is refused before it is decoded" {
+    let zeros: str = "0,".repeat(149_998u64)
+    assert allow_all(review_of("[${zeros}0]"))?.contains("\"allowed\":true")
+    let refused = try allow_all(review_of("[${zeros}0,0]"))
+    let .Err(err) = refused else { assert false; return }
+    assert std.text.show(err).contains("more than 150000 values")
+}

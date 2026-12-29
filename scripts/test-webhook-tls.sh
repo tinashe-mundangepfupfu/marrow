@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Test the HTTPS webhook server in Linux containers. Certificates are generated inside them.
-#   scripts/test-webhook-tls.sh [plain|asan|ubsan|tsan|image|all]   (default: all, about 15 minutes)
+#   scripts/test-webhook-tls.sh [plain|asan|ubsan|tsan|image|all]   (default: all, about 20 minutes)
 # plain, asan, ubsan, tsan  build the binary that way and run pkg/webhook_tls/c/test_webhook.py
-# image                     run /webhook from the release image as PID 1, unprivileged, and stop it
+# image                     run /webhook from the release image as PID 1, unprivileged, with 512 MiB,
+#                           attack its memory, and stop it
 set -euo pipefail
 cd "$(dirname "$0")/.."
 modes=("${1:-all}")
@@ -53,11 +54,13 @@ run_suite() {
     image="$tag-tools"
     if [ "$1" = tsan ]; then build_tsan_openssl; image="$tag-tsan"; fi
     docker run --rm --name "$name" -i -v "$PWD/pkg/webhook_tls/c/test_webhook.py:/test_webhook.py:ro" \
+        -v "$PWD/pkg/webhook_tls/c/key_update_flood.c:/key_update_flood.c:ro" \
         "$image" bash -euo pipefail -s "$1" <<'EOF'
 mode=$1
 # The source has to stay free of warnings under stricter flags than the package manifest allows.
 clang -std=c11 -O2 -D_FORTIFY_SOURCE=2 -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion -Werror \
     -c pkg/webhook_tls/c/marrow_whtls.c -o /dev/null
+clang -Wall -Wextra -Werror -O2 /key_update_flood.c -lssl -lcrypto -o /key_update_flood
 flags=()
 [ "$mode" = plain ] || flags=("--$mode" --symbols)
 # Blood renames files inside its cache, which overlayfs refuses across image layers.
@@ -89,16 +92,21 @@ openssl req -x509 -newkey rsa:2048 -noenc -keyout /out/tls.key -out /out/tls.crt
     -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null
 chmod 644 /out/tls.key
 EOF
-    docker run -d --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    docker run -d --name "$name" --memory 512m --memory-swap 512m --read-only --cap-drop ALL --security-opt no-new-privileges \
         -v "$certs:/tls:ro" --entrypoint /webhook "$tag-release" >/dev/null
     # curl lives in the build image, so probe from there through the shared network namespace.
     docker run --rm --network "container:$name" -v "$certs:/tls:ro" "$tag-tools" \
         curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --cacert /tls/tls.crt https://localhost:9443/healthz
+    docker run --rm --network "container:$name" -v "$certs:/tls:ro" \
+        -v "$PWD/pkg/webhook_tls/c/test_webhook.py:/test_webhook.py:ro" "$tag-tools" \
+        python3 -I /test_webhook.py --attack 9443 /tls/tls.crt
+    [ "$(docker inspect "$name" --format '{{.State.Running}} {{.State.OOMKilled}}')" = "true false" ] ||
+        { docker logs "$name" >&2; echo "image: killed by the memory attack" >&2; exit 1; }
     docker kill --signal TERM "$name" >/dev/null
     code=$(perl -e 'alarm 7; exec @ARGV' docker wait "$name") || { echo "image: still running 7 s after SIGTERM" >&2; exit 1; }
     [ "$code" = 0 ] || { docker logs "$name" >&2; echo "image: exit code $code" >&2; exit 1; }
     docker rm "$name" >/dev/null
-    echo "image: serves as PID 1 and user 65532, exits 0 on SIGTERM"
+    echo "image: serves as PID 1 and user 65532 within 512 MiB, exits 0 on SIGTERM"
 }
 
 for mode in "${modes[@]}"; do

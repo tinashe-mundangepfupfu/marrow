@@ -1,9 +1,11 @@
 namespace marrow.webhook.tls
 
 priv const MAX_CONNECTIONS: u32 = 512u32
+/// Room reserved for one request of the largest size: its body plus headers and framing. The
+/// configuration check in `marrow.webhook.http` asks for the same headroom.
+priv const HEADROOM_BYTES: u64 = 1_048_576u64
 priv const HANDSHAKE_MS: i64 = 10_000
 priv const FIRST_BYTE_MS: i64 = 10_000
-priv const IDLE_MS: i64 = 90_000
 /// How long connections may take to deliver their last bytes once the HTTP side has finished.
 priv const FLUSH_MS: i64 = 1_000
 
@@ -21,6 +23,20 @@ priv const SUBJECT_BIND: u32 = 4u32
 
 priv const REPORT_BYTES: u64 = 256u64
 
+/// Indexes into the totals of the C adapter; kept in step with `enum count` in marrow_whtls.c.
+priv const COUNTS: u64 = 6u64
+priv const COUNT_EVICTED_IDLE: u64 = 0u64
+priv const COUNT_REFUSED: u64 = 1u64
+priv const COUNT_EVICTED_BUDGET: u64 = 2u64
+priv const COUNT_TIMED_OUT: u64 = 3u64
+priv const COUNT_HANDSHAKE: u64 = 4u64
+priv const COUNT_ABUSE: u64 = 5u64
+
+/// Clients decide how often connections fail, so those are summed up at most this often.
+priv const REPORT_INTERVAL_NS: u64 = 10_000_000_000u64
+priv const EXPIRY_REMINDER_NS: u64 = 21_600_000_000_000u64
+priv const SECONDS_PER_DAY: i64 = 86_400
+
 /// The C adapter. Its rules are at the top of c/marrow_whtls.c; `OpenSslServer` upholds them.
 priv shareable extern service Native {
     fn start(
@@ -30,9 +46,10 @@ priv shareable extern service Native {
         cert: [u8],
         mut key: [u8],
         max_connections: u32,
+        budget_bytes: u64,
+        large_bytes: u64,
         handshake_ms: i64,
         first_byte_ms: i64,
-        idle_ms: i64,
         mut subject: u32,
         mut text: [u8],
     ) -> u64 = "marrow_whtls_start";
@@ -44,6 +61,8 @@ priv shareable extern service Native {
         mut subject: u32,
         mut text: [u8],
     ) -> u32 = "marrow_whtls_reload";
+    fn counts(handle: u64, mut counts: [u64], mut text: [u8]) = "marrow_whtls_counts";
+    fn expiry(handle: u64, mut remaining: i64, mut lifetime: i64) = "marrow_whtls_expiry";
     fn stop_accept(handle: u64) = "marrow_whtls_stop_accept";
     fn free(handle: u64, grace_ms: i64) = "marrow_whtls_free";
 }
@@ -84,8 +103,6 @@ priv fn native_error(subject: u32, detail: str, at: Endpoint) -> marrow.webhook.
 /// What the rotation watcher remembers between two looks at the files.
 priv struct Rotation {
     reloader: marrow.webhook.http.CertReloader,
-    /// `reloader` generation in service.
-    active: u64,
     /// Last problem logged, so a broken pair is reported once and not every 10 s.
     reported: str,
 }
@@ -103,39 +120,114 @@ priv fn warn_once(mut r: Rotation, problem: str) needs { std.Log } {
 /// change to the files, for example when its validity period begins.
 priv fn look_once(
     mut r: Rotation,
-    apply: |marrow.webhook.http.CertBundle| -> Option<str>,
+    apply: |mut marrow.webhook.http.CertBundle| -> Option<str>,
 ) needs { std.sys.Fs, std.Log } {
-    if (try r.reloader.reload_if_changed()) is .Err(err) {
-        warn_once(mut r, std.text.show(err))
-        return
-    }
-    let generation = r.reloader.generation()
-    if generation == r.active {
-        r.reported = ""
-        return
-    }
-    match apply(r.reloader.current()) {
-        .Some(problem) => warn_once(mut r, "${problem} (change ${generation})")
-        .None => {
-            r.active = generation
-            r.reported = ""
-            std.Log.info("webhook certificate reloaded")
+    match try r.reloader.next() {
+        .Err(err) => warn_once(mut r, std.text.show(err))
+        .Ok(.None) => r.reported = ""
+        .Ok(.Some(bundle)) => {
+            let generation = bundle.generation
+            let refused = apply(mut bundle)
+            bundle.wipe()
+            if refused is .Some(problem) {
+                warn_once(mut r, "${problem} (change ${generation})")
+            } else {
+                r.reloader.accept(generation)
+                r.reported = ""
+                std.Log.info("webhook certificate reloaded")
+            }
         }
     }
 }
 
 priv fn reload_native(
     handle: u64,
-    bundle: marrow.webhook.http.CertBundle,
+    mut bundle: marrow.webhook.http.CertBundle,
     at: Endpoint,
 ) -> Option<str> needs { Native } {
-    let key = std.slice.to_vec(std.bytes.of_str(bundle.key_pem))
     let subject = 0u32
     let text = Vec.filled<u8>(REPORT_BYTES, 0u8)
-    if Native.reload(handle, std.bytes.of_str(bundle.cert_pem), mut key, mut subject, mut text) == 1u32 {
-        return .None
-    }
+    let done = Native.reload(
+        handle, std.bytes.of_str(bundle.cert_pem), mut bundle.key_pem, mut subject, mut text,
+    )
+    if done == 1u32 { return .None }
     .Some(std.text.show(native_error(subject, report_text(move text), at)))
+}
+
+/// Logs what changed in the connection totals since `before`. The only text is OpenSSL's reason and
+/// the peer's address, so a client cannot write into the log.
+priv fn report_counts(before: Vec<u64>, now: Vec<u64>, last_failure: str) needs { std.Log } {
+    let messages = [
+        (COUNT_EVICTED_IDLE, "webhook server full, oldest inactive connections closed"),
+        (COUNT_REFUSED, "webhook server full, new connections refused"),
+        (COUNT_EVICTED_BUDGET, "webhook request buffer exhausted, oldest requests closed"),
+        (COUNT_TIMED_OUT, "webhook requests not completed in time"),
+        (COUNT_ABUSE, "webhook connections closed for too many TLS control messages"),
+    ]
+    for i in 0..messages.len {
+        let (which, message) = messages[i]
+        if now[which] > before[which] {
+            std.Log.warn(message, [std.log.Field.Uint("count", now[which] - before[which])])
+        }
+    }
+    if now[COUNT_HANDSHAKE] > before[COUNT_HANDSHAKE] {
+        std.Log.warn("webhook TLS handshakes failed", [
+            std.log.Field.Uint("count", now[COUNT_HANDSHAKE] - before[COUNT_HANDSHAKE]),
+            std.log.Field.Str("last", last_failure),
+        ])
+    }
+}
+
+/// Whether to warn about a certificate with `remaining` of `lifetime` seconds left: in the last
+/// tenth of its life, but no more than 7 days ahead. Issuers renew well before that.
+priv fn expires_soon(remaining: i64, lifetime: i64) -> bool {
+    let tenth = lifetime / 10
+    let ahead = if tenth < 7 * SECONDS_PER_DAY { tenth } else { 7 * SECONDS_PER_DAY }
+    remaining <= ahead
+}
+
+/// What the watcher task has already logged about the running server.
+priv struct Health {
+    counts: Vec<u64>,
+    next_report: u64,
+    /// `0` for a healthy certificate, `1` once it expires soon and `2` once it has expired.
+    expiry_level: u8,
+    next_reminder: u64,
+}
+
+priv fn warn_about_expiry(mut h: Health, remaining: i64, lifetime: i64, now: u64) needs { std.Log } {
+    let level: u8 = if remaining <= 0 { 2u8 } else if expires_soon(remaining, lifetime) { 1u8 } else { 0u8 }
+    if level == 0u8 || (level == h.expiry_level && now < h.next_reminder) {
+        h.expiry_level = level
+        return
+    }
+    h.expiry_level = level
+    h.next_reminder = now + EXPIRY_REMINDER_NS
+    if level == 2u8 {
+        std.Log.error("webhook certificate has expired, clients refuse it", [
+            std.log.Field.Int("expired_seconds_ago", -remaining),
+        ])
+    } else {
+        std.Log.warn("webhook certificate expires soon and has not been renewed", [
+            std.log.Field.Int("seconds_left", remaining),
+        ])
+    }
+}
+
+priv fn report_health(mut h: Health, handle: u64, now: u64) needs { Native, std.Log } {
+    let remaining: i64 = 0
+    let lifetime: i64 = 0
+    Native.expiry(handle, mut remaining, mut lifetime)
+    warn_about_expiry(mut h, remaining, lifetime, now)
+    if now < h.next_report { return }
+    let counts = Vec.filled<u64>(COUNTS, 0u64)
+    let text = Vec.filled<u8>(REPORT_BYTES, 0u8)
+    Native.counts(handle, mut counts, mut text)
+    if counts != h.counts {
+        report_counts(h.counts, counts, report_text(move text))
+        h.counts = move counts
+        h.next_report = now + REPORT_INTERVAL_NS
+    }
 }
 
 priv layer OpenSslServer: Server needs {
@@ -154,7 +246,7 @@ priv layer OpenSslServer: Server needs {
                 "set the tls.crt and tls.key paths with ServerConfig.with_tls_files",
             )
         }
-        let reloader = marrow.webhook.http.CertReloader.load(cert_path, key_path)?
+        let reloader = marrow.webhook.http.CertReloader.new(cert_path, key_path)
         let at = Endpoint { cert_path: move cert_path, key_path: move key_path, bind_addr: config.bind_addr.clone() }
 
         // The HTTP side of the relay. Closed after Native.free (defers run in reverse), so no other
@@ -170,16 +262,20 @@ priv layer OpenSslServer: Server needs {
             err => fail marrow.webhook.Error.io("loopback listener", err.kind.message())
         }
 
-        let first = reloader.current()
-        let key = std.slice.to_vec(std.bytes.of_str(first.key_pem))
+        let .Some(first) = reloader.next()? else {
+            fail marrow.webhook.Error.invalid_config("tls", "no certificate was read", "check the files")
+        }
         let subject = 0u32
         let text = Vec.filled<u8>(REPORT_BYTES, 0u8)
         let handle = Native.start(
             ip, port.to_u32(), upstream_port.to_u32(),
-            std.bytes.of_str(first.cert_pem), mut key,
-            MAX_CONNECTIONS, HANDSHAKE_MS, FIRST_BYTE_MS, IDLE_MS,
+            std.bytes.of_str(first.cert_pem), mut first.key_pem,
+            MAX_CONNECTIONS, config.max_buffered_bytes, config.max_body_bytes + HEADROOM_BYTES,
+            HANDSHAKE_MS, FIRST_BYTE_MS,
             mut subject, mut text,
         )
+        first.wipe()
+        reloader.accept(first.generation)
         let note = report_text(move text)
         if handle == 0u64 {
             fail native_error(subject, note, at)
@@ -197,13 +293,20 @@ priv layer OpenSslServer: Server needs {
         let finished = std.sync.Atomic.new<bool>(false)
         let served = scope {
             let watcher = fork {
-                let rotation = Rotation { active: reloader.generation(), reloader: reloader.clone(), reported: "" }
+                let rotation = Rotation { reloader: reloader.clone(), reported: "" }
+                let health = Health {
+                    counts: Vec.filled<u64>(COUNTS, 0u64),
+                    next_report: 0u64,
+                    expiry_level: 0u8,
+                    next_reminder: 0u64,
+                }
                 let next_look = std.sys.Clock.now() + RELOAD_INTERVAL_NS
                 while !finished.load(std.sync.Ordering.SeqCst)
                     && !std.tasks.scope_cancelled()
                     && !cancel.wait_timeout(WATCH_STEP_NS) {
+                    report_health(mut health, handle, std.sys.Clock.now())
                     if std.sys.Clock.now() < next_look { continue }
-                    look_once(mut rotation) { bundle => reload_native(handle, bundle, at) }
+                    look_once(mut rotation) { mut bundle => reload_native(handle, mut bundle, at) }
                     next_look = std.sys.Clock.now() + RELOAD_INTERVAL_NS
                 }
                 Native.stop_accept(handle)

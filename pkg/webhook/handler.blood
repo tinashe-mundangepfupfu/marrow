@@ -66,6 +66,8 @@ priv fn require_admission_request(raw_json: str) -> AdmissionRequest fails { Err
     let .Some(req) = review.request else {
         fail Error.invalid_review("AdmissionReview is missing 'request'")
     }
+    if req.object_json is .Some(raw) { check_json_shape(raw, "request.object")? }
+    if req.old_object_json is .Some(raw) { check_json_shape(raw, "request.oldObject")? }
     req
 }
 
@@ -145,7 +147,7 @@ pub fn handle_validate_with_schema(
     }
 
     let root = parse_json_node(obj_raw, "request.object")?
-    let .Some(spec_node) = extract_object_field_node(root, "spec") else {
+    let .Some(spec_node) = object_field(root, "spec") else {
         let resp = AdmissionResponse.deny(
             uid,
             422u16,
@@ -155,22 +157,15 @@ pub fn handle_validate_with_schema(
         return encode_admission_review(AdmissionReview.for_response(move resp))
     }
 
-    let old_spec_node: Option<JsonNode> = if req.old_object_json is .Some(old_raw) {
-        let old_root = parse_json_node(old_raw, "request.oldObject")?
-        extract_object_field_node(old_root, "spec")
+    let old_root: Option<JsonNode> = if req.old_object_json is .Some(old_raw) {
+        .Some(parse_json_node(old_raw, "request.oldObject")?)
     } else {
         .None
     }
+    let old_view: Option<view JsonNode> = if old_root is .Some(o) { .Some(o) } else { .None }
 
     let findings: Vec<ValidationFinding> = []
-    validate_node_against_schema(
-        schema,
-        spec_node,
-        old_spec_node,
-        "$.spec",
-        0,
-        mut findings,
-    )?
+    validate_at(schema, spec_node, old_member(old_view, "spec"), "$.spec", mut findings)?
 
     let resp = if findings.is_empty() {
         AdmissionResponse.allow(uid)
@@ -223,6 +218,7 @@ pub fn handle_convert(
     let desired = req.desired_api_version.clone()
     let converted: Vec<str> = Vec.with_capacity<str>(req.objects_json.len())
     for i in 0..req.objects_json.len() {
+        check_json_shape(req.objects_json[i], "request.objects[${i}]")?
         let out_obj = convert(req.objects_json[i], desired)?
         // Ensure each converted object is valid JSON before emitting the response.
         let _ = parse_json_node(out_obj, "response.convertedObjects[${i}]")?
@@ -251,6 +247,7 @@ pub fn handle_convert_result(
     let desired = req.desired_api_version.clone()
     let converted: Vec<str> = Vec.with_capacity<str>(req.objects_json.len())
     for i in 0..req.objects_json.len() {
+        check_json_shape(req.objects_json[i], "request.objects[${i}]")?
         match convert(req.objects_json[i], desired) {
             .Ok(out_obj) => {
                 let _ = parse_json_node(out_obj, "response.convertedObjects[${i}]")?

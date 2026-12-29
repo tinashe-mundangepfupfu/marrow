@@ -1,6 +1,16 @@
 namespace marrow.webhook
 
 priv const MAX_JSON_DEPTH: u64 = 64
+/// Most members one JSON object in a review may have. Typed decoding puts labels and annotations in
+/// a hash map with a published seed, so a caller can choose keys that all collide; this bounds what
+/// that costs. Kubernetes objects stay far below it.
+priv const MAX_OBJECT_MEMBERS: u64 = 10_000
+/// Most values one JSON document in a review may have. A value takes a few bytes as text and up to
+/// about 350 in memory, so 16 MiB of tiny objects would otherwise need more than 700 MB.
+priv const MAX_JSON_VALUES: u64 = 150_000
+/// Largest patch, counted over paths and values. Every operation repeats its whole path, so many
+/// changes below one long key would otherwise grow quadratically. etcd stores about 1.5 MiB.
+priv const MAX_PATCH_BYTES: u64 = 8_388_608
 
 /// RFC 6902 JSON Patch operation discriminator emitted by Marrow mutating webhooks.
 @derive(std.Eq, std.Show, Copy)
@@ -105,9 +115,20 @@ pub fn unescape_pointer_segment(segment: str) -> str fails { Error } {
     }
 }
 
-priv fn append_pointer(base: str, segment: str) -> str {
-    let esc = escape_pointer_segment(segment)
-    "${base}/${esc}"
+/// Appends `/segment` in RFC 6901 form to `path`, a buffer shared by the whole walk: building each
+/// child path from its parent would copy a long parent key once per child.
+priv fn push_pointer(mut path: std.bytes.Bytes, segment: str) {
+    path.push_byte('/')
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if b == '~' {
+            path.push_str("~0")
+        } else if b == '/' {
+            path.push_str("~1")
+        } else {
+            path.push_byte(b)
+        }
+    }
 }
 
 priv const BASE64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -117,45 +138,31 @@ pub fn encode_base64_bytes(data: [u8]) -> str {
     if data.len == 0 {
         return ""
     }
-    let out: str = ""
+    let table = std.bytes.of_str(BASE64_TABLE)
+    let out = std.bytes.Bytes.with_capacity((data.len + 2) / 3 * 4)
     let i: u64 = 0
     while i + 3 <= data.len {
-        let b0 = data[i].to_u64()
-        let b1 = data[i + 1].to_u64()
-        let b2 = data[i + 2].to_u64()
-        let n = (b0 << 16) | (b1 << 8) | b2
-        let i0 = (n >> 18) & 63
-        let i1 = (n >> 12) & 63
-        let i2 = (n >> 6) & 63
-        let i3 = n & 63
-        out.push(BASE64_TABLE[i0..(i0 + 1)])
-        out.push(BASE64_TABLE[i1..(i1 + 1)])
-        out.push(BASE64_TABLE[i2..(i2 + 1)])
-        out.push(BASE64_TABLE[i3..(i3 + 1)])
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8) | data[i + 2].to_u64()
+        out.push_byte(table[(n >> 18) & 63])
+        out.push_byte(table[(n >> 12) & 63])
+        out.push_byte(table[(n >> 6) & 63])
+        out.push_byte(table[n & 63])
         i += 3
     }
     let rem = data.len - i
     if rem == 1 {
-        let b0 = data[i].to_u64()
-        let n = b0 << 16
-        let i0 = (n >> 18) & 63
-        let i1 = (n >> 12) & 63
-        out.push(BASE64_TABLE[i0..(i0 + 1)])
-        out.push(BASE64_TABLE[i1..(i1 + 1)])
-        out.push("==")
+        let n = data[i].to_u64() << 16
+        out.push_byte(table[(n >> 18) & 63])
+        out.push_byte(table[(n >> 12) & 63])
+        out.push_str("==")
     } else if rem == 2 {
-        let b0 = data[i].to_u64()
-        let b1 = data[i + 1].to_u64()
-        let n = (b0 << 16) | (b1 << 8)
-        let i0 = (n >> 18) & 63
-        let i1 = (n >> 12) & 63
-        let i2 = (n >> 6) & 63
-        out.push(BASE64_TABLE[i0..(i0 + 1)])
-        out.push(BASE64_TABLE[i1..(i1 + 1)])
-        out.push(BASE64_TABLE[i2..(i2 + 1)])
-        out.push("=")
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8)
+        out.push_byte(table[(n >> 18) & 63])
+        out.push_byte(table[(n >> 12) & 63])
+        out.push_byte(table[(n >> 6) & 63])
+        out.push_str("=")
     }
-    out
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Encodes UTF-8 string `input` using standard RFC 4648 base64 with `=` padding.
@@ -251,95 +258,148 @@ priv enum JsonNode {
     Num { raw: str },
     Str { val: str },
     Arr { items: Vec<JsonNode> },
+    /// Sorted by key without duplicates, so lookups are binary searches and two objects compare in
+    /// one pass. Built only by `sorted_entries`.
     Obj { entries: Vec<JsonEntry> },
 }
 
+priv fn compare_keys(a: str, b: str) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Sorts `entries` by key. Of members with the same key the last one wins, as in other JSON readers.
+priv fn sorted_entries(move entries: Vec<JsonEntry>) -> Vec<JsonEntry> {
+    let strictly_sorted = for i in 1..entries.len() {
+        if !(entries[i - 1].key < entries[i].key) { break false }
+    } else {
+        true
+    }
+    if strictly_sorted { return entries }
+    // Stable, so the last of several equal keys is still the last one of its run.
+    entries.sort_by { a, b => compare_keys(a.key, b.key) }
+    let kept: u64 = 0
+    for i in 1..entries.len() {
+        if entries[i].key != entries[kept].key { kept += 1 }
+        if i != kept { entries.swap(kept, i) }
+    }
+    entries.truncate(kept + 1)
+    entries
+}
+
 priv fn parse_json_node(raw: str, context: str) -> JsonNode fails { Error } {
-    if raw.trim().is_empty() {
-        fail Error.decode(context, "JSON input is empty")
-    }
-    let c = std.json.Cursor.new(raw)
-    let node = parse_cursor_node(c, context, 0)?
-    let end_probe = c
-    end_probe.skip_value() catch {
-        err => fail Error.decode(context, err.format())
-    }
-    if !end_probe.at_end() {
+    let p = std.json.Pull.new(std.bytes.of_str(raw))
+    let scratch = std.bytes.Bytes.new()
+    let node = pull_node(mut p, mut scratch, context, 0)?
+    if !p.at_end() {
         fail Error.decode(context, "unexpected trailing characters after JSON value")
     }
     node
 }
 
-priv fn parse_cursor_node(c: std.json.Cursor, context: str, depth: u64) -> JsonNode fails { Error } {
+/// Reads one value in a single pass. A cursor would scan every value again at each nesting level.
+priv fn pull_node(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    context: str,
+    depth: u64,
+) -> JsonNode fails { Error } {
     if depth > MAX_JSON_DEPTH {
         fail Error.decode(context, "JSON nesting exceeds maximum depth (${MAX_JSON_DEPTH})")
     }
-    let kind = c.kind() catch {
-        err => fail Error.decode(context, err.format())
-    }
+    let kind = p.peek_kind() catch { err => fail Error.decode(context, err.format()) }
     match kind {
-        .Null => .Null
+        .Null => {
+            p.read_null() catch { err => fail Error.decode(context, err.format()) }
+            .Null
+        }
         .Bool => {
-            let b = c.as_bool() catch {
-                err => fail Error.decode(context, err.format())
-            }
+            let b = p.read_bool() catch { err => fail Error.decode(context, err.format()) }
             .Bool { val: b }
         }
         .Number => {
-            let raw_bytes = c.raw() catch {
-                err => fail Error.decode(context, err.format())
-            }
-            let raw_str = std.text.from_utf8_slice(raw_bytes) catch {
-                std.Malformed { .. } => fail Error.decode(context, "JSON number is not valid UTF-8")
-            }
-            .Num { raw: move raw_str }
+            let raw = p.read_raw() catch { err => fail Error.decode(context, err.format()) }
+            .Num { raw: std.text.from_utf8_lossy(raw) }
         }
         .Str => {
-            let s = c.as_str() catch {
-                err => fail Error.decode(context, err.format())
-            }
+            let s = p.read_str() catch { err => fail Error.decode(context, err.format()) }
             .Str { val: move s }
         }
         .Array => {
+            p.enter_array() catch { err => fail Error.decode(context, err.format()) }
             let items: Vec<JsonNode> = []
-            let iter = c
             while true {
-                let elem_opt = iter.next_elem() catch {
-                    err => fail Error.decode(context, err.format())
-                }
-                let .Some(elem) = elem_opt else { break }
-                items.push(parse_cursor_node(elem, context, depth + 1)?)
+                let more = p.next_elem_kind() catch { err => fail Error.decode(context, err.format()) }
+                if more is .None { break }
+                items.push(pull_node(mut p, mut scratch, context, depth + 1)?)
             }
             .Arr { items: move items }
         }
         .Object => {
+            p.enter_object() catch { err => fail Error.decode(context, err.format()) }
             let entries: Vec<JsonEntry> = []
-            let iter = c
             while true {
-                let field_opt = iter.next_field() catch {
+                let key_opt = p.next_field_key_bytes(mut scratch) catch {
                     err => fail Error.decode(context, err.format())
                 }
-                let .Some(f) = field_opt else { break }
-                let key = f.key_str() catch {
-                    err => fail Error.decode(context, err.format())
+                let .Some(key_bytes) = key_opt else { break }
+                let key = std.text.from_utf8_slice(key_bytes) catch {
+                    std.Malformed { .. } => fail Error.decode(context, "JSON key is not valid UTF-8")
                 }
-                let val = parse_cursor_node(f.value, context, depth + 1)?
-                // Last-key-wins semantics if duplicate keys appear in an input JSON object.
-                let found_idx: Option<u64> = .None
-                for j in 0..entries.len() {
-                    if entries[j].key == key {
-                        found_idx = .Some(j)
-                        break
-                    }
+                if entries.len() >= MAX_OBJECT_MEMBERS {
+                    fail Error.decode(context, "a JSON object has more than ${MAX_OBJECT_MEMBERS} members")
                 }
-                if found_idx is .Some(idx) {
-                    entries[idx].val = move val
-                } else {
-                    entries.push(JsonEntry { key: move key, val: move val })
-                }
+                let val = pull_node(mut p, mut scratch, context, depth + 1)?
+                entries.push(JsonEntry { key: move key, val: move val })
             }
-            .Obj { entries: move entries }
+            .Obj { entries: sorted_entries(move entries) }
         }
+    }
+}
+
+/// Fails when `raw` is nested too deeply, has too many values or an object with too many members. Runs before typed
+/// decoding, which has no such limits of its own, and allocates nothing.
+priv fn check_json_shape(raw: str, context: str) fails { Error } {
+    let p = std.json.Pull.new(std.bytes.of_str(raw))
+    let values: u64 = 0
+    skim_value(mut p, context, 0, mut values)?
+}
+
+priv fn skim_value(mut p: std.json.Pull, context: str, depth: u64, mut values: u64) fails { Error } {
+    values += 1
+    if values > MAX_JSON_VALUES {
+        fail Error.decode(context, "the JSON document has more than ${MAX_JSON_VALUES} values")
+    }
+    if depth > MAX_JSON_DEPTH {
+        fail Error.decode(context, "JSON nesting exceeds maximum depth (${MAX_JSON_DEPTH})")
+    }
+    let kind = p.peek_kind() catch { err => fail Error.decode(context, err.format()) }
+    if kind is .Array {
+        p.enter_array() catch { err => fail Error.decode(context, err.format()) }
+        while true {
+            let more = p.next_elem_kind() catch { err => fail Error.decode(context, err.format()) }
+            if more is .None { return }
+            skim_value(mut p, context, depth + 1, mut values)?
+        }
+    } else if kind is .Object {
+        p.enter_object() catch { err => fail Error.decode(context, err.format()) }
+        let members: u64 = 0
+        while true {
+            let key = p.next_field_key() catch { err => fail Error.decode(context, err.format()) }
+            if key is .None { return }
+            members += 1
+            if members > MAX_OBJECT_MEMBERS {
+                fail Error.decode(context, "a JSON object has more than ${MAX_OBJECT_MEMBERS} members")
+            }
+            skim_value(mut p, context, depth + 1, mut values)?
+        }
+    } else {
+        p.skip_value() catch { err => fail Error.decode(context, err.format()) }
     }
 }
 
@@ -359,24 +419,10 @@ priv fn write_json_node(mut w: std.json.Writer, node: JsonNode) {
             w.end_array()
         }
         .Obj { entries } => {
-            let order: Vec<u64> = Vec.with_capacity<u64>(entries.len())
-            for i in 0..entries.len() {
-                order.push(i)
-            }
-            order.sort_by { a, b =>
-                if entries[a].key < entries[b].key {
-                    .Less
-                } else if entries[a].key > entries[b].key {
-                    .Greater
-                } else {
-                    .Equal
-                }
-            }
             w.begin_object()
-            for i in 0..order.len() {
-                let entry = entries[order[i]]
-                w.key(entry.key)
-                write_json_node(mut w, entry.val)
+            for i in 0..entries.len() {
+                w.key(entries[i].key)
+                write_json_node(mut w, entries[i].val)
             }
             w.end_object()
         }
@@ -406,13 +452,20 @@ priv fn numbers_semantically_equal(a: str, b: str) -> bool {
     false
 }
 
-priv fn obj_find_index(entries: [JsonEntry], key: str) -> Option<u64> {
-    for i in 0..entries.len {
-        if entries[i].key == key {
-            return .Some(i)
-        }
+/// First position in `entries` whose key is not less than `key`.
+priv fn lower_bound(entries: [JsonEntry], key: str) -> u64 {
+    let lo: u64 = 0
+    let hi = entries.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if entries[mid].key < key { lo = mid + 1 } else { hi = mid }
     }
-    .None
+    lo
+}
+
+priv fn obj_find_index(entries: [JsonEntry], key: str) -> Option<u64> {
+    let at = lower_bound(entries, key)
+    if at < entries.len && entries[at].key == key { .Some(at) } else { .None }
 }
 
 priv fn json_nodes_equal(a: JsonNode, b: JsonNode) -> bool {
@@ -445,8 +498,7 @@ priv fn json_nodes_equal(a: JsonNode, b: JsonNode) -> bool {
                 return false
             }
             for i in 0..ea.len() {
-                let .Some(j) = obj_find_index(eb, ea[i].key) else { return false }
-                if !json_nodes_equal(ea[i].val, eb[j].val) {
+                if ea[i].key != eb[i].key || !json_nodes_equal(ea[i].val, eb[i].val) {
                     return false
                 }
             }
@@ -463,86 +515,108 @@ pub fn json_semantically_equal(a_json: str, b_json: str) -> bool fails { Error }
     json_nodes_equal(na, nb)
 }
 
-priv fn sorted_object_keys(entries: [JsonEntry]) -> Vec<str> {
-    let keys: Vec<str> = Vec.with_capacity<str>(entries.len)
-    for i in 0..entries.len {
-        keys.push(entries[i].key.clone())
-    }
-    keys.sort()
-    keys
+/// Patch under construction and its size so far.
+priv struct PatchBuilder {
+    ops: Vec<JsonPatchOp>,
+    bytes: u64,
 }
 
-priv fn diff_nodes(old_n: JsonNode, new_n: JsonNode, path: str, mut ops: Vec<JsonPatchOp>) {
-    if json_nodes_equal(old_n, new_n) {
-        return
+priv fn push_op(
+    mut b: PatchBuilder,
+    op: PatchOpKind,
+    path: std.bytes.Bytes,
+    move value_json: Option<str>,
+) fails { Error } {
+    let value_len = if value_json is .Some(v) { v.len() } else { 0 }
+    b.bytes += path.len() + value_len
+    if b.bytes > MAX_PATCH_BYTES {
+        fail Error.patch_failed("the patch is larger than ${MAX_PATCH_BYTES} bytes")
     }
-    match old_n {
-        .Obj { entries: old_entries } => {
-            if new_n is .Obj { entries: new_entries } {
-                let old_keys = sorted_object_keys(old_entries)
-                let new_keys = sorted_object_keys(new_entries)
+    b.ops.push(JsonPatchOp {
+        op: op,
+        path: std.text.from_utf8_lossy(path.view_of()),
+        value_json: move value_json,
+    })
+}
 
-                // 1. Removals in deterministic sorted key order
-                for i in 0..old_keys.len() {
-                    let k = old_keys[i]
-                    if obj_find_index(new_entries, k).is_none() {
-                        ops.push(JsonPatchOp.remove(append_pointer(path, k)))
-                    }
+/// Appends the operations that turn `old_n` into `new_n`, none when they are equal. Visits every
+/// pair of nodes once; asking for equality first would compare each subtree again per level.
+priv fn diff_nodes(
+    old_n: JsonNode,
+    new_n: JsonNode,
+    mut path: std.bytes.Bytes,
+    mut b: PatchBuilder,
+) fails { Error } {
+    let base = path.len()
+    if old_n is .Obj { entries: old_entries } {
+        if new_n is .Obj { entries: new_entries } {
+            // 1. Removals in deterministic sorted key order
+            let j: u64 = 0
+            for i in 0..old_entries.len() {
+                while j < new_entries.len() && new_entries[j].key < old_entries[i].key { j += 1 }
+                if j == new_entries.len() || new_entries[j].key != old_entries[i].key {
+                    push_pointer(mut path, old_entries[i].key)
+                    push_op(mut b, .Remove, path, .None)?
+                    path.truncate(base)
                 }
-                // 2. Additions and recursive updates in deterministic sorted key order
-                for i in 0..new_keys.len() {
-                    let k = new_keys[i]
-                    let .Some(new_idx) = obj_find_index(new_entries, k) else { continue }
-                    let child_path = append_pointer(path, k)
-                    if obj_find_index(old_entries, k) is .Some(old_idx) {
-                        diff_nodes(old_entries[old_idx].val, new_entries[new_idx].val, child_path, mut ops)
-                    } else {
-                        ops.push(JsonPatchOp.add(child_path, encode_json_node(new_entries[new_idx].val)))
-                    }
-                }
-                return
             }
-        }
-        .Arr { items: old_items } => {
-            if new_n is .Arr { items: new_items } {
-                let common = if old_items.len() < new_items.len() {
-                    old_items.len()
+            // 2. Additions and recursive updates in deterministic sorted key order
+            let k: u64 = 0
+            for i in 0..new_entries.len() {
+                while k < old_entries.len() && old_entries[k].key < new_entries[i].key { k += 1 }
+                push_pointer(mut path, new_entries[i].key)
+                if k < old_entries.len() && old_entries[k].key == new_entries[i].key {
+                    diff_nodes(old_entries[k].val, new_entries[i].val, mut path, mut b)?
                 } else {
-                    new_items.len()
+                    push_op(mut b, .Add, path, .Some(encode_json_node(new_entries[i].val)))?
                 }
-                // Diff shared prefix
-                for i in 0..common {
-                    diff_nodes(old_items[i], new_items[i], "${path}/${i}", mut ops)
-                }
-                // Append extra new elements
-                if new_items.len() > old_items.len() {
-                    for i in old_items.len()..new_items.len() {
-                        ops.push(JsonPatchOp.add("${path}/-", encode_json_node(new_items[i])))
-                    }
-                }
-                // Remove trailing old elements in reverse index order to avoid index shifts
-                if old_items.len() > new_items.len() {
-                    let k = old_items.len()
-                    while k > new_items.len() {
-                        k -= 1
-                        ops.push(JsonPatchOp.remove("${path}/${k}"))
-                    }
-                }
-                return
+                path.truncate(base)
             }
+            return
         }
-        _ => {}
     }
-    ops.push(JsonPatchOp.replace(path, encode_json_node(new_n)))
+    if old_n is .Arr { items: old_items } {
+        if new_n is .Arr { items: new_items } {
+            let common = if old_items.len() < new_items.len() { old_items.len() } else { new_items.len() }
+            // Diff shared prefix
+            for i in 0..common {
+                path.push_str("/${i}")
+                diff_nodes(old_items[i], new_items[i], mut path, mut b)?
+                path.truncate(base)
+            }
+            // Append extra new elements
+            for i in common..new_items.len() {
+                path.push_str("/-")
+                push_op(mut b, .Add, path, .Some(encode_json_node(new_items[i])))?
+                path.truncate(base)
+            }
+            // Remove trailing old elements in reverse index order to avoid index shifts
+            let k = old_items.len()
+            while k > common {
+                k -= 1
+                path.push_str("/${k}")
+                push_op(mut b, .Remove, path, .None)?
+                path.truncate(base)
+            }
+            return
+        }
+    }
+    // At most one side is a container here, so this comparison does not descend.
+    if !json_nodes_equal(old_n, new_n) {
+        push_op(mut b, .Replace, path, .Some(encode_json_node(new_n)))?
+    }
 }
 
 /// Computes a minimal, deterministic list of RFC 6902 JSON Patch operations transforming
 /// `old_json` into `new_json`. Returns an empty `Vec` when the documents are semantically equal.
+/// Fails when the patch would be larger than 8 MiB.
 pub fn diff_json_patch(old_json: str, new_json: str) -> Vec<JsonPatchOp> fails { Error } {
     let old_node = parse_json_node(old_json, "old_json")?
     let new_node = parse_json_node(new_json, "new_json")?
-    let ops: Vec<JsonPatchOp> = []
-    diff_nodes(old_node, new_node, "", mut ops)
+    let b = PatchBuilder { ops: [], bytes: 0 }
+    let path = std.bytes.Bytes.new()
+    diff_nodes(old_node, new_node, mut path, mut b)?
+    let PatchBuilder { ops, bytes: _ } = move b
     ops
 }
 
@@ -670,6 +744,7 @@ priv fn apply_single_op_at(
                             entries[idx].val = move new_val
                         } else {
                             entries.push(JsonEntry { key: seg.clone(), val: move new_val })
+                            return .Obj { entries: sorted_entries(move entries) }
                         }
                         return .Obj { entries: move entries }
                     }

@@ -1,5 +1,32 @@
 namespace marrow.webhook
 
+/// Most violations reported for one object. A large object can break a rule in every element, and
+/// the answer would then outgrow the request.
+priv const MAX_FINDINGS: u64 = 100
+/// Longest path or offending value quoted in a violation, in bytes.
+priv const MAX_QUOTED_BYTES: u64 = 512
+
+/// Copies `bytes`, cut at a character boundary when they are too long to quote.
+priv fn quoted(bytes: [u8]) -> str {
+    if bytes.len <= MAX_QUOTED_BYTES { return std.text.from_utf8_lossy(bytes) }
+    let end = MAX_QUOTED_BYTES
+    while end > 0 && (bytes[end] & 0xc0) == 0x80 { end -= 1 }
+    "${std.text.from_utf8_lossy(bytes[0..end])}..."
+}
+
+priv fn quoted_str(text: str) -> str { quoted(std.bytes.of_str(text)) }
+
+/// Adds a violation at `path`. Past the limit it adds one closing note and then nothing.
+priv fn report(mut findings: Vec<ValidationFinding>, path: std.bytes.Bytes, message: str, hint: str) {
+    if findings.len() < MAX_FINDINGS {
+        findings.push(ValidationFinding.new(quoted(path.view_of()), message, hint))
+    } else if findings.len() == MAX_FINDINGS {
+        findings.push(ValidationFinding.new("", "more violations are not listed", "fix the ones above first"))
+    }
+}
+
+priv fn is_full(findings: [ValidationFinding]) -> bool { findings.len > MAX_FINDINGS }
+
 /// Single actionable runtime validation violation produced by `validate_against_schema` or
 /// `validate_crd_spec_field`.
 @derive(std.Eq)
@@ -84,7 +111,7 @@ priv fn json_node_type_name(node: JsonNode) -> str {
 priv fn validate_numeric_bounds(
     schema: marrow.schema.Schema,
     raw: str,
-    path: str,
+    path: std.bytes.Bytes,
     mut findings: Vec<ValidationFinding>,
 ) {
     let i_opt = parse_json_int_exact(raw)
@@ -101,11 +128,12 @@ priv fn validate_numeric_bounds(
         }
         if violated {
             let op = if schema.exclusive_minimum { ">" } else { ">=" }
-            findings.push(ValidationFinding.new(
+            report(
+                mut findings,
                 path,
-                "value ${raw} violates minimum constraint (${op} ${lo})",
+                "value ${quoted_str(raw)} violates minimum constraint (${op} ${lo})",
                 "set a value ${op} ${lo}",
-            ))
+            )
         }
     }
 
@@ -120,11 +148,12 @@ priv fn validate_numeric_bounds(
         }
         if violated {
             let op = if schema.exclusive_maximum { "<" } else { "<=" }
-            findings.push(ValidationFinding.new(
+            report(
+                mut findings,
                 path,
-                "value ${raw} violates maximum constraint (${op} ${hi})",
+                "value ${quoted_str(raw)} violates maximum constraint (${op} ${hi})",
                 "set a value ${op} ${hi}",
-            ))
+            )
         }
     }
 }
@@ -132,24 +161,25 @@ priv fn validate_numeric_bounds(
 priv fn validate_enum_constraint(
     schema: marrow.schema.Schema,
     node: JsonNode,
-    path: str,
+    path: std.bytes.Bytes,
     mut findings: Vec<ValidationFinding>,
 ) fails { Error } {
     if schema.enum_json.is_empty() {
         return
     }
     for i in 0..schema.enum_json.len() {
-        let allowed = parse_json_node(schema.enum_json[i], "${path}.enum[${i}]")?
+        let allowed = parse_json_node(schema.enum_json[i], "schema.enum[${i}]")?
         if json_nodes_equal(node, allowed) {
             return
         }
     }
     let joined = std.text.join(schema.enum_json, ", ")
-    findings.push(ValidationFinding.new(
+    report(
+        mut findings,
         path,
-        "value ${encode_json_node(node)} is not in allowed enum [${joined}]",
+        "value ${quoted_str(encode_json_node(node))} is not in allowed enum [${joined}]",
         "use one of: ${joined}",
-    ))
+    )
 }
 
 priv fn has_declared_property(props: [marrow.schema.Property], name: str) -> bool {
@@ -164,14 +194,15 @@ priv fn has_declared_property(props: [marrow.schema.Property], name: str) -> boo
 priv fn validate_node_against_schema(
     schema: marrow.schema.Schema,
     node: JsonNode,
-    old_node: Option<JsonNode>,
-    path: str,
+    old_node: Option<view JsonNode>,
+    mut path: std.bytes.Bytes,
     depth: u64,
     mut findings: Vec<ValidationFinding>,
 ) fails { Error } {
+    if is_full(findings) { return }
     if depth > marrow.schema.MAX_SCHEMA_DEPTH {
         fail Error.schema_violation(
-            path,
+            quoted(path.view_of()),
             "validation depth exceeds MAX_SCHEMA_DEPTH (${marrow.schema.MAX_SCHEMA_DEPTH})",
             "flatten deeply nested object or array schemas",
         )
@@ -181,11 +212,12 @@ priv fn validate_node_against_schema(
     if old_node is .Some(old_val) {
         if find_immutable_rule_message(schema) is .Some(imm_msg) {
             if !json_nodes_equal(node, old_val) {
-                findings.push(ValidationFinding.new(
+                report(
+                    mut findings,
                     path,
                     imm_msg,
                     "keep this immutable field unchanged on UPDATE",
-                ))
+                )
             }
         }
     }
@@ -193,11 +225,12 @@ priv fn validate_node_against_schema(
     // 2. Nullability check
     if node is .Null {
         if !schema.nullable {
-            findings.push(ValidationFinding.new(
+            report(
+                mut findings,
                 path,
                 "value cannot be null",
                 "provide a non-null ${schema.schema_type.as_str()} value",
-            ))
+            )
         }
         return
     }
@@ -210,11 +243,12 @@ priv fn validate_node_against_schema(
             _ => false
         }
         if !ok {
-            findings.push(ValidationFinding.new(
+            report(
+                mut findings,
                 path,
                 "expected integer or string, found ${json_node_type_name(node)}",
                 "provide an integer or string value",
-            ))
+            )
             return
         }
         validate_enum_constraint(schema, node, path, mut findings)?
@@ -238,11 +272,12 @@ priv fn validate_node_against_schema(
         }
     }
     if !type_ok {
-        findings.push(ValidationFinding.new(
+        report(
+            mut findings,
             path,
             "expected type '${schema.schema_type.as_str()}', found '${json_node_type_name(node)}'",
             "provide a valid ${schema.schema_type.as_str()} value",
-        ))
+        )
         return
     }
 
@@ -258,163 +293,188 @@ priv fn validate_node_against_schema(
             let char_len = count_utf8_chars(val)
             if schema.min_length is .Some(lo) {
                 if char_len < lo {
-                    findings.push(ValidationFinding.new(
+                    report(
+                        mut findings,
                         path,
                         "string length ${char_len} is less than minLength ${lo}",
                         "provide a string with at least ${lo} characters",
-                    ))
+                    )
                 }
             }
             if schema.max_length is .Some(hi) {
                 if char_len > hi {
-                    findings.push(ValidationFinding.new(
+                    report(
+                        mut findings,
                         path,
                         "string length ${char_len} exceeds maxLength ${hi}",
                         "shorten the string to at most ${hi} characters",
-                    ))
+                    )
                 }
             }
         }
         .Arr { items } => {
             if schema.min_items is .Some(lo) {
                 if items.len() < lo {
-                    findings.push(ValidationFinding.new(
+                    report(
+                        mut findings,
                         path,
                         "array length ${items.len()} is less than minItems ${lo}",
                         "provide at least ${lo} items",
-                    ))
+                    )
                 }
             }
             if schema.max_items is .Some(hi) {
                 if items.len() > hi {
-                    findings.push(ValidationFinding.new(
+                    report(
+                        mut findings,
                         path,
                         "array length ${items.len()} exceeds maxItems ${hi}",
                         "provide at most ${hi} items",
-                    ))
+                    )
                 }
             }
+            let base = path.len()
             if schema.unique_items {
-                let found_dup = false
-                for i in 0..items.len() {
-                    if found_dup {
-                        break
-                    }
-                    for j in (i + 1)..items.len() {
-                        if json_nodes_equal(items[i], items[j]) {
-                            findings.push(ValidationFinding.new(
-                                "${path}[${j}]",
-                                "duplicate array element violates uniqueItems",
-                                "ensure all elements in this array are distinct",
-                            ))
-                            found_dup = true
-                            break
-                        }
-                    }
+                if first_duplicate(items) is .Some(at) {
+                    path.push_str("[${at}]")
+                    report(
+                        mut findings,
+                        path,
+                        "duplicate array element violates uniqueItems",
+                        "ensure all elements in this array are distinct",
+                    )
+                    path.truncate(base)
                 }
             }
             if schema.items is .Some(item_box) {
                 let item_schema = item_box.view()
                 for i in 0..items.len() {
-                    let old_elem: Option<JsonNode> = if old_node is .Some(on) {
-                        if on is .Arr { items: old_items } {
-                            if i < old_items.len() { .Some(old_items[i].clone()) } else { .None }
-                        } else {
-                            .None
-                        }
-                    } else {
-                        .None
-                    }
-                    validate_node_against_schema(
-                        item_schema,
-                        items[i],
-                        old_elem,
-                        "${path}[${i}]",
-                        depth + 1,
-                        mut findings,
-                    )?
+                    if is_full(findings) { return }
+                    path.push_str("[${i}]")
+                    let old_elem = old_item(old_node, i)
+                    validate_node_against_schema(item_schema, items[i], old_elem, mut path, depth + 1, mut findings)?
+                    path.truncate(base)
                 }
             }
         }
         .Obj { entries } => {
+            let base = path.len()
             for i in 0..schema.properties.len() {
                 let prop = schema.properties[i]
-                let child_path = "${path}.${prop.name}"
-                let old_prop: Option<JsonNode> = if old_node is .Some(on) {
-                    if on is .Obj { entries: old_entries } {
-                        if obj_find_index(old_entries, prop.name) is .Some(oi) {
-                            .Some(old_entries[oi].val.clone())
-                        } else {
-                            .None
-                        }
-                    } else {
-                        .None
-                    }
-                } else {
-                    .None
-                }
-
+                let old_prop = old_member(old_node, prop.name)
+                path.push_byte('.')
+                path.push_str(prop.name)
                 if obj_find_index(entries, prop.name) is .Some(ci) {
-                    validate_node_against_schema(
-                        prop.schema,
-                        entries[ci].val,
-                        old_prop,
-                        child_path,
-                        depth + 1,
-                        mut findings,
-                    )?
+                    validate_node_against_schema(prop.schema, entries[ci].val, old_prop, mut path, depth + 1, mut findings)?
                 } else if prop.required {
-                    findings.push(ValidationFinding.new(
-                        child_path,
+                    report(
+                        mut findings,
+                        path,
                         "missing required property '${prop.name}'",
                         "add required field '${prop.name}'",
-                    ))
+                    )
                 } else if old_prop.is_some() {
                     if find_immutable_rule_message(prop.schema) is .Some(imm_msg) {
-                        findings.push(ValidationFinding.new(
-                            child_path,
+                        report(
+                            mut findings,
+                            path,
                             imm_msg,
                             "cannot remove immutable field '${prop.name}' on UPDATE",
-                        ))
+                        )
                     }
                 }
+                path.truncate(base)
             }
 
             if schema.additional_properties is .Some(val_box) {
                 let val_schema = val_box.view()
-                let keys = sorted_object_keys(entries)
-                for i in 0..keys.len() {
-                    let k = keys[i]
-                    if has_declared_property(schema.properties, k) {
+                for i in 0..entries.len() {
+                    if is_full(findings) { return }
+                    if has_declared_property(schema.properties, entries[i].key) {
                         continue
                     }
-                    let .Some(ci) = obj_find_index(entries, k) else { continue }
-                    let old_val: Option<JsonNode> = if old_node is .Some(on) {
-                        if on is .Obj { entries: old_entries } {
-                            if obj_find_index(old_entries, k) is .Some(oi) {
-                                .Some(old_entries[oi].val.clone())
-                            } else {
-                                .None
-                            }
-                        } else {
-                            .None
-                        }
-                    } else {
-                        .None
-                    }
-                    validate_node_against_schema(
-                        val_schema,
-                        entries[ci].val,
-                        old_val,
-                        "${path}.${k}",
-                        depth + 1,
-                        mut findings,
-                    )?
+                    let old_val = old_member(old_node, entries[i].key)
+                    path.push_byte('.')
+                    path.push_str(entries[i].key)
+                    validate_node_against_schema(val_schema, entries[i].val, old_val, mut path, depth + 1, mut findings)?
+                    path.truncate(base)
                 }
             }
         }
         _ => {}
     }
+}
+
+priv fn old_item(old_node: Option<view JsonNode>, at: u64) -> Option<view JsonNode> from { old_node } {
+    let .Some(old) = old_node else { return .None }
+    let .Arr { items } = old else { return .None }
+    if at < items.len() { .Some(items[at]) } else { .None }
+}
+
+priv fn old_member(old_node: Option<view JsonNode>, key: str) -> Option<view JsonNode> from { old_node } {
+    let .Some(old) = old_node else { return .None }
+    let .Obj { entries } = old else { return .None }
+    let .Some(at) = obj_find_index(entries, key) else { return .None }
+    .Some(entries[at].val)
+}
+
+/// Text that is the same for semantically equal values, so equal items sort next to each other.
+priv fn canonical_text(node: JsonNode) -> str {
+    let w = std.json.Writer.new()
+    write_canonical(mut w, node)
+    std.json.Writer.finish(move w)
+}
+
+priv fn write_canonical(mut w: std.json.Writer, node: JsonNode) {
+    match node {
+        .Num { raw } => {
+            // `1`, `1.0` and `1e0` are the same number.
+            let number = if parse_json_int_exact(raw) is .Some(i) {
+                std.text.show(i)
+            } else if (try std.num.parse_f64(raw)) is .Ok(f) {
+                std.text.show(f)
+            } else {
+                raw.clone()
+            }
+            w.raw(number) catch { std.json.Bad { .. } => w.str(number) }
+        }
+        .Arr { items } => {
+            w.begin_array()
+            for i in 0..items.len() { write_canonical(mut w, items[i]) }
+            w.end_array()
+        }
+        .Obj { entries } => {
+            w.begin_object()
+            for i in 0..entries.len() {
+                w.key(entries[i].key)
+                write_canonical(mut w, entries[i].val)
+            }
+            w.end_object()
+        }
+        _ => write_json_node(mut w, node)
+    }
+}
+
+/// Index of the element that repeats the earliest repeated one, or `.None` when all are distinct.
+priv fn first_duplicate(items: [JsonNode]) -> Option<u64> {
+    let texts: Vec<str> = Vec.with_capacity<str>(items.len)
+    let order: Vec<u64> = Vec.with_capacity<u64>(items.len)
+    for i in 0..items.len {
+        texts.push(canonical_text(items[i]))
+        order.push(i)
+    }
+    // Stable, so within a run of equal items the indexes ascend.
+    order.sort_by { a, b => compare_keys(texts[a], texts[b]) }
+    let earliest = items.len
+    let repeat: Option<u64> = .None
+    for i in 1..order.len() {
+        let starts_run = i == 1 || texts[order[i - 2]] != texts[order[i - 1]]
+        if starts_run && texts[order[i]] == texts[order[i - 1]] && order[i - 1] < earliest {
+            earliest = order[i - 1]
+            repeat = .Some(order[i])
+        }
+    }
+    repeat
 }
 
 /// Validates JSON document `object_json` directly against a `marrow.schema.Schema`
@@ -423,7 +483,8 @@ priv fn validate_node_against_schema(
 /// Enforces OpenAPI v3 types, `nullable`, `required` properties, numeric `minimum`/`maximum`
 /// (inclusive & exclusive), string `minLength`/`maxLength`, array `minItems`/`maxItems` and
 /// `uniqueItems`, `enum` literals, recursive `properties`/`items`/`additionalProperties`, and
-/// `.immutable()` (`self == oldSelf`) transitions when `old_object_json` is `.Some(...)`.
+/// `.immutable()` (`self == oldSelf`) transitions when `old_object_json` is `.Some(...)`. Lists at
+/// most 100 violations, then one note that there are more.
 pub fn validate_against_schema(
     schema: marrow.schema.Schema,
     object_json: str,
@@ -436,14 +497,28 @@ pub fn validate_against_schema(
         .None
     }
     let findings: Vec<ValidationFinding> = []
-    validate_node_against_schema(schema, cur, old_node, "$", 0, mut findings)?
+    let old_view: Option<view JsonNode> = if old_node is .Some(o) { .Some(o) } else { .None }
+    validate_at(schema, cur, old_view, "$", mut findings)?
     findings
 }
 
-priv fn extract_object_field_node(node: JsonNode, field: str) -> Option<JsonNode> {
+/// Validates `node` as the value at `path`, for example `$.spec`.
+priv fn validate_at(
+    schema: marrow.schema.Schema,
+    node: JsonNode,
+    old_node: Option<view JsonNode>,
+    path: str,
+    mut findings: Vec<ValidationFinding>,
+) fails { Error } {
+    let buffer = std.bytes.Bytes.with_capacity(256)
+    buffer.push_str(path)
+    validate_node_against_schema(schema, node, old_node, mut buffer, 0, mut findings)?
+}
+
+priv fn object_field(node: JsonNode, field: str) -> Option<view JsonNode> from { node } {
     let .Obj { entries } = node else { return .None }
-    let .Some(idx) = obj_find_index(entries, field) else { return .None }
-    .Some(entries[idx].val.clone())
+    let .Some(at) = obj_find_index(entries, field) else { return .None }
+    .Some(entries[at].val)
 }
 
 /// Validates a full Kubernetes resource JSON object's `.spec` (and optional `.status`, when
@@ -478,20 +553,9 @@ pub fn validate_crd_spec_field(
     }
 
     let findings: Vec<ValidationFinding> = []
-    if extract_object_field_node(root, "spec") is .Some(spec_node) {
-        let old_spec: Option<JsonNode> = if old_root is .Some(or_node) {
-            extract_object_field_node(or_node, "spec")
-        } else {
-            .None
-        }
-        validate_node_against_schema(
-            ver.spec_schema,
-            spec_node,
-            old_spec,
-            "$.spec",
-            0,
-            mut findings,
-        )?
+    let old_view: Option<view JsonNode> = if old_root is .Some(o) { .Some(o) } else { .None }
+    if object_field(root, "spec") is .Some(spec_node) {
+        validate_at(ver.spec_schema, spec_node, old_member(old_view, "spec"), "$.spec", mut findings)?
     } else {
         findings.push(ValidationFinding.new(
             "$.spec",
@@ -501,20 +565,8 @@ pub fn validate_crd_spec_field(
     }
 
     if ver.status_schema is .Some(st_schema) {
-        if extract_object_field_node(root, "status") is .Some(status_node) {
-            let old_status: Option<JsonNode> = if old_root is .Some(or_node) {
-                extract_object_field_node(or_node, "status")
-            } else {
-                .None
-            }
-            validate_node_against_schema(
-                st_schema,
-                status_node,
-                old_status,
-                "$.status",
-                0,
-                mut findings,
-            )?
+        if object_field(root, "status") is .Some(status_node) {
+            validate_at(st_schema, status_node, old_member(old_view, "status"), "$.status", mut findings)?
         }
     }
 

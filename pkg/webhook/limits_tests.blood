@@ -1,0 +1,72 @@
+namespace marrow.webhook
+
+priv fn object_with(members: u64, prefix: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0..members { w.field_u64("${prefix}${i}", i) }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+test "duplicate keys keep the last value wherever they appear" {
+    assert json_semantically_equal("{\"b\":1,\"a\":2,\"b\":3,\"c\":4,\"a\":5}", "{\"a\":5,\"b\":3,\"c\":4}")?
+    assert !json_semantically_equal("{\"b\":1,\"a\":2,\"b\":3}", "{\"a\":2,\"b\":1}")?
+    let ops = diff_json_patch("{\"b\":1,\"b\":3}", "{\"a\":0,\"b\":3}")?
+    assert ops == [JsonPatchOp.add("/a", "0")]
+}
+
+test "a patch over many unsorted keys is ordered and applies" {
+    let old_doc = "{\"z\":1,\"m\":{\"k2\":2,\"k1\":1,\"gone\":0},\"list\":[1,2,3],\"a\":\"x\"}"
+    let new_doc = "{\"m\":{\"k3\":3,\"k1\":1,\"k2\":5},\"list\":[1,9],\"b\":true,\"z\":1.0}"
+    let ops = diff_json_patch(old_doc, new_doc)?
+    let seen: Vec<str> = []
+    for i in 0..ops.len() { seen.push("${ops[i].op.as_str()} ${ops[i].path}") }
+    assert seen == [
+        "remove /a", "add /b", "replace /list/1", "remove /list/2",
+        "remove /m/gone", "replace /m/k2", "add /m/k3",
+    ]
+    assert json_semantically_equal(apply_json_patch(old_doc, ops)?, new_doc)?
+}
+
+test "applying an add keeps later lookups working" {
+    let ops = [
+        JsonPatchOp.add("/m", "1"), JsonPatchOp.add("/a", "2"), JsonPatchOp.add("/z", "3"),
+        JsonPatchOp.replace("/m", "4"), JsonPatchOp.remove("/a"),
+    ]
+    assert apply_json_patch("{\"q\":0}", ops)? == "{\"m\":4,\"q\":0,\"z\":3}"
+}
+
+test "a patch that repeats a long key too often is refused, not built" {
+    let long_key = "k".repeat(100_000u64)
+    let old_doc = "{\"${long_key}\":${object_with(1_000u64, "f")}}"
+    let new_doc = "{\"${long_key}\":{}}"
+    let refused = try diff_json_patch(old_doc, new_doc)
+    let .Err(err) = refused else { assert false; return }
+    assert std.text.show(err).contains("larger than")
+}
+
+test "violations are capped, short, and the note about more comes last" {
+    let schema = marrow.schema.Schema.array(marrow.schema.Schema.string())
+    let items: Vec<str> = []
+    for i in 0..500 { items.push("${i}") }
+    let findings = validate_against_schema(schema, "[${std.text.join(items, ",")}]", .None)?
+    assert findings.len() == 101
+    assert findings[99].path == "$[99]"
+    assert findings[100].message.contains("more violations")
+
+    let choice = marrow.schema.Schema.string().enum_values(["Allow"])
+    let long = validate_against_schema(choice, "\"${"ä".repeat(100_000u64)}\"", .None)?
+    assert long.len() == 1
+    assert long[0].message.len() < 1_000
+}
+
+test "uniqueItems reports the repeat of the earliest repeated element" {
+    let schema = marrow.schema.Schema.array(marrow.schema.Schema.any()).unique_items()
+    let findings = validate_against_schema(schema, "[7,{\"b\":1,\"a\":2},5,{\"a\":2.0,\"b\":1},7,7]", .None)?
+    assert findings.len() == 1
+    assert findings[0].path == "$[4]"
+    let objects = validate_against_schema(schema, "[{\"b\":1,\"a\":2},5,{\"a\":2.0,\"b\":1}]", .None)?
+    assert objects.len() == 1
+    assert objects[0].path == "$[2]"
+    assert validate_against_schema(schema, "[1,\"1\",[1],{\"1\":1},true]", .None)?.is_empty()
+}

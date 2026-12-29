@@ -4,6 +4,16 @@
  * Accepts TLS connections and relays the decrypted bytes to a plain HTTP server on 127.0.0.1.
  * It never looks at the HTTP bytes and never calls into Blood.
  *
+ * One connection carries one request. The HTTP server announces that with "Connection: close", so
+ * clients do not try to reuse a connection that is about to end, and everything a client sent is
+ * freed with it.
+ *
+ * Memory: the HTTP server buffers whole requests, so this file bounds them. Each connection may have
+ * FREE_BYTES without an answer; what exceeds that is charged to one budget for all connections.
+ * Beyond MEDIUM_BYTES a request must first reserve room for one of the largest size. Without that,
+ * several large requests could each hold a part of the budget and wait for the others forever.
+ * Charges are given back only after the HTTP server has closed its side and freed the bytes.
+ *
  * Threads: one acceptor plus one thread per connection. Every thread is joined, so none outlives
  * the handle. Only the owning connection thread ever touches an SSL object.
  *
@@ -62,6 +72,28 @@
 #define LINGER_MS 2000
 #define REAP_MS 1000
 #define ACCEPT_PAUSE_MS 100
+/* Request bytes a connection may send without drawing on the budget. Most reviews fit, so they get
+ * through while others exhaust it. */
+#define FREE_BYTES (32 * 1024)
+/* From the first request byte to the first answer byte, and again from there to the last one. The
+ * API server never waits longer than 30 s for a webhook. */
+#define REQUEST_MS 30000
+#define MEDIUM_BYTES (1024 * 1024)
+/* How long a connection waits for budget before the oldest request that holds some is closed. */
+#define BUDGET_WAIT_MS 1000
+/* How long a large request may keep its reservation while another one waits for it. */
+#define LARGE_TURN_MS 5000
+#define BUDGET_POLL_MS 20
+#define EVICTION_POLL_MS 1000
+/* A request may be sacrificed for a new connection after the API server's default timeout. */
+#define STALE_REQUEST_MS 10000
+#define EVICT_WAIT_MS 100
+/* Fixed sizes keep the kernel from growing buffers to megabytes per connection. */
+#define SOCKET_BUFFER_BYTES (64 * 1024)
+/* Sorts before every accept time: a connection that only waits for its client to close goes first. */
+#define FINISHED 1
+/* Key updates and the like. Real clients send next to none in the life of a connection. */
+#define MAX_POST_HANDSHAKE_MESSAGES 32
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define SANITIZED 1
@@ -86,18 +118,48 @@ typedef struct conn {
     struct server *server;
     SSL_CTX *ctx; /* one reference, owned by the slot until the thread takes it over */
     int fd;
+    uint32_t peer_ip; /* host byte order */
     pthread_t thread;
     struct conn *next; /* link in free_list or done_list; guarded by server->mu */
+    /* Guarded by server->mu, because the acceptor and other connections read them to evict. */
+    bool open;          /* fd is a live socket of a running thread */
+    int64_t idle_since; /* accept time, 0 during a request, FINISHED after its answer */
+    int64_t busy_since; /* when it began, 0 before */
+    size_t charged;     /* bytes of the budget this connection holds */
+    int64_t large_since; /* when it reserved room for a large request, or 0 */
+    atomic_bool evicted;
+    /* Only used by the connection's own thread. */
+    bool established;
+    uint32_t post_handshake_messages;
 } conn_t;
+
+/* What happened to connections since the start. Kept in step with COUNT_* in server.blood. */
+enum count {
+    COUNT_EVICTED_IDLE,   /* closed to make room for a new connection */
+    COUNT_REFUSED,        /* closed at once because nothing could make room */
+    COUNT_EVICTED_BUDGET, /* closed because the request budget was exhausted */
+    COUNT_TIMED_OUT,      /* requests not completed or not read in time */
+    COUNT_HANDSHAKE,      /* failed handshakes */
+    COUNT_ABUSE,          /* too many post-handshake messages */
+    COUNTS
+};
 
 typedef struct server {
     pthread_mutex_t mu;
-    pthread_cond_t all_done; /* active became 0; CLOCK_MONOTONIC */
+    pthread_cond_t finished; /* a connection thread is done; CLOCK_MONOTONIC */
     SSL_CTX *ctx;            /* guarded by mu; the handle owns one reference */
     conn_t *slots;           /* fixed array; a slot is running, in free_list, or in done_list */
+    uint32_t slot_count;
     conn_t *free_list;       /* guarded by mu */
     conn_t *done_list;       /* finished threads that still have to be joined; guarded by mu */
     uint32_t active;         /* running connection threads; guarded by mu */
+    size_t budget;           /* bytes all connections together may be charged */
+    size_t large_bytes;      /* reservation of one large request */
+    uint32_t large_max;      /* how many may hold one at a time */
+    uint32_t large_active;   /* guarded by mu */
+    size_t charged;          /* sum over the slots; guarded by mu */
+    uint64_t counts[COUNTS]; /* guarded by mu */
+    char last_failure[96];   /* latest failed handshake; guarded by mu */
     atomic_bool killed;      /* same meaning as kill_ev, for loops that never have to wait */
     int listen_fd;
     /* eventfds that are written once and never read, so every poller sees them from then on. */
@@ -108,7 +170,6 @@ typedef struct server {
     uint16_t upstream_port;
     int64_t handshake_ms;
     int64_t first_byte_ms;
-    int64_t idle_ms;
     pthread_t acceptor;
     bool accepting;
 } server_t;
@@ -177,6 +238,11 @@ static bool configure_protocol(SSL_CTX *ctx) {
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     if (SSL_CTX_set_num_tickets(ctx, 0) != 1) return false;
     SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
+    /* With auto-retry SSL_read consumes records without application data in a loop of its own, so a
+     * stream of key updates would keep it from ever returning to our deadlines and shutdown. It
+     * returns after each one as long as nothing is buffered, hence no read-ahead. */
+    SSL_CTX_clear_mode(ctx, SSL_MODE_AUTO_RETRY);
+    SSL_CTX_set_read_ahead(ctx, 0);
     SSL_CTX_set_alpn_select_cb(ctx, select_http11, NULL);
     return true;
 }
@@ -344,7 +410,128 @@ static enum wait_result wait_one(server_t *s, int fd, short events, bool idle, i
     return wait_io(s, &io, 1, idle, deadline);
 }
 
+static bool is_readable(int fd) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    return poll(&p, 1, 0) > 0;
+}
+
+/* ---- Accounting and eviction ---------------------------------------------------------------- */
+
+static void add_count(server_t *s, enum count which) {
+    pthread_mutex_lock(&s->mu);
+    s->counts[which]++;
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* Ends `victim` from another thread; needs mu. Its thread sees the closed socket or the flag and
+ * cleans up itself, so nothing is freed or closed here. */
+static void evict_locked(conn_t *victim) {
+    atomic_store(&victim->evicted, true);
+    if (victim->open) shutdown(victim->fd, SHUT_RDWR);
+}
+
+static bool ending(conn_t *c) { return atomic_load(&c->server->killed) || atomic_load(&c->evicted); }
+
+/* From now on the connection carries a request. */
+static void set_busy(conn_t *c) {
+    server_t *s = c->server;
+    pthread_mutex_lock(&s->mu);
+    c->busy_since = now_ms();
+    c->idle_since = 0;
+    pthread_mutex_unlock(&s->mu);
+}
+
+enum charge_result { CHARGED, NO_ROOM, NO_LARGE_TURN };
+
+/* The answer is out, so nothing is lost when the connection has to make room. */
+static void set_finished(conn_t *c) {
+    server_t *s = c->server;
+    pthread_mutex_lock(&s->mu);
+    c->idle_since = FINISHED;
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* Charges `c` for `forwarded` request bytes, or says what it has to wait for. */
+static enum charge_result try_charge(conn_t *c, size_t forwarded) {
+    server_t *s = c->server;
+    size_t want = forwarded > FREE_BYTES ? forwarded - FREE_BYTES : 0;
+    /* Only this thread changes c->charged and c->large_since, so it may read them without mu. */
+    if (want <= c->charged) return CHARGED;
+    bool becomes_large = want > MEDIUM_BYTES && c->large_since == 0;
+    if (becomes_large && want < s->large_bytes) want = s->large_bytes;
+    enum charge_result result = CHARGED;
+    pthread_mutex_lock(&s->mu);
+    if (becomes_large && s->large_active >= s->large_max) {
+        result = NO_LARGE_TURN;
+    } else if (want - c->charged > s->budget - s->charged) {
+        result = NO_ROOM;
+    } else {
+        s->charged += want - c->charged;
+        c->charged = want;
+        if (becomes_large) {
+            s->large_active++;
+            c->large_since = now_ms();
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+    return result;
+}
+
+static void release_charge(conn_t *c) {
+    server_t *s = c->server;
+    pthread_mutex_lock(&s->mu);
+    s->charged -= c->charged;
+    c->charged = 0;
+    if (c->large_since != 0) s->large_active--;
+    c->large_since = 0;
+    pthread_mutex_unlock(&s->mu);
+}
+
+/*
+ * Closes the oldest request that holds what `reason` says is missing, possibly the caller's own.
+ * Honest requests finish quickly, so the oldest one is the most likely to be stalling on purpose.
+ * Does nothing while an evicted one has not given its share back, or a large one is in its turn.
+ */
+static void evict_oldest_holder(server_t *s, enum charge_result reason) {
+    int64_t now = now_ms();
+    pthread_mutex_lock(&s->mu);
+    conn_t *victim = NULL;
+    bool one_is_leaving = false;
+    for (uint32_t i = 0; i < s->slot_count; i++) {
+        conn_t *c = &s->slots[i];
+        if (c->charged == 0) continue;
+        if (reason == NO_LARGE_TURN && (c->large_since == 0 || now - c->large_since < LARGE_TURN_MS)) continue;
+        if (atomic_load(&c->evicted)) one_is_leaving = true;
+        else if (victim == NULL || c->busy_since < victim->busy_since) victim = c;
+    }
+    if (victim != NULL && !one_is_leaving) {
+        s->counts[COUNT_EVICTED_BUDGET]++;
+        evict_locked(victim);
+    }
+    pthread_mutex_unlock(&s->mu);
+}
+
 /* ---- One connection ------------------------------------------------------------------------- */
+
+static void count_message(int write_p, int version, int type, const void *buf, size_t len, SSL *ssl, void *arg) {
+    (void)version; (void)buf; (void)len; (void)ssl;
+    conn_t *c = arg;
+    if (!write_p && type == SSL3_RT_HANDSHAKE && c->established) c->post_handshake_messages++;
+}
+
+/* Remembers why a handshake failed. The text is one of OpenSSL's constants plus an address, never
+ * anything the peer sent. Peers that connect and leave without a byte are TCP health checks. */
+static void note_handshake_failure(conn_t *c, SSL *ssl, const char *reason) {
+    server_t *s = c->server;
+    if (ending(c) || BIO_number_read(SSL_get_rbio(ssl)) == 0) return;
+    unsigned long code = ERR_peek_error();
+    const char *text = code != 0 ? ERR_reason_error_string(code) : NULL;
+    pthread_mutex_lock(&s->mu);
+    s->counts[COUNT_HANDSHAKE]++;
+    snprintf(s->last_failure, sizeof s->last_failure, "%s from %u.%u.%u.%u", text != NULL ? text : reason,
+             c->peer_ip >> 24, (c->peer_ip >> 16) & 255u, (c->peer_ip >> 8) & 255u, c->peer_ip & 255u);
+    pthread_mutex_unlock(&s->mu);
+}
 
 /* poll events an unfinished SSL call is waiting for, or 0 when it failed for good. */
 static short wanted_events(int ssl_error) {
@@ -353,19 +540,36 @@ static short wanted_events(int ssl_error) {
     return 0;
 }
 
-static bool handshake(server_t *s, SSL *ssl, int fd) {
+static bool handshake(conn_t *c, SSL *ssl, int fd) {
+    server_t *s = c->server;
     int64_t deadline = now_ms() + s->handshake_ms;
     for (;;) {
         ERR_clear_error();
         int n = SSL_accept(ssl);
-        if (n == 1) return true;
+        if (n == 1) {
+            c->established = true;
+            return true;
+        }
         short events = wanted_events(SSL_get_error(ssl, n));
-        if (events == 0 || wait_one(s, fd, events, true, deadline) != WAIT_READY) return false;
+        if (events == 0) {
+            note_handshake_failure(c, ssl, "connection closed");
+            return false;
+        }
+        enum wait_result waited = wait_one(s, fd, events, true, deadline);
+        if (waited == WAIT_TIMEOUT) note_handshake_failure(c, ssl, "timeout");
+        if (waited != WAIT_READY) return false;
     }
 }
 
+static bool too_many_messages(conn_t *c) {
+    if (c->post_handshake_messages <= MAX_POST_HANDSHAKE_MESSAGES) return false;
+    add_count(c->server, COUNT_ABUSE);
+    return true;
+}
+
 /* Reads the first decrypted bytes. Returns 0 when the peer sent none in time or went away. */
-static size_t first_bytes(server_t *s, SSL *ssl, int fd, uint8_t *in) {
+static size_t first_bytes(conn_t *c, SSL *ssl, int fd, uint8_t *in) {
+    server_t *s = c->server;
     int64_t deadline = now_ms() + s->first_byte_ms;
     for (;;) {
         ERR_clear_error();
@@ -373,6 +577,7 @@ static size_t first_bytes(server_t *s, SSL *ssl, int fd, uint8_t *in) {
         if (n > 0) return (size_t)n;
         int error = SSL_get_error(ssl, n);
         short events = wanted_events(error);
+        if (too_many_messages(c)) return 0;
         if (events != 0 && wait_one(s, fd, events, true, deadline) == WAIT_READY) continue;
         /* SSL_shutdown is not allowed after a fatal error; here the session is still usable. */
         if (events != 0 || error == SSL_ERROR_ZERO_RETURN) SSL_shutdown(ssl);
@@ -389,7 +594,10 @@ static int connect_upstream(server_t *s) {
         .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
     };
     int one = 1;
+    int buffer = SOCKET_BUFFER_BYTES;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof buffer);
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof buffer);
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0) return fd;
     if (errno == EINPROGRESS || errno == EINTR) {
         int err = 0;
@@ -408,36 +616,64 @@ static int connect_upstream(server_t *s) {
  *
  * Each direction has one buffer and is only refilled once empty, which gives backpressure. The
  * repeated SSL_write after WANT_WRITE passes the same buffer and length, as OpenSSL requires.
+ *
+ * `forwarded` counts all bytes sent to the HTTP server, which may be holding every one of them until
+ * it ends the connection. It does so after its answer. The first bytes from it are no sign of that:
+ * they can be a "100 Continue" that asks for the rest of the request.
  */
-static bool relay(server_t *s, SSL *ssl, int fd, int up, uint8_t *in, size_t in_len, uint8_t *out) {
+static bool relay(conn_t *c, SSL *ssl, int fd, int up, uint8_t *in, size_t in_len, uint8_t *out) {
+    server_t *s = c->server;
     size_t in_off = 0, out_off = 0, out_len = 0;
+    size_t forwarded = in_len;
     bool client_done = false;  /* nothing more is read from the client */
     bool up_shut = false;      /* our write side towards the HTTP server is closed */
     bool up_done = false;      /* nothing more is read from the HTTP server */
     bool complete = true;      /* false when the HTTP server's side was reset */
-    int64_t idle_deadline = now_ms() + s->idle_ms;
+    bool answering = false;    /* the HTTP server has sent something */
+    int64_t request_deadline = now_ms() + REQUEST_MS; /* for the request, then for the answer */
     int64_t write_deadline = 0;
+    int64_t starved_since = 0; /* waiting for budget since, or 0 */
 
     for (;;) {
-        bool progress = false;
+        bool progress = false, starved = false;
         short client_events = 0;
-        if (atomic_load(&s->killed)) return false;
+        if (ending(c)) return false;
 
         if (!client_done && in_off == in_len) {
-            ERR_clear_error();
-            int n = SSL_read(ssl, in, CHUNK);
-            if (n > 0) {
-                in_off = 0;
-                in_len = (size_t)n;
-                progress = true;
+            /* Room first, so bytes are never taken from the socket without being accounted for. */
+            enum charge_result charge = try_charge(c, forwarded + CHUNK);
+            bool room = charge == CHARGED;
+            /* A complete request that waits for its answer has nothing to read and needs no room. */
+            starved = !room && (SSL_has_pending(ssl) || is_readable(fd));
+            if (!room && !starved) {
+                starved_since = 0;
+                client_events = POLLIN;
+            } else if (starved) {
+                if (starved_since == 0) starved_since = now_ms();
+                if (now_ms() - starved_since >= BUDGET_WAIT_MS) {
+                    evict_oldest_holder(s, charge);
+                    starved_since = now_ms();
+                    continue;
+                }
             } else {
-                int error = SSL_get_error(ssl, n);
-                if (error == SSL_ERROR_ZERO_RETURN) {
-                    client_done = true;
+                starved_since = 0;
+                ERR_clear_error();
+                int n = SSL_read(ssl, in, CHUNK);
+                if (n > 0) {
+                    in_off = 0;
+                    in_len = (size_t)n;
+                    forwarded += (size_t)n;
+                    progress = true;
                 } else {
-                    /* A connection cut without close_notify also ends here, and is aborted. */
-                    client_events = wanted_events(error);
-                    if (client_events == 0) return false;
+                    int error = SSL_get_error(ssl, n);
+                    if (too_many_messages(c)) return false;
+                    if (error == SSL_ERROR_ZERO_RETURN) {
+                        client_done = true;
+                    } else {
+                        /* A connection cut without close_notify also ends here, and is aborted. */
+                        client_events = wanted_events(error);
+                        if (client_events == 0) return false;
+                    }
                 }
             }
         }
@@ -465,6 +701,10 @@ static bool relay(server_t *s, SSL *ssl, int fd, int up, uint8_t *in, size_t in_
                 out_len = (size_t)n;
                 write_deadline = now_ms() + WRITE_MS;
                 progress = true;
+                if (!answering) {
+                    answering = true;
+                    request_deadline = now_ms() + REQUEST_MS;
+                }
             } else if (n == 0) {
                 up_done = true;
             } else if (!transient(errno)) {
@@ -486,29 +726,61 @@ static bool relay(server_t *s, SSL *ssl, int fd, int up, uint8_t *in, size_t in_
             }
         }
         if (up_done && out_off == out_len) return complete;
-        if (progress) {
-            idle_deadline = now_ms() + s->idle_ms;
-            continue;
+        /* Checked on progress too: a peer that trickles always makes some. */
+        if (now_ms() >= request_deadline) {
+            add_count(s, COUNT_TIMED_OUT);
+            return false;
         }
+        if (progress) continue;
 
         short up_events = 0;
         if (!up_done && out_off == out_len) up_events |= POLLIN;
         if (in_off < in_len) up_events |= POLLOUT;
         struct pollfd io[2] = {{.fd = fd, .events = client_events}, {.fd = up, .events = up_events}};
-        int64_t deadline = idle_deadline;
+        int64_t deadline = request_deadline;
         if (out_off < out_len && write_deadline < deadline) deadline = write_deadline;
-        if (wait_io(s, io, 2, false, deadline) != WAIT_READY) return false;
+        /* Budget is given back without an event. An eviction has none either when only the HTTP
+         * server is being waited for. */
+        int64_t again = now_ms() + (starved ? BUDGET_POLL_MS : EVICTION_POLL_MS);
+        bool look_again = again < deadline;
+        enum wait_result waited = wait_io(s, io, 2, false, look_again ? again : deadline);
+        if (waited == WAIT_SHUTDOWN) return false;
+        if (waited == WAIT_TIMEOUT && !look_again) {
+            add_count(s, COUNT_TIMED_OUT);
+            return false;
+        }
     }
+}
+
+/*
+ * Ends the HTTP server's side. While this connection holds budget, it waits until the server has
+ * closed too: only then are the request bytes freed, and lending them out earlier would let the
+ * process grow past the budget whenever a handler keeps the server busy.
+ */
+static void close_upstream(conn_t *c, int up, uint8_t *scratch) {
+    if (c->charged > 0) {
+        int64_t deadline = now_ms() + REQUEST_MS;
+        shutdown(up, SHUT_WR);
+        for (;;) {
+            ssize_t n = recv(up, scratch, CHUNK, 0);
+            if (n == 0 || (n < 0 && !transient(errno))) break;
+            if (now_ms() >= deadline) break;
+            if (n < 0 && wait_one(c->server, up, POLLIN, false, deadline) != WAIT_READY) break;
+        }
+    }
+    close(up);
+    release_charge(c);
 }
 
 /*
  * Closes the write side and discards input for a moment. Closing at once while the client is still
  * sending makes the kernel reset the connection, and the client would lose the answer (a 413).
  */
-static void linger(server_t *s, int fd, uint8_t *scratch) {
+static void linger(conn_t *c, int fd, uint8_t *scratch) {
+    server_t *s = c->server;
     int64_t deadline = now_ms() + LINGER_MS;
     if (shutdown(fd, SHUT_WR) != 0) return;
-    while (now_ms() < deadline && !atomic_load(&s->killed)) {
+    while (now_ms() < deadline && !ending(c)) {
         ssize_t n = recv(fd, scratch, CHUNK, 0);
         if (n > 0) continue;
         if (n == 0 || !transient(errno)) return;
@@ -516,22 +788,28 @@ static void linger(server_t *s, int fd, uint8_t *scratch) {
     }
 }
 
-static void serve_connection(server_t *s, SSL *ssl, int fd) {
-    if (SSL_set_fd(ssl, fd) != 1 || !handshake(s, ssl, fd)) return;
+static void serve_connection(conn_t *c, SSL *ssl, int fd) {
+    SSL_set_msg_callback(ssl, count_message);
+    SSL_set_msg_callback_arg(ssl, c);
+    if (SSL_set_fd(ssl, fd) != 1 || !handshake(c, ssl, fd)) return;
     uint8_t *buffers = malloc(2 * CHUNK);
     if (buffers == NULL) return;
     uint8_t *in = buffers, *out = buffers + CHUNK;
     /* The HTTP server only learns about a connection once a request arrives, so port scans and
      * idle clients never take one of its slots. */
-    size_t in_len = first_bytes(s, ssl, fd, in);
-    int up = in_len > 0 ? connect_upstream(s) : -1;
+    size_t in_len = first_bytes(c, ssl, fd, in);
+    if (in_len > 0) set_busy(c);
+    int up = in_len > 0 ? connect_upstream(c->server) : -1;
     if (up >= 0) {
-        bool complete = relay(s, ssl, fd, up, in, in_len, out);
-        close(up);
+        bool complete = relay(c, ssl, fd, up, in, in_len, out);
         if (complete) {
             ERR_clear_error();
             SSL_shutdown(ssl);
-            linger(s, fd, in);
+        }
+        close_upstream(c, up, in);
+        if (complete) {
+            set_finished(c);
+            linger(c, fd, in);
         }
     }
     /* Reviews can contain Secrets. */
@@ -547,16 +825,20 @@ static void *connection_main(void *arg) {
     SSL_CTX_free(c->ctx);
     c->ctx = NULL;
     if (ssl != NULL) {
-        serve_connection(s, ssl, fd);
+        serve_connection(c, ssl, fd);
         SSL_free(ssl); /* does not close fd: SSL_set_fd uses BIO_NOCLOSE */
     }
+    /* Another thread may be about to shut fd down. Once open is false it leaves it alone. */
+    pthread_mutex_lock(&s->mu);
+    c->open = false;
+    pthread_mutex_unlock(&s->mu);
     close(fd);
     OPENSSL_thread_stop();
     pthread_mutex_lock(&s->mu);
     c->next = s->done_list;
     s->done_list = c;
     s->active--;
-    if (s->active == 0) pthread_cond_broadcast(&s->all_done);
+    pthread_cond_broadcast(&s->finished);
     pthread_mutex_unlock(&s->mu);
     return NULL;
 }
@@ -580,8 +862,43 @@ static void reap(server_t *s) {
     }
 }
 
-/* Takes ownership of `fd`. */
-static void start_connection(server_t *s, const pthread_attr_t *attr, int fd) {
+static void deadline_after(int64_t ms, struct timespec *out) {
+    int64_t until = now_ms() + ms;
+    *out = (struct timespec){.tv_sec = until / 1000, .tv_nsec = (until % 1000) * 1000000};
+}
+
+/*
+ * Closes a connection that has had its answer, or the one that has waited longest without sending a
+ * request, or failing that the oldest request that the API server has given up on. Waits briefly for its slot. Without this, clients
+ * that only hold connections open would lock everyone else out.
+ */
+static void make_room(server_t *s) {
+    int64_t now = now_ms();
+    struct timespec deadline;
+    deadline_after(EVICT_WAIT_MS, &deadline);
+    pthread_mutex_lock(&s->mu);
+    conn_t *idle = NULL, *stale = NULL;
+    for (uint32_t i = 0; i < s->slot_count; i++) {
+        conn_t *c = &s->slots[i];
+        if (!c->open || atomic_load(&c->evicted)) continue;
+        if (c->idle_since != 0) {
+            if (idle == NULL || c->idle_since < idle->idle_since) idle = c;
+        } else if (now - c->busy_since >= STALE_REQUEST_MS) {
+            if (stale == NULL || c->busy_since < stale->busy_since) stale = c;
+        }
+    }
+    conn_t *victim = idle != NULL ? idle : stale;
+    if (victim != NULL) {
+        s->counts[COUNT_EVICTED_IDLE]++;
+        evict_locked(victim);
+        while (s->done_list == NULL && pthread_cond_timedwait(&s->finished, &s->mu, &deadline) != ETIMEDOUT) {}
+    }
+    pthread_mutex_unlock(&s->mu);
+    reap(s);
+}
+
+/* Takes a free slot for `fd`, or returns NULL. */
+static conn_t *take_slot(server_t *s, int fd, uint32_t peer_ip) {
     pthread_mutex_lock(&s->mu);
     conn_t *c = s->free_list;
     if (c != NULL) {
@@ -589,26 +906,49 @@ static void start_connection(server_t *s, const pthread_attr_t *attr, int fd) {
         s->active++;
         SSL_CTX_up_ref(s->ctx);
         c->ctx = s->ctx;
+        c->next = NULL;
+        c->server = s;
+        c->fd = fd;
+        c->peer_ip = peer_ip;
+        c->open = true;
+        c->idle_since = now_ms();
+        c->busy_since = 0;
+        c->charged = 0;
+        c->large_since = 0;
+        c->established = false;
+        c->post_handshake_messages = 0;
+        atomic_store(&c->evicted, false);
     }
     pthread_mutex_unlock(&s->mu);
+    return c;
+}
+
+/* Takes ownership of `fd`. */
+static void start_connection(server_t *s, const pthread_attr_t *attr, int fd, uint32_t peer_ip) {
+    conn_t *c = take_slot(s, fd, peer_ip);
     if (c == NULL) {
+        make_room(s);
+        c = take_slot(s, fd, peer_ip);
+    }
+    if (c == NULL) {
+        add_count(s, COUNT_REFUSED);
         close(fd);
         return;
     }
-    c->next = NULL;
-    c->server = s;
-    c->fd = fd;
-    int one = 1;
+    int one = 1, buffer = SOCKET_BUFFER_BYTES;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof buffer);
     if (pthread_create(&c->thread, attr, connection_main, c) == 0) return;
-    close(fd);
     SSL_CTX_free(c->ctx);
     c->ctx = NULL;
     pthread_mutex_lock(&s->mu);
+    c->open = false;
     c->next = s->free_list;
     s->free_list = c;
     s->active--;
+    s->counts[COUNT_REFUSED]++;
     pthread_mutex_unlock(&s->mu);
+    close(fd);
 }
 
 static void *accept_main(void *arg) {
@@ -625,9 +965,11 @@ static void *accept_main(void *arg) {
         if (n == 0) continue;
         bool pause = n < 0 && errno != EINTR;
         if (n > 0) {
-            int fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            struct sockaddr_in peer = {0};
+            socklen_t len = sizeof peer;
+            int fd = accept4(s->listen_fd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (fd >= 0) {
-                start_connection(s, have_attr ? &attr : NULL, fd);
+                start_connection(s, have_attr ? &attr : NULL, fd, ntohl(peer.sin_addr.s_addr));
                 continue;
             }
             pause = !transient(errno) && errno != ECONNABORTED;
@@ -676,8 +1018,10 @@ static bool open_listener(server_t *s, uint32_t ip, uint16_t port, const report_
         report_errno(r, SUBJECT_BIND, "cannot create a socket", errno);
         return false;
     }
-    int one = 1;
+    int one = 1, buffer = SOCKET_BUFFER_BYTES;
     (void)setsockopt(s->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    /* Accepted sockets inherit it; set later it would not limit the window already offered. */
+    (void)setsockopt(s->listen_fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof buffer);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(ip)};
     socklen_t len = sizeof addr;
     if (bind(s->listen_fd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
@@ -697,7 +1041,7 @@ static bool init_sync(server_t *s) {
         pthread_mutex_destroy(&s->mu);
         return false;
     }
-    bool ok = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 && pthread_cond_init(&s->all_done, &attr) == 0;
+    bool ok = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 && pthread_cond_init(&s->finished, &attr) == 0;
     pthread_condattr_destroy(&attr);
     if (!ok) pthread_mutex_destroy(&s->mu);
     return ok;
@@ -715,7 +1059,7 @@ static void destroy(server_t *s) {
     close_if_open(s->kill_ev);
     SSL_CTX_free(s->ctx);
     free(s->slots);
-    pthread_cond_destroy(&s->all_done);
+    pthread_cond_destroy(&s->finished);
     pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -728,7 +1072,8 @@ static server_t *from_handle(uint64_t handle) { return (server_t *)(uintptr_t)ha
  */
 uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
                             const uint8_t *cert, size_t cert_len, uint8_t *key, size_t key_len,
-                            uint32_t max_connections, int64_t handshake_ms, int64_t first_byte_ms, int64_t idle_ms,
+                            uint32_t max_connections, uint64_t budget_bytes, uint64_t large_bytes,
+                            int64_t handshake_ms, int64_t first_byte_ms,
                             uint32_t *subject, uint8_t *text, size_t text_len) {
     report_t r = {.text = text, .len = text_len, .subject = subject};
     *subject = SUBJECT_SYSTEM;
@@ -737,7 +1082,7 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
     SSL_CTX *ctx = load_pair(cert, cert_len, key, key_len, &r); /* first, so the key is always wiped */
     if (ctx == NULL) return 0;
     if (port > UINT16_MAX || upstream_port == 0 || upstream_port > UINT16_MAX || max_connections == 0 ||
-        max_connections > MAX_CONNECTIONS || handshake_ms <= 0 || first_byte_ms <= 0 || idle_ms <= 0) {
+        max_connections > MAX_CONNECTIONS || large_bytes < 2 * CHUNK || budget_bytes < large_bytes || handshake_ms <= 0 || first_byte_ms <= 0) {
         report(&r, SUBJECT_SYSTEM, "invalid argument", NULL);
         SSL_CTX_free(ctx);
         return 0;
@@ -760,7 +1105,11 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
     s->upstream_port = (uint16_t)upstream_port;
     s->handshake_ms = handshake_ms;
     s->first_byte_ms = first_byte_ms;
-    s->idle_ms = idle_ms;
+    s->budget = budget_bytes;
+    s->large_bytes = large_bytes;
+    /* A quarter stays for requests of medium size. */
+    uint64_t large_max = budget_bytes / 4 * 3 / large_bytes;
+    s->large_max = large_max == 0 ? 1 : large_max > MAX_CONNECTIONS ? MAX_CONNECTIONS : (uint32_t)large_max;
     s->listen_fd = -1;
     s->stop_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     s->quiesce_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -771,6 +1120,7 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
         destroy(s);
         return 0;
     }
+    s->slot_count = slots;
     for (uint32_t i = 0; i < slots; i++) {
         s->slots[i].next = s->free_list;
         s->free_list = &s->slots[i];
@@ -825,6 +1175,35 @@ uint32_t marrow_whtls_reload(uint64_t handle, const uint8_t *cert, size_t cert_l
     return 1;
 }
 
+/* Copies the running totals in the order of enum count, and the latest handshake failure. */
+void marrow_whtls_counts(uint64_t handle, uint64_t *counts, size_t len, uint8_t *text, size_t text_len) {
+    if (handle == 0) return;
+    server_t *s = from_handle(handle);
+    pthread_mutex_lock(&s->mu);
+    for (size_t i = 0; i < len; i++) counts[i] = i < COUNTS ? s->counts[i] : 0;
+    if (text_len > 0) snprintf((char *)text, text_len, "%s", s->last_failure);
+    pthread_mutex_unlock(&s->mu);
+}
+
+static int64_t seconds_between(const ASN1_TIME *from, const ASN1_TIME *to) {
+    int days = 0, seconds = 0; /* a NULL time means now */
+    if (ASN1_TIME_diff(&days, &seconds, from, to) != 1) return 0;
+    return (int64_t)days * 86400 + seconds;
+}
+
+/* Seconds until the certificate in service expires, negative once it has, and its whole lifetime. */
+void marrow_whtls_expiry(uint64_t handle, int64_t *remaining, int64_t *lifetime) {
+    *remaining = 0;
+    *lifetime = 0;
+    if (handle == 0) return;
+    server_t *s = from_handle(handle);
+    pthread_mutex_lock(&s->mu);
+    X509 *leaf = SSL_CTX_get0_certificate(s->ctx);
+    *remaining = seconds_between(NULL, X509_get0_notAfter(leaf));
+    *lifetime = seconds_between(X509_get0_notBefore(leaf), X509_get0_notAfter(leaf));
+    pthread_mutex_unlock(&s->mu);
+}
+
 /* Closes the listener. Accepted connections go on. Calling it again does nothing. */
 void marrow_whtls_stop_accept(uint64_t handle) {
     if (handle == 0) return;
@@ -850,16 +1229,16 @@ void marrow_whtls_free(uint64_t handle, int64_t grace_ms) {
 
     if (grace_ms < 0) grace_ms = 0;
     if (grace_ms > 60000) grace_ms = 60000;
-    int64_t until = now_ms() + grace_ms;
-    struct timespec deadline = {.tv_sec = until / 1000, .tv_nsec = (until % 1000) * 1000000};
+    struct timespec deadline;
+    deadline_after(grace_ms, &deadline);
     pthread_mutex_lock(&s->mu);
-    while (s->active > 0 && pthread_cond_timedwait(&s->all_done, &s->mu, &deadline) != ETIMEDOUT) {}
+    while (s->active > 0 && pthread_cond_timedwait(&s->finished, &s->mu, &deadline) != ETIMEDOUT) {}
     pthread_mutex_unlock(&s->mu);
 
     atomic_store(&s->killed, true);
     raise_event(s->kill_ev);
     pthread_mutex_lock(&s->mu);
-    while (s->active > 0) pthread_cond_wait(&s->all_done, &s->mu);
+    while (s->active > 0) pthread_cond_wait(&s->finished, &s->mu);
     pthread_mutex_unlock(&s->mu);
     reap(s);
     destroy(s);

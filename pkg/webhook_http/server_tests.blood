@@ -79,41 +79,54 @@ priv fn sample_key_pem(tag: str) -> str {
     "-----BEGIN PRIVATE KEY-----\n${tag}\n-----END PRIVATE KEY-----\n"
 }
 
-test "AC-505 CertReloader loads, detects changes, increments generation, and preserves active cert on bad reload via MemFs" {
+test "AC-505 CertReloader returns a pair until it is accepted, then only a different one" {
     provide { std.sys.MemFs } {
         let cert_path = "/certs/tls.crt"
         let key_path = "/certs/tls.key"
+        let reloader = CertReloader.new(cert_path, key_path)
 
         // Missing file fails cleanly
-        assert (try CertReloader.load(cert_path, key_path)).is_err()
+        assert (try reloader.next()).is_err()
 
         std.sys.Fs.make_dir_all("/certs")?
         std.sys.write_text(cert_path, sample_cert_pem("V1_CERT"))?
         std.sys.write_text(key_path, sample_key_pem("V1_KEY"))?
+        for _ in 0..2 {
+            let .Some(pair) = reloader.next()? else { assert false; return }
+            assert pair.generation == 1u64
+            assert pair.cert_pem.contains("V1_CERT")
+            assert holds(pair.key_pem, "V1_KEY")
+        }
+        reloader.accept(1u64)
+        assert reloader.next()? is .None
 
-        // Initial load -> generation 1
-        let reloader = CertReloader.load(cert_path, key_path)?
-        assert reloader.generation() == 1u64
-        assert reloader.current().cert_pem.contains("V1_CERT")
-        assert reloader.current().key_pem.contains("V1_KEY")
-
-        // No-op reload returns false without incrementing generation
-        assert !reloader.reload_if_changed()?
-        assert reloader.generation() == 1u64
-
-        // Updated cert + key increments generation to 2
-        std.sys.write_text(cert_path, sample_cert_pem("V2_CERT"))?
+        // Only the key changes
         std.sys.write_text(key_path, sample_key_pem("V2_KEY"))?
-        assert reloader.reload_if_changed()?
-        assert reloader.generation() == 2u64
-        assert reloader.current().cert_pem.contains("V2_CERT")
-        assert reloader.current().key_pem.contains("V2_KEY")
+        let .Some(second) = reloader.next()? else { assert false; return }
+        assert second.generation == 2u64
+        assert holds(second.key_pem, "V2_KEY")
 
-        // Corrupt/empty PEM update is rejected while preserving V2 active bundle
+        // A malformed file is an error, and going back to the accepted pair is a change again
         std.sys.write_text(cert_path, "not-a-valid-pem")?
-        assert (try reloader.reload_if_changed()).is_err()
-        assert reloader.generation() == 2u64
-        assert reloader.current().cert_pem.contains("V2_CERT")
+        assert (try reloader.next()).is_err()
+        std.sys.write_text(cert_path, sample_cert_pem("V1_CERT"))?
+        std.sys.write_text(key_path, sample_key_pem("V1_KEY"))?
+        let .Some(third) = reloader.next()? else { assert false; return }
+        assert third.generation == 3u64
+    }
+}
+
+test "the private key is neither shown nor kept after wiping" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/certs")?
+        std.sys.write_text("/certs/tls.crt", sample_cert_pem("CERT"))?
+        std.sys.write_text("/certs/tls.key", sample_key_pem("TOPSECRET"))?
+        let reloader = CertReloader.new("/certs/tls.crt", "/certs/tls.key")
+        let .Some(pair) = reloader.next()? else { assert false; return }
+        assert !std.text.show(pair).contains("TOPSECRET")
+        assert !std.text.show(reloader).contains("TOPSECRET")
+        pair.wipe()
+        assert pair.key_pem.is_empty()
     }
 }
 
