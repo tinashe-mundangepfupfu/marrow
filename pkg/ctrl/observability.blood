@@ -43,6 +43,11 @@ priv struct DepthEntry {
     depth: u64,
 }
 
+priv struct LeaderEntry {
+    controller: str,
+    leading: bool,
+}
+
 priv struct ApiCounterEntry {
     verb: str,
     resource: str,
@@ -82,6 +87,7 @@ priv struct MetricsState {
     reconcile_counts: Vec<ReconcileCounterEntry>,
     reconcile_durations: Vec<HistogramEntry>,
     workqueue_depths: Vec<DepthEntry>,
+    leaders: Vec<LeaderEntry>,
     api_requests: Vec<ApiCounterEntry>,
     api_durations: Vec<HistogramEntry>,
 }
@@ -132,6 +138,7 @@ pub fn MetricsRegistry.new() -> MetricsRegistry {
         reconcile_counts: [],
         reconcile_durations: [],
         workqueue_depths: [],
+        leaders: [],
         api_requests: [],
         api_durations: [],
     }
@@ -196,6 +203,19 @@ pub fn MetricsRegistry.set_workqueue_depth(r: MetricsRegistry, controller: str, 
             controller: controller.clone(),
             depth: depth,
         })
+    }
+}
+
+/// Sets gauge `marrow_leader{controller}` to `1` while this process leads and `0` while it waits.
+pub fn MetricsRegistry.set_leader(r: MetricsRegistry, controller: str, leading: bool) {
+    r.state.with_mutex { mut st =>
+        for i in 0..st.leaders.len() {
+            if st.leaders[i].controller == controller {
+                st.leaders[i].leading = leading
+                return
+            }
+        }
+        st.leaders.push(LeaderEntry { controller: controller.clone(), leading: leading })
     }
 }
 
@@ -405,6 +425,34 @@ pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
                 push_prom_escaped(mut out, depths[i].controller)
                 out.push_str("\"} ")
                 out.push_u64(depths[i].depth)
+                out.push_byte('\n')
+            }
+        }
+
+        if !st.leaders.is_empty() {
+            let leaders: Vec<LeaderEntry> = []
+            for i in 0..st.leaders.len() {
+                leaders.push(LeaderEntry {
+                    controller: st.leaders[i].controller.clone(),
+                    leading: st.leaders[i].leading,
+                })
+            }
+            leaders.sort_by { a, b =>
+                if a.controller < b.controller {
+                    Ordering.Less
+                } else if a.controller > b.controller {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            out.push_str("# HELP marrow_leader Whether this process holds the leader lease (1) or waits for it (0).\n")
+            out.push_str("# TYPE marrow_leader gauge\n")
+            for i in 0..leaders.len() {
+                out.push_str("marrow_leader{controller=\"")
+                push_prom_escaped(mut out, leaders[i].controller)
+                out.push_str("\"} ")
+                out.push_u64(if leaders[i].leading { 1u64 } else { 0u64 })
                 out.push_byte('\n')
             }
         }
@@ -807,21 +855,22 @@ priv fn sanitize_event_name_segment(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "event" }
 }
 
-priv fn build_k8s_event_json(component: str, event: RecordedEvent, event_name: str, ts: str) -> str {
+priv fn build_k8s_event_json(component: str, event: RecordedEvent, ns: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("apiVersion", "v1")
     w.field_str("kind", "Event")
     w.key("metadata")
     w.begin_object()
-    w.field_str("name", event_name)
-    w.field_str("namespace", event.ns)
+    // The API server picks the name, so two processes can never choose the same one.
+    w.field_str("generateName", "${sanitize_event_name_segment(event.involved_name)}.")
+    w.field_str("namespace", ns)
     w.end_object()
     w.key("involvedObject")
     w.begin_object()
     w.field_str("kind", event.involved_kind)
     w.field_str("name", event.involved_name)
-    w.field_str("namespace", event.ns)
+    w.field_str("namespace", ns)
     if !event.involved_uid.is_empty() {
         w.field_str("uid", event.involved_uid)
     }
@@ -833,29 +882,32 @@ priv fn build_k8s_event_json(component: str, event: RecordedEvent, event_name: s
     w.begin_object()
     w.field_str("component", component)
     w.end_object()
-    w.field_str("firstTimestamp", ts)
-    w.field_str("lastTimestamp", ts)
+    w.field_str("firstTimestamp", event.timestamp)
+    w.field_str("lastTimestamp", event.timestamp)
     w.field_u64("count", 1)
     w.end_object()
     w.finish()
 }
 
 /// Live `EventRecorder` layer emitting core `v1` `Event` objects via `marrow.kube.Api`.
-pub layer EventRecorder.Live(component: str): EventRecorder needs { marrow.kube.Api } {
+///
+/// Recording is best effort: a rejected event is logged as a warning and never fails a reconcile.
+pub layer EventRecorder.Live(component: str): EventRecorder needs { marrow.kube.Api, std.Log } {
     fn record(event: RecordedEvent) {
-        let ts = event.timestamp.clone()
-        let base_name = sanitize_event_name_segment(event.involved_name)
-        let uid_seq = std.sync.next_unique_id()
-        let event_name = "$base_name.$uid_seq"
         let ns = if event.ns.is_empty() { "default" } else { event.ns.clone() }
-        let body = build_k8s_event_json(component, event, event_name, ts)
+        let body = build_k8s_event_json(component, event, ns)
         let gvr = marrow.core.Gvr.core("v1", "events")
         let created = try marrow.kube.Api.create(gvr, ns, body)
         match created {
             .Ok(_) => {}
             .Err(err) => {
-                // Best-effort event recording never aborts reconciliation.
-                let _ = err.is_retryable()
+                std.Log.warn("event not recorded", [
+                    std.log.Field.Str("component", component),
+                    std.log.Field.Str("namespace", ns),
+                    std.log.Field.Str("name", event.involved_name),
+                    std.log.Field.Str("reason", event.reason),
+                    std.log.Field.Str("error", std.text.show(err)),
+                ])
             }
         }
     }
