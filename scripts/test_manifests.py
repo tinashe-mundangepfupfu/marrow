@@ -35,6 +35,22 @@ def kustomize(target):
     return documents(subprocess.check_output(["kubectl", "kustomize", ROOT / target], text=True))
 
 
+def role_rules(text):
+    """The rules of a Role. Helm and Kustomize order and indent the keys differently."""
+    rules, values = [], None
+    for line in text.split("\nrules:\n")[1].splitlines():
+        if not line.startswith((" ", "-")):
+            break
+        item = line.strip()
+        if key := re.fullmatch(r"(- )?(\w+):", item):
+            if key[1]:
+                rules.append({})
+            values = rules[-1].setdefault(key[2], [])
+        elif item:
+            values.append(item.removeprefix("- ").strip('"'))
+    return rules
+
+
 class Manager(unittest.TestCase):
     def test_default_is_two_replicas_with_leader_election(self):
         chart, base = render(), kustomize("config/default")
@@ -48,10 +64,11 @@ class Manager(unittest.TestCase):
             self.assertIn("minAvailable: 1\n", docs["PodDisruptionBudget", "marrow-cronjob"])
             role = docs["Role", "marrow-cronjob"]
             # Only its own lease. RBAC cannot limit `create` by name.
-            self.assertRegex(role, r"- leases\n +verbs:\n +- create\n(?! +- )")
-            self.assertRegex(role, r"- leases\n +resourceNames:\n +- marrow-cronjob-leader\n"
-                                   r" +verbs:\n +- get\n +- update\n(?! +- )")
-            self.assertEqual(role.count("- leases\n"), 2)
+            self.assertCountEqual([rule for rule in role_rules(role) if "leases" in rule["resources"]], [
+                {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["create"]},
+                {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
+                 "resourceNames": ["marrow-cronjob-leader"], "verbs": ["get", "update"]},
+            ])
         self.assertEqual({key for key in chart}, {
             (kind, "marrow-cronjob") for kind in (
                 "ServiceAccount", "Role", "RoleBinding", "Service", "Deployment", "PodDisruptionBudget")})
