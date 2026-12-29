@@ -51,6 +51,8 @@ The manifests run two replicas with `--leader-elect`. One leads and does the wor
 - **Rolling update.** New replicas start before old ones stop. A version that cannot read the API never becomes ready, so its rollout stalls while the old replicas keep working.
 - **One replica** works too, with `replicaCount=1` in the chart. It still uses the lease, and the chart then leaves out the PodDisruptionBudget, which would block node drains. With Kustomize, remove the budget yourself.
 
+The lease is in the namespace given with `--ns`. An operator that watches all namespaces keeps it in the namespace of its own pod. Set `--leader-elect-namespace` for another one. To change it on a running operator, scale to zero first: replicas that use different namespaces do not see each other's lease, so two could lead.
+
 Scrape each pod, not the Service, which answers for a random replica.
 
 | Metric | Meaning |
@@ -92,11 +94,11 @@ The workflow pushes a Linux AMD64 image with provenance and SBOM by digest only,
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.4.0 \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.4.1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
 sha256sum -c SHA256SUMS
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.4.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
+  --version 0.4.1 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
 ```
 
 Choose one deployment owner. [Flux](../config/gitops/flux.yaml) uses an OCIRepository and HelmRelease. [Argo CD](../config/gitops/argocd.yaml) requires the GHCR chart repository configured for Helm OCI, an existing CRD installed separately with `make install`, and a manual sync. Both examples pin the chart version. Review CRD changes separately on upgrade.

@@ -1,0 +1,303 @@
+namespace marrow.kube
+
+/// A Job as an operator might declare it: the stored object has more fields than this.
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PartialJobSpec {
+    parallelism: u64 = 1,
+    @std.Json(omit_empty)
+    suspend: Option<bool> = .None,
+    @std.Json(omit_empty)
+    ttl_seconds_after_finished: Option<u64> = .None,
+    @std.Json(omit_empty)
+    resources: Option<PartialResources> = .None,
+    @std.Json(omit_empty)
+    containers: Vec<PartialContainer> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PartialResources { cpu: str = "" }
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PartialContainer { name: str = "", image: str = "" }
+
+@derive(std.Eq, std.Show, Copy, std.Json)
+priv struct PartialJobStatus { active: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PartialJob {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: PartialJobSpec = PartialJobSpec {},
+    @std.Json(omit_empty)
+    status: Option<PartialJobStatus> = .None,
+}
+
+impl Resource for PartialJob {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("batch", "v1", "Job") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("batch", "v1", "jobs") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: PartialJob) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+priv const STORED_JOB: str = "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"metadata\":{\"name\":\"j\",\"namespace\":\"default\",\"labels\":{\"example.io/a~b\":\"1\",\"keep\":\"yes\"}},\"spec\":{\"parallelism\":1,\"suspend\":true,\"backoffLimit\":18446744073709551615,\"serviceAccountName\":\"runner\",\"resources\":{\"cpu\":\"1\",\"memory\":\"1Gi\"},\"containers\":[{\"name\":\"main\",\"image\":\"a\",\"command\":[\"run\"]}]}}"
+
+priv fn job_cluster() -> MemoryCluster fails { Error } {
+    let cluster = MemoryCluster.new()
+        .with_resource(Resource.gvr<PartialJob>(), ResourceOptions.namespaced_with_status())
+        .with_resource(Resource.gvr<TestClusterPolicy>(), ResourceOptions.cluster_scoped())
+    errdefer cluster.close()
+    let _ = cluster.seed_json(Resource.gvr<PartialJob>(), "default", STORED_JOB)?
+    cluster.reset_counters()
+    cluster
+}
+
+priv fn raw_job() -> str needs { Api } fails { Error } {
+    Api.get(Resource.gvr<PartialJob>(), "default", "j")?
+}
+
+test "modify keeps the fields the type does not declare" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster), SplitApi.FromApi } {
+        let _ = std.sys.Clock.now()
+        let got = modify<PartialJob>("default", "j") { job =>
+            let next = job.clone()
+            next.spec.parallelism = 4
+            next.spec.resources = .Some(PartialResources { cpu: "2" })
+            next
+        }?
+        assert got.spec.parallelism == 4
+        let raw = raw_job()?
+        assert raw.contains("\"parallelism\":4")
+        assert raw.contains("\"backoffLimit\":18446744073709551615")
+        assert raw.contains("\"serviceAccountName\":\"runner\"")
+        assert raw.contains("\"cpu\":\"2\"")
+        assert raw.contains("\"memory\":\"1Gi\"")
+        // The list did not change, so what its items hold beyond the type stays too.
+        assert raw.contains("\"command\":[\"run\"]")
+
+        // The same through the narrow capabilities.
+        let narrow = write_modify<PartialJob>("default", "j") { job =>
+            let next = job.clone()
+            next.spec.parallelism = 5
+            next
+        }?
+        assert narrow.spec.parallelism == 5
+        assert raw_job()?.contains("\"backoffLimit\"")
+    }
+}
+
+test "replace and replace_status delete the fields the type does not declare" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let _ = patch_status<PartialJob>("default", "j", .Merge, "{\"status\":{\"active\":1,\"ready\":1}}")?
+        assert raw_job()?.contains("\"ready\":1")
+        let job = get<PartialJob>("default", "j")?
+        job.status = .Some(PartialJobStatus { active: 2 })
+        let _ = replace_status<PartialJob>(job)?
+        let after_status = raw_job()?
+        assert after_status.contains("\"active\":2")
+        assert !after_status.contains("\"ready\"")
+        // Only the status is replaced.
+        assert after_status.contains("\"backoffLimit\"")
+
+        let again = get<PartialJob>("default", "j")?
+        again.spec.parallelism = 4
+        let _ = replace<PartialJob>(again)?
+        let after = raw_job()?
+        assert !after.contains("backoffLimit")
+        assert !after.contains("serviceAccountName")
+    }
+}
+
+test "modify without a change sends no write" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let before = raw_job()?
+        let got = modify<PartialJob>("default", "j") { job => job.clone() }?
+        assert got.metadata.name == "j"
+        assert cluster.write_count() == 0
+        assert raw_job()? == before
+    }
+}
+
+test "modify reports a conflict and changes nothing when the object changed or was recreated" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    let gvr = Resource.gvr<PartialJob>()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let raced = try modify<PartialJob>("default", "j") { job =>
+            // Another writer gets in between the read and the write.
+            let _ = Api.patch(gvr, "default", "j", .Merge, "{\"spec\":{\"parallelism\":7}}")?
+            let next = job.clone()
+            next.spec.parallelism = 4
+            next
+        }
+        let .Err(conflict) = raced else { assert false; return }
+        assert conflict.is_conflict()
+        assert raw_job()?.contains("\"parallelism\":7")
+
+        let recreated = try modify<PartialJob>("default", "j") { job =>
+            Api.delete(gvr, "default", "j", DeleteOptions.new())?
+            let _ = Api.create(gvr, "default", STORED_JOB)?
+            let next = job.clone()
+            next.spec.parallelism = 4
+            next
+        }
+        let .Err(replaced) = recreated else { assert false; return }
+        assert replaced.is_conflict()
+        assert raw_job()?.contains("\"parallelism\":1")
+
+        let deleted = try modify<PartialJob>("default", "j") { job =>
+            Api.delete(gvr, "default", "j", DeleteOptions.new())?
+            let next = job.clone()
+            next.spec.parallelism = 4
+            next
+        }
+        let .Err(gone) = deleted else { assert false; return }
+        assert gone.is_not_found()
+    }
+}
+
+test "modify removes cleared fields and map keys" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let got = modify<PartialJob>("default", "j") { job =>
+            let next = job.clone()
+            next.spec.suspend = .None
+            next.metadata.labels = marrow.core.StringMap.new()
+            next.metadata.set_label("keep", "yes")
+            next.metadata.set_label("x~1/y", "2")
+            next
+        }?
+        assert got.spec.suspend.is_none()
+        assert got.metadata.label("example.io/a~b").is_none()
+        assert got.metadata.label("x~1/y") == .Some("2")
+        assert got.metadata.label("keep") == .Some("yes")
+        assert !raw_job()?.contains("suspend")
+    }
+}
+
+test "modify refuses to change what identifies the object" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        for field in ["name", "namespace", "uid", "resourceVersion", "kind"] {
+            let refused = try modify<PartialJob>("default", "j") { job =>
+                let next = job.clone()
+                next.spec.parallelism = 4
+                if field == "name" { next.metadata.name = "other" }
+                if field == "namespace" { next.metadata.ns = "other" }
+                if field == "uid" { next.metadata.uid = "" }
+                if field == "resourceVersion" { next.metadata.resource_version = "" }
+                if field == "kind" { next.type_meta.kind = "Other" }
+                next
+            }
+            let .Err(err) = refused else { assert false; return }
+            assert err is .InvalidRequest { .. }
+            assert std.text.show(err).contains(field)
+        }
+        assert cluster.write_count() == 0
+    }
+}
+
+test "modify passes on the caller's own error without writing" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let refused = try modify<PartialJob>("default", "j") { _job =>
+            fail Error.invalid_request("not today", "")
+        }
+        let .Err(err) = refused else { assert false; return }
+        assert std.text.show(err).contains("not today")
+        assert cluster.write_count() == 0
+    }
+}
+
+test "modify ignores the namespace of a cluster-scoped type" {
+    let cluster = job_cluster()?
+    defer cluster.close()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        let _ = cluster.seed_json(Resource.gvr<TestClusterPolicy>(), "", "{\"apiVersion\":\"policy.marrow.io/v1\",\"kind\":\"ClusterPolicy\",\"metadata\":{\"name\":\"p\"},\"spec\":{\"enforced\":true,\"extra\":1}}")?
+        let got = modify<TestClusterPolicy>("ignored", "p") { policy =>
+            let next = policy.clone()
+            next.spec.enforced = false
+            next
+        }?
+        assert !got.spec.enforced
+        assert Api.get(Resource.gvr<TestClusterPolicy>(), "", "p")?.contains("\"extra\":1")
+    }
+}
+
+test "modify sends a merge patch with the resourceVersion it read" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+    let stored = "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"metadata\":{\"name\":\"j\",\"namespace\":\"default\",\"resourceVersion\":\"41\"},\"spec\":{\"suspend\":true,\"backoffLimit\":3}}"
+    script.push_response(HttpResponse.new(200, stored))
+    script.push_response(HttpResponse.new(200, stored))
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let _ = modify<PartialJob>("default", "j") { job =>
+            let next = job.clone()
+            next.spec.suspend = .None
+            next.metadata.set_label("a/b", "c")
+            next
+        }?
+    }
+    let reqs = script.recorded_requests()
+    assert reqs.len() == 2
+    assert reqs[1].method == .Patch
+    assert reqs[1].path_and_query == "/apis/batch/v1/namespaces/default/jobs/j"
+    assert reqs[1].header_view("Content-Type") == .Some("application/merge-patch+json")
+    // The type's own default for parallelism is not in the stored object and is not sent.
+    assert reqs[1].body == "{\"metadata\":{\"labels\":{\"a/b\":\"c\"},\"resourceVersion\":\"41\"},\"spec\":{\"suspend\":null}}"
+}
+
+test "a merge patch between two encodings holds only what differs" {
+    // Before, after and the patch, empty when nothing is sent.
+    let cases = [
+        ("{\"a\":1,\"b\":null}", "{\"b\":null,\"a\":1}", ""),
+        ("{\"a\":null}", "{\"a\":2}", "{\"a\":2}"),
+        ("{\"a\":2}", "{\"a\":null}", "{\"a\":null}"),
+        ("{\"a\":{\"b\":1}}", "{\"a\":{}}", "{\"a\":{\"b\":null}}"),
+        ("{}", "{\"a\":{}}", "{\"a\":{}}"),
+        ("{\"a\":{\"b\":1}}", "{\"a\":[1]}", "{\"a\":[1]}"),
+        ("{\"a\":[{\"b\":1}]}", "{\"a\":[{\"b\":2}]}", "{\"a\":[{\"b\":2}]}"),
+        ("{\"n\":18446744073709551615}", "{\"n\":18446744073709551614}", "{\"n\":18446744073709551614}"),
+        ("{\"x/y\":1,\"~\":2,\"z\":3}", "{\"z\":3,\"x/y\":4}", "{\"~\":null,\"x/y\":4}"),
+    ]
+    for i in 0..cases.len {
+        let (before, after, want) = cases[i]
+        let got = merge_patch_between(.Null, parse_json_val(before)?, parse_json_val(after)?, "")?
+        assert (if got is .Some(patch) { encode_json_val(patch) } else { "" }) == want
+    }
+}
+
+test "modify needs a resourceVersion to guard the write" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+    script.push_response(HttpResponse.new(200, "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"metadata\":{\"name\":\"j\"},\"spec\":{}}"))
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let refused = try modify<PartialJob>("default", "j") { job =>
+            let next = job.clone()
+            next.spec.parallelism = 2
+            next
+        }
+        let .Err(err) = refused else { assert false; return }
+        assert err is .InvalidRequest { .. }
+    }
+    assert script.recorded_requests().len() == 1
+}

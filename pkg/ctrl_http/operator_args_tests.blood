@@ -30,3 +30,21 @@ test "OperatorArgs parses operator overrides and derives the leader lease" {
         .with_cache(false)
         .with_leader_elect("batch", "example-leader", "")
 }
+
+test "The lease is kept in the watched namespace, or the operator's own one, unless a flag sets it" {
+    let cases: Vec<(Vec<str>, str)> = [
+        (["--leader-elect", "--ns", "batch"], "batch"),
+        (["--leader-elect", "--ns", "batch", "--leader-elect-namespace", "ops"], "ops"),
+        (["--leader-elect", "--leader-elect-namespace", "ops"], "ops"),
+        (["--leader-elect"], "own"),
+    ]
+    for i in 0..cases.len() {
+        let (argv, lease_ns) = cases[i].clone()
+        let config = cli.parse_versioned<OperatorArgs>("example", "1.0", argv)?.config("example")
+        let .Some(lease) = provide { std.sys.Env.Test } { build_manager_config(config, "own") }.leader_election else {
+            assert false
+            return
+        }
+        assert lease.ns == lease_ns
+    }
+}

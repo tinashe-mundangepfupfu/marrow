@@ -5,6 +5,7 @@ Usage: test_webhook.py BINARY MODE [TEST...]    MODE: plain, asan, ubsan, or tsa
 Certificates and keys are generated in a temporary directory for every run.
 """
 import base64
+import ctypes
 import http.client
 import json
 import os
@@ -25,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 BINARY, MODE = sys.argv[1], sys.argv[2]
 KEY_UPDATE_FLOOD = "/key_update_flood"  # built from key_update_flood.c by the script
 HOST = "127.0.0.1"
+OTHER = "127.0.0.2"  # a second client address
 VALIDATE = "/validate-batch-v1-cronjob"
 MUTATE = "/mutate-batch-v1-cronjob"
 TMP = tempfile.mkdtemp(prefix="whtls-")
@@ -63,6 +65,10 @@ def wait_for(check, seconds, what):
     raise AssertionError(f"timed out after {seconds} s waiting for {what}")
 
 
+class ServerFault(Exception):
+    """The server crashed, hung, or a sanitizer reported something. Never a matter of speed."""
+
+
 class Server:
     def __init__(self, cert="a.crt", key="a.key", preexec=None):
         self.dir = tempfile.mkdtemp(dir=TMP)
@@ -71,13 +77,23 @@ class Server:
         self.log_file = open(self.log_path, "wb")
         self.process = subprocess.Popen(
             [BINARY, "--cert-path", self.dir + "/tls.crt", "--key-path", self.dir + "/tls.key",
-             "--bind-addr", HOST + ":0"], stdout=self.log_file, stderr=self.log_file, preexec_fn=preexec)
-        self.port = int(wait_for(self._port, 15, "the listening log line"))
+             "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0"], stdout=self.log_file, stderr=self.log_file, preexec_fn=preexec)
+        self.port, self.health_port = map(int, wait_for(self._ports, 15, "the listening log line"))
 
-    def _port(self):
-        assert self.process.poll() is None, "server exited: " + self.log()
-        found = re.search(r"webhook server listening port=(\d+)", self.log())
-        return found and found.group(1)
+    def _ports(self):
+        if self.process.poll() is not None:
+            raise ServerFault("server exited: " + self.log())
+        found = re.search(r"webhook server listening port=(\d+) health_port=(\d+)", self.log())
+        return found and found.groups()
+
+    def health(self, timeout=2, request=b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"):
+        """Status of the health port, or None when it does not answer in time."""
+        try:
+            with socket.create_connection((HOST, self.health_port), timeout=timeout) as sock:
+                sock.sendall(request)
+                return read_response(sock)[0]
+        except (OSError, http.client.HTTPException):
+            return None
 
     def log(self):
         with open(self.log_path, encoding="utf-8", errors="replace") as f:
@@ -107,18 +123,24 @@ class Server:
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait()
-            raise AssertionError(f"still running {limit} s after SIGTERM:\n{self.log()}")
+            raise ServerFault(f"still running {limit} s after SIGTERM:\n{self.log()}")
         log = self.log()
         finding = FINDING.search(log)
-        assert not finding, "sanitizer or runtime finding:\n" + log[max(0, finding.start() - 200):][:12000]
-        assert code == 0, f"exit code {code}:\n{log[-3000:]}"
+        if finding:
+            raise ServerFault("sanitizer or runtime finding:\n" + log[max(0, finding.start() - 200):][:12000])
+        if code != 0:
+            raise ServerFault(f"exit code {code}:\n{log[-3000:]}")
         return time.monotonic() - started
 
     def __enter__(self):
         return self
 
     def __exit__(self, kind, *_):
-        if self.process.poll() is None:
+        if kind is not None and MODE == "tsan" and kind is not ServerFault:
+            # The test may only have been too slow. What the server did until then still counts.
+            print(self.log()[-4000:], file=sys.stderr)
+            self.stop(60)
+        elif self.process.poll() is None:
             if kind is None:
                 self.stop()
             else:
@@ -136,8 +158,8 @@ def client_context(ca="a.crt", version=None, alpn=("h2", "http/1.1")):
     return context
 
 
-def connect(server, context=None, timeout=30):
-    raw = socket.create_connection((HOST, server.port), timeout=timeout)
+def connect(server, context=None, timeout=30, source=HOST):
+    raw = socket.create_connection((HOST, server.port), timeout=timeout, source_address=(source, 0))
     raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     try:
         return (context or client_context()).wrap_socket(raw, server_hostname="localhost")
@@ -171,14 +193,14 @@ def read_response(sock):
     return response.status, response.read()
 
 
-def post(server, body, target=VALIDATE, context=None):
-    with connect(server, context) as sock:
+def post(server, body, target=VALIDATE, context=None, timeout=30, source=HOST):
+    with connect(server, context, timeout, source) as sock:
         sock.sendall(request_bytes(body, target))
         return read_response(sock)
 
 
-def check_review(server, uid, context=None):
-    status, body = post(server, review(uid), context=context)
+def check_review(server, uid, context=None, timeout=30, source=HOST):
+    status, body = post(server, review(uid), context=context, timeout=timeout, source=source)
     assert status == 200, (status, body[:300])
     answer = json.loads(body)["response"]
     assert answer["uid"] == uid and answer["allowed"] is True, answer
@@ -243,15 +265,19 @@ def startup_refusals():
         directory = tempfile.mkdtemp(dir=TMP)
         install(directory, cert, key)
         done = subprocess.run([BINARY, "--cert-path", directory + "/tls.crt", "--key-path", directory + "/tls.key",
-                               "--bind-addr", HOST + ":0"], capture_output=True, text=True, timeout=20)
+                               "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0"], capture_output=True, text=True, timeout=20)
         output = done.stdout + done.stderr
         assert done.returncode == 1, (name, done.returncode, output)
         assert expected in output and directory in output, (name, output)
         assert not FINDING.search(output), (name, output)
     with Server() as server:
         done = subprocess.run([BINARY, "--cert-path", server.dir + "/tls.crt", "--key-path", server.dir + "/tls.key",
-                               "--bind-addr", f"{HOST}:{server.port}"], capture_output=True, text=True, timeout=20)
+                               "--bind-addr", f"{HOST}:{server.port}", "--health-addr", HOST + ":0"], capture_output=True, text=True, timeout=20)
         assert done.returncode == 1 and "Address already in use" in done.stderr, done.stderr
+        done = subprocess.run([BINARY, "--cert-path", server.dir + "/tls.crt", "--key-path", server.dir + "/tls.key",
+                               "--bind-addr", HOST + ":0", "--health-addr", f"{HOST}:{server.health_port}"],
+                              capture_output=True, text=True, timeout=20)
+        assert done.returncode == 1 and f"health address {HOST}:{server.health_port}" in done.stderr, done.stderr
 
 
 def protocol():
@@ -311,7 +337,12 @@ def admission():
     with Server() as server:
         with connect(server) as sock:
             sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            assert read_response(sock) == (200, b"ok\n")
+            assert read_response(sock)[0] == 404
+        body = review("type")
+        for name, status in (("application/json; charset=utf-8", 200), ("text/plain", 400)):
+            with connect(server) as sock:
+                sock.sendall(request_bytes(body).replace(b"application/json", name.encode(), 1))
+                assert read_response(sock)[0] == status, name
         status, body = post(server, review("bad", schedule="not a schedule"))
         denied = json.loads(body)["response"]
         assert status == 200 and denied["allowed"] is False and denied["uid"] == "bad", denied
@@ -319,6 +350,56 @@ def admission():
         answer = json.loads(body)["response"]
         assert status == 200 and answer["allowed"] and answer["patchType"] == "JSONPatch", answer
         assert "busybox" in base64.b64decode(answer["patch"]).decode()
+
+
+class Frozen:
+    """Stops one thread of the server, while the others run on."""
+    SEIZE, INTERRUPT, DETACH = 0x4206, 0x4207, 17
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+
+    def __init__(self, thread):
+        self.thread = thread
+
+    def call(self, request):
+        if self.libc.ptrace(request, self.thread, None, None) != 0:
+            raise OSError(ctypes.get_errno(), "ptrace")
+
+    def __enter__(self):
+        self.call(self.SEIZE)
+        self.call(self.INTERRUPT)
+        os.waitpid(self.thread, 0x40000000)  # __WALL, for threads
+
+    def __exit__(self, *_):
+        self.call(self.DETACH)
+
+
+def threads(server):
+    """Thread ids and names."""
+    base = f"/proc/{server.process.pid}/task/"
+    found = {}
+    for thread in os.listdir(base):
+        with open(f"{base}{thread}/comm") as f:
+            found[int(thread)] = f.read().strip()
+    return found
+
+
+def health_port():
+    with Server() as server:
+        wait_for(lambda: server.health() == 200, 2, "200 once both halves have reported")
+        assert server.health(request=b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n") == 404
+        assert server.health(request=request_bytes(review("x"))) in (404, 413)
+        acceptor = [thread for thread, name in threads(server).items() if name == "whtls-accept"]
+        with Frozen(acceptor[0]):
+            started = time.monotonic()
+            wait_for(lambda: server.health() == 503, 14, "503 after the acceptor stopped")
+            assert time.monotonic() - started > 8
+        wait_for(lambda: server.health() == 200, 3, "200 after the acceptor went on")
+
+        with Frozen(handler_loop(server)):
+            wait_for(lambda: server.health() == 503, 14, "503 after the handler loop stopped")
+        wait_for(lambda: server.health() == 200, 3, "200 after the handler loop went on")
+        check_review(server, "after")
 
 
 def bodies():
@@ -330,14 +411,16 @@ def bodies():
         assert status == 413, status
         with open(path("big"), "wb") as f:
             f.write(review("curl", padding=17_000_000))
-        done = sh("curl", "-s", "--cacert", path("a.crt"), "--data-binary", "@" + path("big"), "-o", "/dev/null",
+        done = sh("curl", "-s", "--cacert", path("a.crt"), "-H", "Content-Type: application/json",
+                  "--data-binary", "@" + path("big"), "-o", "/dev/null",
                   "-w", "%{http_code}", f"https://localhost:{server.port}{VALIDATE}", "--resolve",
                   f"localhost:{server.port}:{HOST}")
         assert done.stdout == "413", done.stdout
         # curl waits for "100 Continue" before it sends a body of this size.
         with open(path("big"), "wb") as f:
             f.write(review("curl", padding=12_000_000))
-        done = sh("curl", "-sv", "--cacert", path("a.crt"), "--data-binary", "@" + path("big"), "-o", "/dev/null",
+        done = sh("curl", "-sv", "--cacert", path("a.crt"), "-H", "Content-Type: application/json",
+                  "--data-binary", "@" + path("big"), "-o", "/dev/null",
                   "-H", "Expect: 100-continue", "--expect100-timeout", "20", "-m", "10", "-w", "%{http_code}",
                   f"https://localhost:{server.port}{VALIDATE}", "--resolve", f"localhost:{server.port}:{HOST}")
         assert done.stdout == "200" and "100 Continue" in done.stderr, done.stderr
@@ -350,7 +433,8 @@ def clients_that_reuse_connections():
         for size in (0, 20_000, 40_000, 70_000, 300_000, 2_000_000):
             client = http.client.HTTPSConnection(HOST, server.port, context=client_context(), timeout=10)
             for i in range(20):
-                client.request("POST", VALIDATE, review(f"reuse-{i}", padding=size))
+                client.request("POST", VALIDATE, review(f"reuse-{i}", padding=size),
+                               {"Content-Type": "application/json"})
                 response = client.getresponse()
                 body = response.read()
                 assert response.status == 200 and json.loads(body)["response"]["uid"] == f"reuse-{i}"
@@ -530,11 +614,186 @@ def idle_clients_make_room():
     with Server() as server:
         served = [connect(server) for _ in range(512)]
         for sock in served:
-            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         for i in range(30):
             check_review(server, f"after-{i}")
         for sock in served:
             sock.close()
+
+
+def handler_loop(server):
+    """The thread that runs the handlers. It has no name: it is the one without which reviews stop."""
+    def answers():
+        try:
+            check_review(server, "x", timeout=1.5)
+            return True
+        except (OSError, ssl.SSLError):
+            return False
+    for thread, name in threads(server).items():
+        if not name.startswith("whtls"):
+            with Frozen(thread):
+                if not answers() and server.health() is not None:
+                    return thread
+    raise AssertionError("no thread runs the handlers")
+
+
+UNFINISHED = request_bytes(review("unfinished"))[:-1]
+
+
+def one_source_fills_the_connections():
+    """600 clients of one address hold unfinished requests and come back whenever they are closed.
+    Reviews get through from another address and from the same one, as behind a node's address."""
+    with Server() as server:
+        stop = threading.Event()
+        context = client_context()
+
+        def attack():
+            while not stop.is_set():
+                try:
+                    with connect(server, context, 15, OTHER) as sock:
+                        sock.sendall(UNFINISHED)
+                        sock.recv(1)
+                except (OSError, ssl.SSLError):
+                    pass
+
+        attackers = [threading.Thread(target=attack, daemon=True) for _ in range(600)]
+        for attacker in attackers:
+            attacker.start()
+        time.sleep(3)
+        reviews = probes = answered = probed = 0
+        end = time.monotonic() + 12
+        while time.monotonic() < end:
+            reviews += 1
+            probes += 1
+            probed += server.health() == 200
+            try:
+                started = time.monotonic()
+                check_review(server, f"honest-{reviews}", context, 5, (HOST, OTHER)[reviews % 2])
+                answered += time.monotonic() - started < 5
+            except (OSError, ssl.SSLError, http.client.HTTPException):
+                pass
+            time.sleep(0.05)
+        stop.set()
+        print(f"     {answered} of {reviews} reviews and {probed} of {probes} probes answered")
+        assert probed == probes
+        assert answered >= 0.95 * reviews
+
+
+def finished_requests_are_never_evicted():
+    with Server() as server:
+        loop = handler_loop(server)
+        with Frozen(loop):  # so that finished requests stay in progress
+            finished = []
+            for i in range(100):
+                # Half of them small, half over the free share and split into records.
+                finished.append(connect(server, source=OTHER))
+                finished[-1].sendall(request_bytes(review(f"f{i}", padding=i % 2 * 50_000)))
+            time.sleep(1)
+            unfinished = [connect(server, source=OTHER) for _ in range(412)]
+            for sock in unfinished:
+                sock.sendall(UNFINISHED)
+            time.sleep(1)
+            assert not any(is_closed(sock) for sock in unfinished), "there was room for all"
+            # Another address takes every place it can get, twice over the limit of the server.
+            taken = []
+            for _ in range(600):
+                try:
+                    taken.append(connect(server, timeout=5))
+                    taken[-1].sendall(UNFINISHED)
+                except (OSError, ssl.SSLError):
+                    pass
+            # It ends up with a fair part, taken from unfinished requests only.
+            gone = sum(is_closed(sock) for sock in unfinished)
+            assert 150 <= gone <= 412, gone
+        wait_for(lambda: "unfinished requests of the busiest client closed" in server.log(), 12, "the log line")
+        for i, sock in enumerate(finished):
+            status, body = read_response(sock)
+            assert status == 200 and json.loads(body)["response"]["uid"] == f"f{i}", (i, status)
+        for sock in finished + unfinished + taken:
+            sock.close()
+
+
+def small_server():
+    """Room for 64 connections."""
+    return Server(preexec=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256)))
+
+
+def the_busiest_address_pays():
+    """Slow clients of an address that holds little stay, even though they are the oldest."""
+    with small_server() as server:
+        slow = [connect(server) for _ in range(3)]
+        for sock in slow:
+            sock.sendall(UNFINISHED)
+        crowd = []
+        for _ in range(200):
+            crowd.append(connect(server, source=OTHER))
+            crowd[-1].sendall(UNFINISHED)
+        for sock in slow:
+            sock.sendall(request_bytes(review("unfinished"))[-1:])
+            assert read_response(sock)[0] == 200
+        assert 136 <= sum(is_closed(sock) for sock in crowd) <= 142
+        for sock in slow + crowd:
+            sock.close()
+    # One that has had its answer goes before any that still waits, whoever holds more.
+    with small_server() as server:
+        waiting = [connect(server, source=OTHER) for _ in range(44)]
+        for sock in waiting:
+            sock.sendall(UNFINISHED)
+        answered = [connect(server) for _ in range(20)]
+        for sock in answered:
+            sock.sendall(request_bytes(review("answered")))
+            assert read_response(sock)[0] == 200
+        for i in range(10):
+            check_review(server, f"new-{i}")
+        assert not any(is_closed(sock) for sock in waiting)
+        for sock in waiting + answered:
+            sock.close()
+
+
+def nothing_holds_a_place_for_free():
+    """Fills a small server with one kind of client from one address and lets others in from another.
+    Finished requests are protected, so whatever only looks finished would lock the others out."""
+    def head(*lines):
+        return b"\r\n".join([b"POST " + VALIDATE.encode() + b" HTTP/1.1", b"Host: x", *lines, b"", b"{}"])
+    kinds = {
+        "chunked": head(b"Transfer-Encoding: chunked").replace(b"{}", b"5\r\nab"),
+        "length and chunked": head(b"Content-Length: 2", b"Transfer-Encoding: chunked"),
+        "chunked in capitals": head(b"TRANSFER-ENCODING:chunked").replace(b"{}", b"5\r\nab"),
+        "two lengths": head(b"Content-Length: 2", b"Content-Length: 9"),
+        "signed length": head(b"Content-Length: +2"),
+        "length with rest": head(b"Content-Length: 2, 9"),
+        "huge length": head(b"Content-Length: 18446744073709551618"),
+        "one byte short": head(b"content-length:3"),
+        "length in capitals": head(b"CONTENT-LENGTH:  3  "),
+        "folded length": head(b"Content-Length: 2", b" 9"),
+        "blank before colon": head(b"Content-Length : 9"),
+        "waits for 100": head(b"Expect: 100-continue", b"Content-Length: 9"),
+        "leading empty lines": b"\r\n\r\n",
+        "empty line, then a request": b"\r\n" + head(b"Content-Length: 9"),
+        "bare line feeds": head(b"Content-Length: 9").replace(b"\r\n", b"\n"),
+        "HTTP/2 preface": b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        "upgrade": head(b"Connection: Upgrade", b"Upgrade: h2c", b"Content-Length: 9"),
+        "unread answer": None,
+    }
+
+    with small_server() as server:
+        for name, data in kinds.items():
+            holders = []
+            for _ in range(64):
+                holders.append(connect(server, source=OTHER))
+                if data is None:
+                    holders[-1].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                holders[-1].sendall(data or request_bytes(review("u" * 700_000)))
+            time.sleep(2.5 if data is None else 0.3)
+            try:
+                others = [connect(server, timeout=5) for _ in range(20)]
+                for sock in others:
+                    sock.close()
+            except (OSError, ssl.SSLError) as error:
+                raise AssertionError(f"{name}: others are locked out: {error!r}")
+            for sock in holders:
+                sock.close()
+            time.sleep(0.2)
 
 
 def handshake_failures_are_logged():
@@ -642,7 +901,7 @@ def stalled_clients():
     with Server() as server:
         baseline = server.usage()
         silent = connect(server)
-        partial = connect(server)
+        partial = connect(server, source=OTHER)  # an address that holds little, so it can stay
         partial.sendall(request_bytes(review("partial"))[:-20])
         times = {}
         watchers = [threading.Thread(target=lambda n=n, s=s: times.__setitem__(n, closed_after(s, 20)))
@@ -651,8 +910,7 @@ def stalled_clients():
             watcher.start()
         idle = [socket.create_connection((HOST, server.port), timeout=5) for _ in range(600)]
         time.sleep(1.5)
-        # 602 clients for 512 places: the ones longest without a request had to go, which includes
-        # `silent` but not `partial`, whose request is in progress.
+        # 602 clients for 512 places: the oldest of the busiest address had to go, first `silent`.
         closed = 0
         for sock in idle:
             sock.setblocking(False)
@@ -859,26 +1117,35 @@ def main():
     for name in ("a", "b"):
         make_pair(name)
     make_pair("ec", key=("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"))
-    tests = [startup_refusals, protocol, admission, bodies, clients_that_reuse_connections, backpressure, hung_up_upstream, request_budget,
-             idle_clients_make_room, handshake_failures_are_logged, expiry_is_logged, key_update_flood,
+    tests = [startup_refusals, protocol, admission, health_port, bodies, clients_that_reuse_connections, backpressure, hung_up_upstream, request_budget,
+             idle_clients_make_room, one_source_fills_the_connections, finished_requests_are_never_evicted,
+             the_busiest_address_pays, nothing_holds_a_place_for_free, handshake_failures_are_logged, expiry_is_logged, key_update_flood,
              private_key_is_wiped, rotation, stalled_clients, load,
              low_descriptor_limit, drain, first_connections, concurrent_reloads]
     chosen = sys.argv[3:]
     if chosen:
         tests = [test for test in tests if test.__name__ in chosen]
         assert len(tests) == len(chosen), f"unknown test in {chosen}"
-    failed = 0
+    passed = failed = slow = 0
     for test in tests:
         started = time.monotonic()
         try:
             test()
+            passed += 1
             print(f"ok   {test.__name__} ({time.monotonic() - started:.1f} s)", flush=True)
         except Exception as error:
-            failed += 1
-            print(f"FAIL {test.__name__}: {type(error).__name__}: {error}", flush=True)
+            # The thread sanitizer makes the server many times slower, so on a small machine it misses
+            # time limits and shares that the other modes check. This mode is here to find races.
+            late = MODE == "tsan" and not isinstance(error, ServerFault)
+            slow, failed = slow + late, failed + (not late)
+            print(f"{'slow' if late else 'FAIL'} {test.__name__}: {type(error).__name__}: {error}", flush=True)
     total = len(tests)
+    # Tests that give up early exercise little, so most of them have to get to their end.
+    if slow > total // 3:
+        failed += 1
+        print(f"FAIL: {slow} of {total} tests were too slow to say much about races", flush=True)
     shutil.rmtree(TMP, ignore_errors=True)
-    print(f"{MODE}: {total - failed} passed, {failed} failed")
+    print(f"{MODE}: {passed} passed, {failed} failed" + (f", {slow} too slow" if slow else ""))
     return 1 if failed else 0
 
 

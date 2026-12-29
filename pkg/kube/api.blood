@@ -297,19 +297,59 @@ pub fn create<T: Resource + std.Json>(ns: str, obj: T) -> T needs { Api } fails 
 
 /// Replaces an existing typed resource `T` using its `metadata.namespace` and `metadata.name` via
 /// `Api`.
-pub fn update<T: Resource + std.Json>(obj: T) -> T needs { Api } fails { Error } {
+///
+/// The stored object becomes exactly `obj`: every field that `T` does not declare is deleted. Use
+/// `modify<T>` unless `T` declares the whole object.
+pub fn replace<T: Resource + std.Json>(obj: T) -> T needs { Api } fails { Error } {
     let meta = Resource.meta(obj)
     if meta.name.is_empty() {
         fail Error.InvalidRequest {
-            message: "cannot update resource with empty metadata.name",
-            hint: "set metadata.name before calling kube.update",
+            message: "cannot replace resource with empty metadata.name",
+            hint: "set metadata.name before calling kube.replace",
         }
     }
     let ns = effective_ns<T>(meta.ns)
     let name = meta.name.clone()
     let body = std.json.encode(obj)
     let raw = Api.update(Resource.gvr<T>(), ns, name, body)?
-    decode_typed<T>(raw, "kube.update")?
+    decode_typed<T>(raw, "kube.replace")?
+}
+
+/// The normal way to change an object.
+///
+/// Reads the object, lets `change` return an edited copy, and sends only the fields that differ.
+/// Fields that `T` does not declare keep their stored value.
+///
+/// When the object changed after it was read, fails with a conflict (`Error.is_conflict`) and
+/// changes nothing. It does not retry: let the reconciler return the error and run again. When
+/// `change` changes nothing, no write is sent. Needs the RBAC verbs `get` and `patch`, and `list` to
+/// change a list of objects: the stored items are then read once more, past any cache.
+///
+/// - Items of a changed list keep their undeclared fields too. Items are followed by `name` when each
+///   has its own. Otherwise an equal item is the same one, and an item that differs is the edited one
+///   at the same place. When that is unclear and an undeclared field could get lost, the call fails
+///   before it writes. Removing items is fine, but not together with adding or renaming others.
+/// - Clearing an optional field, or removing a map key, removes it with everything below it.
+/// - `change` must leave `apiVersion`, `kind` and the name, namespace, uid and resourceVersion in
+///   `metadata` alone. Otherwise the call fails before it writes.
+/// - Where `T` has a `/status` subresource, the API server ignores status changes made here. Use
+///   `patch_status<T>`.
+pub fn modify<T: Resource + std.Json>(
+    ns: str,
+    name: str,
+    change: (T) -> T fails E,
+) -> T needs { Api } fails { Error, E } {
+    let current = get<T>(ns, name)?
+    let changed = change(current)?
+    let .Some(edit) = edit_between<T>(current, changed)? else { return current }
+    let raw = if changes_items(edit.known, edit.next) {
+        let found = Api.list(Resource.gvr<T>(), effective_ns<T>(ns), stored_object_query(name))?
+        stored_object(found, name, edit.version)?
+    } else {
+        JsonVal.Null
+    }
+    let body = patch_of_edit(edit, raw)?
+    patch<T>(ns, name, .Merge, body)?
 }
 
 /// Patches a typed resource `T` via `Api`.
@@ -325,19 +365,22 @@ pub fn patch_status<T: Resource + std.Json>(ns: str, name: str, patch_type: marr
 }
 
 /// Replaces only the `/status` subresource of typed resource `T` via `Api`.
-pub fn update_status<T: Resource + std.Json>(obj: T) -> T needs { Api } fails { Error } {
+///
+/// The stored status becomes exactly `obj.status`: every status field that `T` does not declare is
+/// deleted. Use `patch_status<T>` with a `.Merge` patch unless `T` declares the whole status.
+pub fn replace_status<T: Resource + std.Json>(obj: T) -> T needs { Api } fails { Error } {
     let meta = Resource.meta(obj)
     if meta.name.is_empty() {
         fail Error.InvalidRequest {
-            message: "cannot update status of resource with empty metadata.name",
-            hint: "set metadata.name before calling kube.update_status",
+            message: "cannot replace status of resource with empty metadata.name",
+            hint: "set metadata.name before calling kube.replace_status",
         }
     }
     let ns = effective_ns<T>(meta.ns)
     let name = meta.name.clone()
     let body = std.json.encode(obj)
     let raw = Api.update_status(Resource.gvr<T>(), ns, name, body)?
-    decode_typed<T>(raw, "kube.update_status")?
+    decode_typed<T>(raw, "kube.replace_status")?
 }
 
 /// Performs Server-Side Apply for typed resource `T` via `Api`.
@@ -396,19 +439,41 @@ pub fn write_create<T: Resource + std.Json>(ns: str, obj: T) -> T needs { WriteA
 }
 
 /// Replaces an existing typed resource `T` using only the narrow `WriteApi` capability.
-pub fn write_update<T: Resource + std.Json>(obj: T) -> T needs { WriteApi } fails { Error } {
+///
+/// The stored object becomes exactly `obj`: every field that `T` does not declare is deleted. Use
+/// `write_modify<T>` unless `T` declares the whole object.
+pub fn write_replace<T: Resource + std.Json>(obj: T) -> T needs { WriteApi } fails { Error } {
     let meta = Resource.meta(obj)
     if meta.name.is_empty() {
         fail Error.InvalidRequest {
-            message: "cannot update resource with empty metadata.name",
-            hint: "set metadata.name before calling kube.write_update",
+            message: "cannot replace resource with empty metadata.name",
+            hint: "set metadata.name before calling kube.write_replace",
         }
     }
     let ns = effective_ns<T>(meta.ns)
     let name = meta.name.clone()
     let body = std.json.encode(obj)
     let raw = WriteApi.update(Resource.gvr<T>(), ns, name, body)?
-    decode_typed<T>(raw, "kube.write_update")?
+    decode_typed<T>(raw, "kube.write_replace")?
+}
+
+/// `modify<T>` using only the narrow `ReadApi` and `WriteApi` capabilities.
+pub fn write_modify<T: Resource + std.Json>(
+    ns: str,
+    name: str,
+    change: (T) -> T fails E,
+) -> T needs { ReadApi, WriteApi } fails { Error, E } {
+    let current = read_get<T>(ns, name)?
+    let changed = change(current)?
+    let .Some(edit) = edit_between<T>(current, changed)? else { return current }
+    let raw = if changes_items(edit.known, edit.next) {
+        let found = ReadApi.list(Resource.gvr<T>(), effective_ns<T>(ns), stored_object_query(name))?
+        stored_object(found, name, edit.version)?
+    } else {
+        JsonVal.Null
+    }
+    let body = patch_of_edit(edit, raw)?
+    write_patch<T>(ns, name, .Merge, body)?
 }
 
 /// Patches a typed resource `T` using only the narrow `WriteApi` capability.
@@ -436,19 +501,22 @@ pub fn status_patch<T: Resource + std.Json>(ns: str, name: str, patch_type: marr
 }
 
 /// Replaces only the `/status` subresource of `T` using only the narrow `StatusApi` capability.
-pub fn status_update<T: Resource + std.Json>(obj: T) -> T needs { StatusApi } fails { Error } {
+///
+/// The stored status becomes exactly `obj.status`: every status field that `T` does not declare is
+/// deleted. Use `status_patch<T>` with a `.Merge` patch unless `T` declares the whole status.
+pub fn status_replace<T: Resource + std.Json>(obj: T) -> T needs { StatusApi } fails { Error } {
     let meta = Resource.meta(obj)
     if meta.name.is_empty() {
         fail Error.InvalidRequest {
-            message: "cannot update status of resource with empty metadata.name",
-            hint: "set metadata.name before calling kube.status_update",
+            message: "cannot replace status of resource with empty metadata.name",
+            hint: "set metadata.name before calling kube.status_replace",
         }
     }
     let ns = effective_ns<T>(meta.ns)
     let name = meta.name.clone()
     let body = std.json.encode(obj)
     let raw = StatusApi.update_status(Resource.gvr<T>(), ns, name, body)?
-    decode_typed<T>(raw, "kube.status_update")?
+    decode_typed<T>(raw, "kube.status_replace")?
 }
 
 /// Opens a watch stream for resource `T` using only the narrow `WatchApi` capability.

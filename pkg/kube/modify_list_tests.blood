@@ -1,0 +1,259 @@
+namespace marrow.kube
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct SeenEnv {
+    name: str = "",
+    @std.Json(omit_empty)
+    value: str = "",
+}
+
+/// `note` has no `omit_empty`, so an unset one is encoded as `null`.
+@derive(std.Eq, std.Show, std.Json)
+priv struct SeenContainer {
+    name: str = "",
+    image: str = "latest",
+    note: Option<str> = .None,
+    @std.Json(omit_empty)
+    env: Vec<SeenEnv> = [],
+}
+
+/// A list item without a name, as in container ports or ingress rules.
+@derive(std.Eq, std.Show, std.Json)
+priv struct SeenRule { host: str = "", weight: u64 = 1 }
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct SeenPodSpec {
+    @std.Json(omit_empty)
+    containers: Vec<SeenContainer> = [],
+    @std.Json(omit_empty)
+    rules: Vec<SeenRule> = [],
+    @std.Json(omit_empty)
+    args: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct SeenPod {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: SeenPodSpec = SeenPodSpec {},
+}
+
+impl Resource for SeenPod {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("", "v1", "Pod") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("", "v1", "pods") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: SeenPod) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+priv fn seen_container(name: str, image: str) -> SeenContainer {
+    SeenContainer { name: name.clone(), image: image.clone() }
+}
+
+priv fn seen_rule(host: str, weight: u64) -> SeenRule { SeenRule { host: host.clone(), weight: weight } }
+
+/// Answers `get` the way a cache of typed objects does: without the fields the type does not declare.
+layer ReadApi.FromTypedCache: ReadApi needs { Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error } {
+        std.json.encode(decode_typed<SeenPod>(Api.get(gvr, ns, name)?, "cache")?)
+    }
+    fn list(gvr: marrow.core.Gvr, ns: str, options: ListOptions) -> RawList fails { Error } {
+        Api.list(gvr, ns, options)?
+    }
+}
+
+/// Stores a pod with `spec`, runs `change` on its spec, and returns the spec stored afterwards.
+/// A refused change must leave the pod as it was.
+priv fn after_modify(spec: str, change: (SeenPodSpec) -> SeenPodSpec) -> str fails { Error } {
+    let cluster = MemoryCluster.new().with_resource(Resource.gvr<SeenPod>(), ResourceOptions.namespaced())
+    defer cluster.close()
+    let gvr = Resource.gvr<SeenPod>()
+    let _ = cluster.seed_json(gvr, "d", "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p\",\"namespace\":\"d\"},\"spec\":${spec}}")?
+    // A neighbour, so that reading the wrong object would show.
+    let _ = cluster.seed_json(gvr, "d", "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"a\",\"namespace\":\"d\"},\"spec\":{\"containers\":[{\"name\":\"main\",\"wrong\":1}]}}")?
+    cluster.reset_counters()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster), ReadApi.FromTypedCache, WriteApi.FromApi } {
+        let _ = std.sys.Clock.now()
+        let result = try write_modify<SeenPod>("d", "p") { pod =>
+            SeenPod { spec: change(pod.spec), ..pod.clone() }
+        }
+        let stored = json_obj_get_cloned(parse_json_val(Api.get(gvr, "d", "p")?)?, "spec") ?? JsonVal.Null
+        if result is .Err(err) {
+            assert cluster.write_count() == 0
+            assert stored == parse_json_val(spec)?
+            fail err.clone()
+        }
+        encode_json_val(stored)
+    }
+}
+
+/// The message of the refusal, `""` when the change went through.
+priv fn refusal(spec: str, change: (SeenPodSpec) -> SeenPodSpec) -> str {
+    let result = try after_modify(spec, change)
+    if result is .Err(err) {
+        if err is .InvalidRequest { message, .. } { return message.clone() }
+        return "another error"
+    }
+    ""
+}
+
+priv const TWO_CONTAINERS: str = "{\"containers\":[{\"name\":\"main\",\"image\":\"a\",\"command\":[\"run\"],\"env\":[{\"name\":\"A\",\"value\":\"1\"},{\"name\":\"B\",\"valueFrom\":{\"key\":\"k\"}}]},{\"name\":\"side\",\"image\":\"b\",\"tty\":true}]}"
+
+test "changing a list item keeps its undeclared fields at every depth" {
+    let got = after_modify(TWO_CONTAINERS) { spec =>
+        let next = spec.clone()
+        next.containers[0].image = "a2"
+        next.containers[0].env[0].value = "2"
+        next
+    }?
+    assert got == "{\"containers\":[{\"name\":\"main\",\"image\":\"a2\",\"command\":[\"run\"],\"env\":[{\"name\":\"A\",\"value\":\"2\"},{\"name\":\"B\",\"valueFrom\":{\"key\":\"k\"}}]},{\"name\":\"side\",\"image\":\"b\",\"tty\":true}]}"
+}
+
+test "adding, removing and reordering named items keeps the fields of those that stay" {
+    let reordered = after_modify(TWO_CONTAINERS) { spec =>
+        let next = spec.clone()
+        next.containers = [spec.containers[1].clone(), seen_container("new", "n"), spec.containers[0].clone()]
+        next.containers[0].image = "b2"
+        next
+    }?
+    assert reordered == "{\"containers\":[{\"name\":\"side\",\"image\":\"b2\",\"tty\":true},{\"name\":\"new\",\"image\":\"n\"},{\"name\":\"main\",\"image\":\"a\",\"command\":[\"run\"],\"env\":[{\"name\":\"A\",\"value\":\"1\"},{\"name\":\"B\",\"valueFrom\":{\"key\":\"k\"}}]}]}"
+
+    // Taking an item out is a decision, not a loss, also when the one that stays is edited.
+    let removed = after_modify(TWO_CONTAINERS) { spec =>
+        SeenPodSpec { containers: [seen_container("side", "b2")], ..spec.clone() }
+    }?
+    assert removed == "{\"containers\":[{\"name\":\"side\",\"image\":\"b2\",\"tty\":true}]}"
+    let emptied = after_modify(TWO_CONTAINERS) { spec => SeenPodSpec { containers: [], ..spec.clone() } }?
+    assert emptied == "{}"
+}
+
+test "a renamed item is refused when it would lose undeclared fields" {
+    let message = refusal(TWO_CONTAINERS) { spec =>
+        let next = spec.clone()
+        next.containers[1].name = "other"
+        next
+    }
+    assert message.contains("spec.containers")
+    assert message.contains("tty")
+    // Deep inside another item the error still says where.
+    let nested = refusal(TWO_CONTAINERS) { spec =>
+        let next = spec.clone()
+        next.containers[0].env[1].name = "C"
+        next
+    }
+    assert nested.contains("spec.containers[0].env")
+    assert nested.contains("valueFrom")
+    // With nothing undeclared in the item there is nothing to lose.
+    let free = after_modify("{\"containers\":[{\"name\":\"x\",\"image\":\"a\"}]}") { spec =>
+        SeenPodSpec { containers: [seen_container("y", "a")], ..spec.clone() }
+    }?
+    assert free == "{\"containers\":[{\"name\":\"y\",\"image\":\"a\"}]}"
+}
+
+priv const TWO_RULES: str = "{\"rules\":[{\"host\":\"a\",\"weight\":1,\"x\":1},{\"host\":\"b\",\"weight\":2,\"x\":2}]}"
+
+test "items without a name are followed by content and place" {
+    // One edited, all edited, edited to a value another item has.
+    let one = after_modify(TWO_RULES) { spec => SeenPodSpec { rules: [seen_rule("a", 1), seen_rule("c", 9)], ..spec.clone() } }?
+    assert one == "{\"rules\":[{\"host\":\"a\",\"weight\":1,\"x\":1},{\"host\":\"c\",\"weight\":9,\"x\":2}]}"
+    let all = after_modify(TWO_RULES) { spec => SeenPodSpec { rules: [seen_rule("a", 7), seen_rule("b", 7)], ..spec.clone() } }?
+    assert all == "{\"rules\":[{\"host\":\"a\",\"weight\":7,\"x\":1},{\"host\":\"b\",\"weight\":7,\"x\":2}]}"
+    // Moved, removed and added without an edit.
+    let moved = after_modify(TWO_RULES) { spec => SeenPodSpec { rules: [seen_rule("b", 2), seen_rule("a", 1), seen_rule("c", 3)], ..spec.clone() } }?
+    assert moved == "{\"rules\":[{\"host\":\"b\",\"weight\":2,\"x\":2},{\"host\":\"a\",\"weight\":1,\"x\":1},{\"host\":\"c\",\"weight\":3}]}"
+    let removed = after_modify(TWO_RULES) { spec => SeenPodSpec { rules: [seen_rule("b", 2)], ..spec.clone() } }?
+    assert removed == "{\"rules\":[{\"host\":\"b\",\"weight\":2,\"x\":2}]}"
+}
+
+test "items without a name are refused when it is unclear which is which" {
+    let unclear: Vec<Vec<SeenRule>> = [
+        // a removed, b edited, c added: by place alone, b would get the fields of a.
+        [seen_rule("b", 5), seen_rule("c", 3)],
+        // Moved and edited.
+        [seen_rule("b", 5), seen_rule("a", 1)],
+        // Both replaced.
+        [seen_rule("c", 5), seen_rule("d", 6)],
+        // Removed and edited.
+        [seen_rule("b", 5)],
+        // The weights changed places, or the hosts did.
+        [seen_rule("a", 2), seen_rule("b", 1)],
+    ]
+    for i in 0..unclear.len() {
+        let message = refusal(TWO_RULES) { spec => SeenPodSpec { rules: unclear[i].clone(), ..spec.clone() } }
+        assert message.contains("spec.rules")
+        assert message.contains("x")
+    }
+}
+
+test "an edited item without a name must fit its place from both sides" {
+    // Only the first rule has something to lose, so nothing but its own pairing can refuse.
+    let stored = "{\"rules\":[{\"host\":\"a\",\"weight\":1,\"x\":1},{\"host\":\"b\",\"weight\":2}]}"
+    // The rule in its place has the host of the other one.
+    assert refusal(stored) { spec => SeenPodSpec { rules: [seen_rule("b", 1), seen_rule("c", 9)], ..spec.clone() } }.contains("x")
+    // Its host is now in the other place.
+    assert refusal(stored) { spec => SeenPodSpec { rules: [seen_rule("c", 1), seen_rule("a", 9)], ..spec.clone() } }.contains("x")
+}
+
+test "items that look alike to the type are not mixed up" {
+    let twins = "{\"rules\":[{\"host\":\"a\",\"weight\":1,\"proto\":\"TCP\"},{\"host\":\"a\",\"weight\":1,\"proto\":\"UDP\"}]}"
+    // One of the two is gone, and the type cannot tell which.
+    assert refusal(twins) { spec => SeenPodSpec { rules: [seen_rule("a", 1)], ..spec.clone() } }.contains("proto")
+    let edited = after_modify(twins) { spec => SeenPodSpec { rules: [seen_rule("a", 2), seen_rule("a", 1)], ..spec.clone() } }?
+    assert edited == "{\"rules\":[{\"host\":\"a\",\"weight\":2,\"proto\":\"TCP\"},{\"host\":\"a\",\"weight\":1,\"proto\":\"UDP\"}]}"
+    let added = after_modify(twins) { spec => SeenPodSpec { rules: [seen_rule("a", 1), seen_rule("a", 1), seen_rule("a", 1)], ..spec.clone() } }?
+    assert added == "{\"rules\":[{\"host\":\"a\",\"weight\":1,\"proto\":\"TCP\"},{\"host\":\"a\",\"weight\":1,\"proto\":\"UDP\"},{\"host\":\"a\",\"weight\":1}]}"
+}
+
+test "a name used twice does not decide which item is meant" {
+    let mounts = "{\"containers\":[{\"name\":\"v\",\"image\":\"a\",\"x\":1},{\"name\":\"v\",\"image\":\"b\",\"x\":2}]}"
+    let got = after_modify(mounts) { spec => SeenPodSpec { containers: [seen_container("v", "a"), seen_container("v", "c")], ..spec.clone() } }?
+    assert got == "{\"containers\":[{\"name\":\"v\",\"image\":\"a\",\"x\":1},{\"name\":\"v\",\"image\":\"c\",\"x\":2}]}"
+}
+
+test "cleared fields and defaults of the type are left out of list items" {
+    let stored = "{\"containers\":[{\"name\":\"main\",\"note\":\"n\",\"x\":1},{\"name\":\"side\",\"image\":\"b\"}]}"
+    let got = after_modify(stored) { spec =>
+        let next = spec.clone()
+        next.containers[0].note = .None
+        next.containers[1].image = "c"
+        next
+    }?
+    assert got == "{\"containers\":[{\"name\":\"main\",\"x\":1},{\"name\":\"side\",\"image\":\"c\"}]}"
+}
+
+test "a list of plain values is sent as the caller left it" {
+    let got = after_modify("{\"args\":[\"a\",\"b\",\"a\"],\"x\":1}") { spec =>
+        SeenPodSpec { args: ["c", "a"], ..spec.clone() }
+    }?
+    assert got == "{\"args\":[\"c\",\"a\"],\"x\":1}"
+}
+
+test "modify reports a conflict when the object changes before its list items are read" {
+    let cluster = MemoryCluster.new().with_resource(Resource.gvr<SeenPod>(), ResourceOptions.namespaced())
+    defer cluster.close()
+    let gvr = Resource.gvr<SeenPod>()
+    let body = "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p\"},\"spec\":${TWO_CONTAINERS}}"
+    let _ = cluster.seed_json(gvr, "d", body)?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
+        let _ = std.sys.Clock.now()
+        cluster.reset_counters()
+        let raced = try modify<SeenPod>("d", "p") { pod =>
+            let _ = Api.patch(gvr, "d", "p", .Merge, "{\"spec\":{\"x\":1}}")?
+            let next = pod.clone()
+            next.spec.containers[0].image = "z"
+            next
+        }
+        let .Err(conflict) = raced else { assert false; return }
+        assert conflict.is_conflict()
+        assert cluster.write_count() == 1
+
+        let deleted = try modify<SeenPod>("d", "p") { pod =>
+            Api.delete(gvr, "d", "p", DeleteOptions.new())?
+            let next = pod.clone()
+            next.spec.containers[0].image = "z"
+            next
+        }
+        let .Err(gone) = deleted else { assert false; return }
+        assert gone.is_not_found()
+    }
+}

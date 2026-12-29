@@ -301,7 +301,7 @@ The release candidate at `444ada1` supersedes the first v0.2 measurements at `03
 
 The workspace passed `blood check`, `blood lint`, all 183 default tests and 128 VM tests across eight pure packages. Both binaries built, all six doctor checks passed, and the two public signature scans found no external type leaks. Linux CPU parsing has fixture coverage. Live collection ran on macOS.
 
-AC-605 exercises the real reconciler with a five-minute virtual horizon for periodic apply timers after injected faults stop. Timers due at the boundary still execute. Retries and finalizer cleanup remain subject to the normal convergence step limit. The default verification configuration continues to drain every timer.
+AC-605 exercises the real reconciler with a five-minute virtual horizon for periodic apply timers after injected faults stop. The proof requires a `create` on Jobs and runs under the operator's declared role. Before v0.4.1 the test cluster and the controller used different clocks, so the proof never created a Job. Timers due at the boundary still execute. Retries and finalizer cleanup remain subject to the normal convergence step limit. The default verification configuration continues to drain every timer.
 
 ### 6.5 v0.3 deployment and distribution
 

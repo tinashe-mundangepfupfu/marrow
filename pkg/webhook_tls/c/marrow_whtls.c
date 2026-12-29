@@ -2,7 +2,9 @@
  * TLS terminator for Marrow webhooks (Linux, OpenSSL 3).
  *
  * Accepts TLS connections and relays the decrypted bytes to a plain HTTP server on 127.0.0.1.
- * It never looks at the HTTP bytes and never calls into Blood.
+ * It never calls into Blood, and never changes or interprets the HTTP bytes it relays. It only
+ * counts them against the request's Content-Length, to know which connections still wait for their
+ * client. That is a hint for eviction and decides nothing else.
  *
  * One connection carries one request. The HTTP server announces that with "Connection: close", so
  * clients do not try to reuse a connection that is about to end, and everything a client sent is
@@ -13,6 +15,19 @@
  * Beyond MEDIUM_BYTES a request must first reserve room for one of the largest size. Without that,
  * several large requests could each hold a part of the budget and wait for the others forever.
  * Charges are given back only after the HTTP server has closed its side and freed the bytes.
+ *
+ * Slots: a connection occupies one of a fixed number of slots, and any thread may ask for it to end.
+ *   - Between take_slot and the push onto done_list, the slot belongs to its connection thread. Only
+ *     that thread closes fd, frees the SSL object and gives the slot back, each exactly once.
+ *   - The acceptor alone takes slots from free_list and, through reap, returns joined ones to it.
+ *     After the acceptor has ended, marrow_whtls_free reaps.
+ *   - Everybody else only asks: evict_locked sets `evicted` and calls shutdown, which releases
+ *     nothing. It holds mu and checks `open`, which the owner clears under mu before close, so it
+ *     can never hit a descriptor number that was closed or used again.
+ *   - An evicted slot is no candidate any more, so it is asked once.
+ *   - A connection whose request has arrived completely is never evicted for another one until its
+ *     answer has been on the way for ANSWER_GRACE_MS. Both sides decide under mu, so either the
+ *     request is complete first, or it is evicted first and its last bytes are never passed on.
  *
  * Threads: one acceptor plus one thread per connection. Every thread is joined, so none outlives
  * the handle. Only the owning connection thread ever touches an SSL object.
@@ -62,7 +77,9 @@
 #define CHUNK 16384
 #define MAX_PEM (1024 * 1024)
 #define MAX_CONNECTIONS 4096u
-#define LISTEN_BACKLOG 512
+/* The kernel's own limit, 4096 by default, applies too. When this queue overflows, new clients only
+ * try again after 1, then 3 seconds, which is long for a review. */
+#define LISTEN_BACKLOG 4096
 /* A connection uses at most three descriptors: client, relay end, and the HTTP server's end. */
 #define FDS_PER_CONNECTION 3u
 #define FDS_RESERVED 64u
@@ -85,13 +102,12 @@
 #define LARGE_TURN_MS 5000
 #define BUDGET_POLL_MS 20
 #define EVICTION_POLL_MS 1000
-/* A request may be sacrificed for a new connection after the API server's default timeout. */
-#define STALE_REQUEST_MS 10000
 #define EVICT_WAIT_MS 100
+/* How long a complete request stays protected once its answer has begun. The handler is done then, and
+ * a client that does not read must not hold a place for free. */
+#define ANSWER_GRACE_MS 1000
 /* Fixed sizes keep the kernel from growing buffers to megabytes per connection. */
 #define SOCKET_BUFFER_BYTES (64 * 1024)
-/* Sorts before every accept time: a connection that only waits for its client to close goes first. */
-#define FINISHED 1
 /* Key updates and the like. Real clients send next to none in the life of a connection. */
 #define MAX_POST_HANDSHAKE_MESSAGES 32
 
@@ -114,6 +130,17 @@ enum subject { SUBJECT_SYSTEM = 0, SUBJECT_CERT = 1, SUBJECT_KEY = 2, SUBJECT_PA
 
 struct server;
 
+/* Follows a request far enough to tell when it has arrived completely. */
+typedef struct {
+    enum { REQUEST_LINE, NAME, VALUE, BODY, COMPLETE, UNKNOWN } state;
+    char name[20];       /* start of the current header name, in lower case */
+    size_t name_len;     /* counts past the end of name; for the request line, only whether it has any */
+    bool after_cr;       /* the last byte was a CR */
+    bool has_length;
+    int digits;          /* of the length; -1 once other characters followed them */
+    uint64_t length;     /* Content-Length, then the body bytes still missing */
+} framing_t;
+
 typedef struct conn {
     struct server *server;
     SSL_CTX *ctx; /* one reference, owned by the slot until the thread takes it over */
@@ -123,15 +150,24 @@ typedef struct conn {
     struct conn *next; /* link in free_list or done_list; guarded by server->mu */
     /* Guarded by server->mu, because the acceptor and other connections read them to evict. */
     bool open;          /* fd is a live socket of a running thread */
-    int64_t idle_since; /* accept time, 0 during a request, FINISHED after its answer */
-    int64_t busy_since; /* when it began, 0 before */
+    int64_t accepted_at;
+    int64_t busy_since; /* when the request began, 0 before */
+    bool answered;      /* the answer is out; it only waits for the client to close */
+    bool complete;      /* the whole request has arrived, so the server owes the answer */
     size_t charged;     /* bytes of the budget this connection holds */
     int64_t large_since; /* when it reserved room for a large request, or 0 */
     atomic_bool evicted;
     /* Only used by the connection's own thread. */
     bool established;
     uint32_t post_handshake_messages;
+    framing_t framing;
 } conn_t;
+
+/* How many connections of one address could be evicted. Rebuilt for each decision. */
+typedef struct {
+    uint32_t ip;
+    uint32_t count; /* 0 marks an unused entry */
+} source_t;
 
 /* What happened to connections since the start. Kept in step with COUNT_* in server.blood. */
 enum count {
@@ -141,6 +177,7 @@ enum count {
     COUNT_TIMED_OUT,      /* requests not completed or not read in time */
     COUNT_HANDSHAKE,      /* failed handshakes */
     COUNT_ABUSE,          /* too many post-handshake messages */
+    COUNT_EVICTED_SOURCE, /* unfinished requests closed because their address held the most */
     COUNTS
 };
 
@@ -150,6 +187,8 @@ typedef struct server {
     SSL_CTX *ctx;            /* guarded by mu; the handle owns one reference */
     conn_t *slots;           /* fixed array; a slot is running, in free_list, or in done_list */
     uint32_t slot_count;
+    source_t *sources;       /* hash table for make_room; used by the acceptor only */
+    uint32_t source_mask;    /* its size less one; the size is a power of 2, at least twice slot_count */
     conn_t *free_list;       /* guarded by mu */
     conn_t *done_list;       /* finished threads that still have to be joined; guarded by mu */
     uint32_t active;         /* running connection threads; guarded by mu */
@@ -160,6 +199,7 @@ typedef struct server {
     size_t charged;          /* sum over the slots; guarded by mu */
     uint64_t counts[COUNTS]; /* guarded by mu */
     char last_failure[96];   /* latest failed handshake; guarded by mu */
+    atomic_int_least64_t acceptor_seen; /* now_ms() when the acceptor last did its work */
     atomic_bool killed;      /* same meaning as kill_ev, for loops that never have to wait */
     int listen_fd;
     /* eventfds that are written once and never read, so every poller sees them from then on. */
@@ -437,7 +477,6 @@ static void set_busy(conn_t *c) {
     server_t *s = c->server;
     pthread_mutex_lock(&s->mu);
     c->busy_since = now_ms();
-    c->idle_since = 0;
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -447,9 +486,21 @@ enum charge_result { CHARGED, NO_ROOM, NO_LARGE_TURN };
 static void set_finished(conn_t *c) {
     server_t *s = c->server;
     pthread_mutex_lock(&s->mu);
-    c->idle_since = FINISHED;
+    c->answered = true;
+    c->complete = false;
     pthread_mutex_unlock(&s->mu);
 }
+
+/* While `complete` is set, nothing may evict this connection for another. */
+static void set_complete(conn_t *c, bool complete) {
+    server_t *s = c->server;
+    pthread_mutex_lock(&s->mu);
+    c->complete = complete;
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* Whether `c` may be closed to make room for others; needs mu. */
+static bool evictable(conn_t *c) { return c->open && !atomic_load(&c->evicted) && !c->complete; }
 
 /* Charges `c` for `forwarded` request bytes, or says what it has to wait for. */
 static enum charge_result try_charge(conn_t *c, size_t forwarded) {
@@ -491,6 +542,7 @@ static void release_charge(conn_t *c) {
  * Closes the oldest request that holds what `reason` says is missing, possibly the caller's own.
  * Honest requests finish quickly, so the oldest one is the most likely to be stalling on purpose.
  * Does nothing while an evicted one has not given its share back, or a large one is in its turn.
+ * Complete requests are left alone: they give their share back as soon as they are answered.
  */
 static void evict_oldest_holder(server_t *s, enum charge_result reason) {
     int64_t now = now_ms();
@@ -502,13 +554,93 @@ static void evict_oldest_holder(server_t *s, enum charge_result reason) {
         if (c->charged == 0) continue;
         if (reason == NO_LARGE_TURN && (c->large_since == 0 || now - c->large_since < LARGE_TURN_MS)) continue;
         if (atomic_load(&c->evicted)) one_is_leaving = true;
-        else if (victim == NULL || c->busy_since < victim->busy_since) victim = c;
+        else if (evictable(c) && (victim == NULL || c->busy_since < victim->busy_since)) victim = c;
     }
     if (victim != NULL && !one_is_leaving) {
         s->counts[COUNT_EVICTED_BUDGET]++;
         evict_locked(victim);
     }
     pthread_mutex_unlock(&s->mu);
+}
+
+/* ---- Request framing ------------------------------------------------------------------------ */
+
+static void end_of_name(framing_t *f) {
+    static const char length[] = "content-length", transfer[] = "transfer-encoding";
+    if (f->name_len == sizeof transfer - 1 && memcmp(f->name, transfer, sizeof transfer - 1) == 0) {
+        f->state = UNKNOWN;
+        return;
+    }
+    bool is_length = f->name_len == sizeof length - 1 && memcmp(f->name, length, sizeof length - 1) == 0;
+    if (is_length && f->has_length) {
+        f->state = UNKNOWN;
+        return;
+    }
+    if (is_length) f->has_length = true;
+    f->digits = is_length ? 0 : -2; /* -2: not the value we are looking for */
+    f->state = VALUE;
+}
+
+/* One byte of the Content-Length value: digits with optional blanks around them, nothing else. */
+static void length_byte(framing_t *f, uint8_t b) {
+    if (b >= '0' && b <= '9' && f->digits >= 0 && f->digits < 18) {
+        f->length = f->length * 10 + (uint64_t)(b - '0'); /* 18 digits fit easily */
+        f->digits++;
+    } else if ((b == ' ' || b == '\t') && f->digits != 0) {
+        f->digits = -1;
+    } else if (b != ' ' && b != '\t') {
+        f->state = UNKNOWN;
+    }
+}
+
+/*
+ * Feeds request bytes to `f` and returns whether the request is complete. Strict on purpose: with
+ * chunked encoding, a repeated or odd Content-Length, or line ends other than CRLF it stays UNKNOWN,
+ * so a request the HTTP server may still be waiting for is never taken for a complete one. The API
+ * server always sends one plain Content-Length.
+ */
+static bool follow_request(framing_t *f, const uint8_t *data, size_t len) {
+    size_t i = 0;
+    while (i < len && f->state != BODY && f->state != COMPLETE && f->state != UNKNOWN) {
+        uint8_t b = data[i++];
+        if (f->after_cr) {
+            f->after_cr = false;
+            if (b != '\n') {
+                f->state = UNKNOWN;
+            } else if (f->state == NAME) { /* an empty line, see below */
+                f->state = f->length > 0 ? BODY : COMPLETE;
+            } else if ((f->state == REQUEST_LINE && f->name_len == 0) || (f->state == VALUE && f->digits == 0)) {
+                f->state = UNKNOWN; /* servers skip empty lines before a request; a length needs digits */
+            } else {
+                f->state = NAME;
+                f->name_len = 0;
+            }
+        } else if (b == '\r') {
+            if (f->state == NAME && f->name_len > 0) f->state = UNKNOWN; /* a line without a colon */
+            f->after_cr = true;
+        } else if (b == '\n') {
+            f->state = UNKNOWN;
+        } else if (f->state == NAME) {
+            if (b == ':') {
+                end_of_name(f);
+            } else if (b == ' ' || b == '\t') {
+                f->state = UNKNOWN; /* a folded line, or a blank before the colon */
+            } else {
+                if (f->name_len < sizeof f->name) f->name[f->name_len] = (char)(b >= 'A' && b <= 'Z' ? b + 32 : b);
+                f->name_len++;
+            }
+        } else if (f->state == REQUEST_LINE) {
+            f->name_len = 1;
+        } else if (f->state == VALUE && f->digits != -2) {
+            length_byte(f, b);
+        }
+    }
+    if (f->state == BODY) {
+        uint64_t rest = len - i;
+        f->length -= rest < f->length ? rest : f->length;
+        if (f->length == 0) f->state = COMPLETE;
+    }
+    return f->state == COMPLETE;
 }
 
 /* ---- One connection ------------------------------------------------------------------------- */
@@ -630,6 +762,8 @@ static bool relay(conn_t *c, SSL *ssl, int fd, int up, uint8_t *in, size_t in_le
     bool up_done = false;      /* nothing more is read from the HTTP server */
     bool complete = true;      /* false when the HTTP server's side was reset */
     bool answering = false;    /* the HTTP server has sent something */
+    bool complete_request = c->framing.state == COMPLETE;
+    int64_t answered_since = 0; /* first answer to a complete request, or 0 */
     int64_t request_deadline = now_ms() + REQUEST_MS; /* for the request, then for the answer */
     int64_t write_deadline = 0;
     int64_t starved_since = 0; /* waiting for budget since, or 0 */
@@ -662,6 +796,12 @@ static bool relay(conn_t *c, SSL *ssl, int fd, int up, uint8_t *in, size_t in_le
                 if (n > 0) {
                     in_off = 0;
                     in_len = (size_t)n;
+                    if (!complete_request && follow_request(&c->framing, in, in_len)) {
+                        complete_request = true;
+                        set_complete(c, true);
+                        /* Evicted just before: then the server must not get to handle it. */
+                        if (ending(c)) return false;
+                    }
                     forwarded += (size_t)n;
                     progress = true;
                 } else {
@@ -701,6 +841,7 @@ static bool relay(conn_t *c, SSL *ssl, int fd, int up, uint8_t *in, size_t in_le
                 out_len = (size_t)n;
                 write_deadline = now_ms() + WRITE_MS;
                 progress = true;
+                if (complete_request && answered_since == 0) answered_since = now_ms();
                 if (!answering) {
                     answering = true;
                     request_deadline = now_ms() + REQUEST_MS;
@@ -726,6 +867,10 @@ static bool relay(conn_t *c, SSL *ssl, int fd, int up, uint8_t *in, size_t in_le
             }
         }
         if (up_done && out_off == out_len) return complete;
+        if (answered_since > 0 && now_ms() - answered_since >= ANSWER_GRACE_MS) {
+            set_complete(c, false);
+            answered_since = -1; /* once */
+        }
         /* Checked on progress too: a peer that trickles always makes some. */
         if (now_ms() >= request_deadline) {
             add_count(s, COUNT_TIMED_OUT);
@@ -798,7 +943,10 @@ static void serve_connection(conn_t *c, SSL *ssl, int fd) {
     /* The HTTP server only learns about a connection once a request arrives, so port scans and
      * idle clients never take one of its slots. */
     size_t in_len = first_bytes(c, ssl, fd, in);
-    if (in_len > 0) set_busy(c);
+    if (in_len > 0) {
+        set_busy(c);
+        if (follow_request(&c->framing, in, in_len)) set_complete(c, true);
+    }
     int up = in_len > 0 ? connect_upstream(c->server) : -1;
     if (up >= 0) {
         bool complete = relay(c, ssl, fd, up, in, in_len, out);
@@ -867,29 +1015,57 @@ static void deadline_after(int64_t ms, struct timespec *out) {
     *out = (struct timespec){.tv_sec = until / 1000, .tv_nsec = (until % 1000) * 1000000};
 }
 
+/* The table entry for `ip`. There is always one free, because the table is at least half empty. */
+static source_t *find_source(server_t *s, uint32_t ip) {
+    uint32_t at = (ip * 2654435761u) >> 7;
+    for (;; at++) {
+        source_t *entry = &s->sources[at & s->source_mask];
+        if (entry->count == 0 || entry->ip == ip) return entry;
+    }
+}
+
+/* Counts the evictable connections of each address and returns the largest number; needs mu. */
+static uint32_t count_sources(server_t *s) {
+    uint32_t most = 0;
+    memset(s->sources, 0, ((size_t)s->source_mask + 1) * sizeof *s->sources);
+    for (uint32_t i = 0; i < s->slot_count; i++) {
+        conn_t *c = &s->slots[i];
+        if (!evictable(c)) continue;
+        source_t *entry = find_source(s, c->peer_ip);
+        entry->ip = c->peer_ip;
+        if (++entry->count > most) most = entry->count;
+    }
+    return most;
+}
+
 /*
- * Closes a connection that has had its answer, or the one that has waited longest without sending a
- * request, or failing that the oldest request that the API server has given up on. Waits briefly for its slot. Without this, clients
- * that only hold connections open would lock everyone else out.
+ * Picks the connection to close for a new one, or returns NULL when all are complete; needs mu. First
+ * one that has had its answer, else the oldest of the address that holds the most. So one address
+ * cannot keep others out, and behind a shared address an honest client, which completes its request
+ * within milliseconds, outlives the ones that stall. Whether a request has begun makes no difference:
+ * an honest newcomer in its handshake must not go before an older one that stalls later on.
  */
+static conn_t *choose_victim(server_t *s) {
+    conn_t *victim = NULL;
+    uint32_t most = count_sources(s);
+    for (uint32_t i = 0; i < s->slot_count; i++) {
+        conn_t *c = &s->slots[i];
+        if (!evictable(c)) continue;
+        if (c->answered) return c;
+        if (find_source(s, c->peer_ip)->count < most) continue;
+        if (victim == NULL || c->accepted_at < victim->accepted_at) victim = c;
+    }
+    return victim;
+}
+
+/* Closes one connection for a new one and waits briefly for its slot. */
 static void make_room(server_t *s) {
-    int64_t now = now_ms();
     struct timespec deadline;
     deadline_after(EVICT_WAIT_MS, &deadline);
     pthread_mutex_lock(&s->mu);
-    conn_t *idle = NULL, *stale = NULL;
-    for (uint32_t i = 0; i < s->slot_count; i++) {
-        conn_t *c = &s->slots[i];
-        if (!c->open || atomic_load(&c->evicted)) continue;
-        if (c->idle_since != 0) {
-            if (idle == NULL || c->idle_since < idle->idle_since) idle = c;
-        } else if (now - c->busy_since >= STALE_REQUEST_MS) {
-            if (stale == NULL || c->busy_since < stale->busy_since) stale = c;
-        }
-    }
-    conn_t *victim = idle != NULL ? idle : stale;
+    conn_t *victim = choose_victim(s);
     if (victim != NULL) {
-        s->counts[COUNT_EVICTED_IDLE]++;
+        s->counts[victim->busy_since == 0 || victim->answered ? COUNT_EVICTED_IDLE : COUNT_EVICTED_SOURCE]++;
         evict_locked(victim);
         while (s->done_list == NULL && pthread_cond_timedwait(&s->finished, &s->mu, &deadline) != ETIMEDOUT) {}
     }
@@ -911,8 +1087,11 @@ static conn_t *take_slot(server_t *s, int fd, uint32_t peer_ip) {
         c->fd = fd;
         c->peer_ip = peer_ip;
         c->open = true;
-        c->idle_since = now_ms();
+        c->accepted_at = now_ms();
+        c->answered = false;
         c->busy_since = 0;
+        c->complete = false;
+        c->framing = (framing_t){.state = REQUEST_LINE};
         c->charged = 0;
         c->large_since = 0;
         c->established = false;
@@ -957,25 +1136,30 @@ static void *accept_main(void *arg) {
     /* On failure threads get the default, larger stack: wasteful but correct. */
     bool have_attr = pthread_attr_init(&attr) == 0;
     if (have_attr) (void)pthread_attr_setstacksize(&attr, STACK_BYTES);
+    (void)pthread_setname_np(pthread_self(), "whtls-accept");
+    bool failing = false;
     for (;;) {
         struct pollfd p[2] = {{.fd = s->stop_ev, .events = POLLIN}, {.fd = s->listen_fd, .events = POLLIN}};
         int n = poll(p, 2, REAP_MS);
         reap(s);
+        /* Not while accepting fails, see below: a listener that cannot accept is as good as gone. */
+        if (!failing) atomic_store(&s->acceptor_seen, now_ms());
         if (n > 0 && p[0].revents != 0) break;
         if (n == 0) continue;
-        bool pause = n < 0 && errno != EINTR;
+        failing = n < 0 && errno != EINTR;
         if (n > 0) {
             struct sockaddr_in peer = {0};
             socklen_t len = sizeof peer;
             int fd = accept4(s->listen_fd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (fd >= 0) {
+                failing = false;
                 start_connection(s, have_attr ? &attr : NULL, fd, ntohl(peer.sin_addr.s_addr));
                 continue;
             }
-            pause = !transient(errno) && errno != ECONNABORTED;
+            failing = !transient(errno) && errno != ECONNABORTED;
         }
         /* Out of descriptors or memory: the listener stays readable, so back off, do not spin. */
-        if (pause) {
+        if (failing) {
             struct pollfd stop = {.fd = s->stop_ev, .events = POLLIN};
             (void)poll(&stop, 1, ACCEPT_PAUSE_MS);
         }
@@ -1059,6 +1243,7 @@ static void destroy(server_t *s) {
     close_if_open(s->kill_ev);
     SSL_CTX_free(s->ctx);
     free(s->slots);
+    free(s->sources);
     pthread_cond_destroy(&s->finished);
     pthread_mutex_destroy(&s->mu);
     free(s);
@@ -1102,6 +1287,7 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
     }
     s->ctx = ctx;
     atomic_init(&s->killed, false);
+    atomic_init(&s->acceptor_seen, now_ms());
     s->upstream_port = (uint16_t)upstream_port;
     s->handshake_ms = handshake_ms;
     s->first_byte_ms = first_byte_ms;
@@ -1115,7 +1301,11 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
     s->quiesce_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     s->kill_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     s->slots = calloc(slots, sizeof *s->slots);
-    if (s->stop_ev < 0 || s->quiesce_ev < 0 || s->kill_ev < 0 || s->slots == NULL) {
+    uint32_t sources = 2;
+    while (sources < 2 * slots) sources *= 2;
+    s->sources = calloc(sources, sizeof *s->sources);
+    s->source_mask = sources - 1;
+    if (s->stop_ev < 0 || s->quiesce_ev < 0 || s->kill_ev < 0 || s->slots == NULL || s->sources == NULL) {
         report(&r, SUBJECT_SYSTEM, "out of descriptors or memory", NULL);
         destroy(s);
         return 0;
@@ -1173,6 +1363,11 @@ uint32_t marrow_whtls_reload(uint64_t handle, const uint8_t *cert, size_t cert_l
     pthread_mutex_unlock(&s->mu);
     SSL_CTX_free(old);
     return 1;
+}
+
+/* Milliseconds since the acceptor last went through its loop, at most about REAP_MS while it works. */
+int64_t marrow_whtls_acceptor_age(uint64_t handle) {
+    return handle != 0 ? now_ms() - atomic_load(&from_handle(handle)->acceptor_seen) : INT64_MAX;
 }
 
 /* Copies the running totals in the order of enum count, and the latest handshake failure. */

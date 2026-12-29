@@ -96,7 +96,7 @@ EOF
         -v "$certs:/tls:ro" --entrypoint /webhook "$tag-release" >/dev/null
     # curl lives in the build image, so probe from there through the shared network namespace.
     docker run --rm --network "container:$name" -v "$certs:/tls:ro" "$tag-tools" \
-        curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --cacert /tls/tls.crt https://localhost:9443/healthz
+        curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://localhost:8081/healthz
     docker run --rm --network "container:$name" -v "$certs:/tls:ro" \
         -v "$PWD/pkg/webhook_tls/c/test_webhook.py:/test_webhook.py:ro" "$tag-tools" \
         python3 -I /test_webhook.py --attack 9443 /tls/tls.crt

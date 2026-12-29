@@ -11,7 +11,6 @@ rules:
       - events
     verbs:
       - create
-      - patch
   - apiGroups:
       - batch
     resources:
@@ -19,22 +18,16 @@ rules:
     verbs:
       - create
       - delete
-      - get
       - list
-      - patch
-      - update
       - watch
   - apiGroups:
       - batch.example.io
     resources:
       - cronjobs
     verbs:
-      - create
-      - delete
       - get
       - list
       - patch
-      - update
       - watch
   - apiGroups:
       - batch.example.io
@@ -47,8 +40,6 @@ rules:
     resources:
       - cronjobs/status
     verbs:
-      - get
-      - patch
       - update
   - apiGroups:
       - coordination.k8s.io
@@ -56,5 +47,12 @@ rules:
       - leases
     verbs:
       - create
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    resourceNames:
+      - marrow-cronjob-leader
+    verbs:
       - get
       - update

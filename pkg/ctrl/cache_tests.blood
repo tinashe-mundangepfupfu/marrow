@@ -173,7 +173,7 @@ test "IMP-01 ApiCached write-through consistency for create, update, patch_statu
             // 2. Update writes through immediately
             let updated_in = got1.clone()
             updated_in.spec.image = "v2"
-            let _ = marrow.kube.update<TestWidget>(updated_in)?
+            let _ = marrow.kube.replace<TestWidget>(updated_in)?
             let got2 = marrow.kube.get<TestWidget>("default", "w1")?
             assert got2.spec.image == "v2"
             assert cluster.read_count() == 0
@@ -358,7 +358,7 @@ test "IMP-01 watch Added, Modified, and Deleted events propagate into RawCache v
 
             let mod_in = created.clone()
             mod_in.spec.image = "v2"
-            let _ = marrow.kube.update<TestWidget>(mod_in)?
+            let _ = marrow.kube.replace<TestWidget>(mod_in)?
             let stepped2 = inf.watch_step(mut w)?
             assert stepped2
 

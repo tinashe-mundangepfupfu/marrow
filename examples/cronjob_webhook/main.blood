@@ -13,6 +13,8 @@ pub struct WebhookArgs {
     pub key_path: str = "/tls/tls.key",
     /// IPv4 address and TCP port to listen on.
     pub bind_addr: str = "0.0.0.0:9443",
+    /// IPv4 address and TCP port that answer /healthz over plain HTTP, for Kubernetes probes.
+    pub health_addr: str = "0.0.0.0:8081",
 }
 
 priv fn mutate(review: str) -> Result<str, marrow.webhook.Error> { try examples.cronjob.handle_defaulting(review) }
@@ -32,6 +34,7 @@ priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) ->
 } {
     let config = marrow.webhook.http.ServerConfig.new(args.bind_addr)
         .with_tls_files(args.cert_path, args.key_path)
+        .with_health_addr(args.health_addr)
     let source = std.tasks.CancelSource.new()
     defer source.close()
     let finished = std.sync.Atomic.new<bool>(false)

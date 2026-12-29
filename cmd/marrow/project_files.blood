@@ -213,7 +213,7 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
         out.push("- Bind `config/rbac/role.yaml` to its service account with a ClusterRoleBinding.\n")
         out.push("- Bind `config/rbac/leader-role.yaml` with a RoleBinding. It allows leader election in that namespace only.\n")
         out.push("- Pass `--probe-addr 0.0.0.0:8081`. The manager serves `/healthz`, `/readyz` and `/metrics` there.\n")
-        out.push("- For two replicas, also pass `--leader-elect --ns ${name}-system`. The namespace is where the lease lives; the manager still watches every `${api.kind}`.\n")
+        out.push("- For two replicas, also pass `--leader-elect`. The lease is kept in the namespace of the pod.\n")
         push_webhook_readme(mut out, cfg)
         return out
     }

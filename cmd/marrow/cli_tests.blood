@@ -356,7 +356,8 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(types_src.contains("impl marrow.ctrl.StatusResource for CronJob"))
         assert_true(types_src.contains("pub fn cron_job_crd()"))
         assert_true(types_src.contains("pub fn cron_job_rbac("))
-        assert_true(types_src.contains("for_gvr(events, [.Create, .Patch])"))
+        assert_true(must_read_text("/ws/pkg/reconciler/cron_job_verify_tests.blood").contains(".with_role(cron_job_rbac(\"manager\").rules)"))
+        assert_true(types_src.contains("for_gvr(events, [.Create])"))
         assert_true(types_src.contains("for_gvr(leases, [.Create])"))
         assert_true(types_src.contains("for_gvr(leases, [.Get, .Update]).resource_names([\"$${OPERATOR_NAME}-leader\"])"))
 
@@ -366,6 +367,11 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
 
         let verify_src = must_read_text("/ws/pkg/reconciler/cron_job_verify_tests.blood")
         assert_true(verify_src.contains("marrow.verify.InvariantSuite.all()"))
+
+        assert_true(types_src.split("std.Json, marrow.schema.TypeSchema)").len() == 3)
+        let schema_src = must_read_text("/ws/pkg/reconciler/cron_job_schema_tests.blood")
+        assert_true(schema_src.contains("check_type<CronJobSpec>(cron_job_spec_schema()) catch"))
+        assert_true(schema_src.contains("check_type<CronJobStatus>(cron_job_status_schema()) catch"))
 
         let (c3, out3, err3) = run_with_args([
             "create", "webhook", "--group", "batch", "--version", "v1", "--kind", "CronJob", "--defaulting", "--validating", "--dir", "/ws",
@@ -649,6 +655,7 @@ priv fn api_files() -> Vec<str> {
     [
         "/ws/pkg/reconciler/cron_job_types.blood",
         "/ws/pkg/reconciler/cron_job_reconciler.blood",
+        "/ws/pkg/reconciler/cron_job_schema_tests.blood",
         "/ws/pkg/reconciler/cron_job_verify_tests.blood",
     ]
 }

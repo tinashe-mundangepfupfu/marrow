@@ -110,3 +110,13 @@ test "AC-504 validate_crd_spec_field validates full Kubernetes object .spec and 
     // Unknown version fails cleanly
     assert (try validate_crd_spec_field(crd, "v99", good_obj, .None)).is_err()
 }
+
+test "a condition without a message passes the standard conditions schema" {
+    let schema = marrow.schema.Schema.conditions_array()
+    let ready = marrow.core.Condition.new("Ready", .True, "Synced", "", "2026-01-15T12:00:00Z")
+    let findings = validate_against_schema(schema, "[${std.json.encode(ready)}]", .None)?
+    assert findings.len() == 0
+    // The schema does require the field.
+    let absent = "[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"Synced\",\"lastTransitionTime\":\"2026-01-15T12:00:00Z\"}]"
+    assert validate_against_schema(schema, absent, .None)?.len() == 1
+}

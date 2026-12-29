@@ -45,8 +45,9 @@ pub struct OperatorConfig {
     pub include_process_metrics: bool = true,
     /// When `true`, enables `coordination.k8s.io/v1` `Lease` leader election via `run_managed`.
     pub leader_elect: bool = false,
-    /// Namespace holding the leader-election `Lease` object.
-    pub lease_ns: str = "default",
+    /// Namespace holding the leader-election `Lease` object. Empty uses `ns`, or the namespace of
+    /// the pod when that is empty too.
+    pub lease_ns: str = "",
     /// Name of the leader-election `Lease` object (defaults to `"${name}-leader"` when empty).
     pub lease_name: str = "",
     /// Holder identity written to the `Lease` (defaults to `$POD_NAME`, `$HOSTNAME`, or a unique id).
@@ -68,7 +69,7 @@ impl std.Default for OperatorConfig {
             enable_cache: true,
             include_process_metrics: true,
             leader_elect: false,
-            lease_ns: "default",
+            lease_ns: "",
             lease_name: "",
             holder_id: "",
         }
@@ -347,7 +348,8 @@ priv fn resolve_holder_identity(config: OperatorConfig) -> str needs { std.sys.E
     "${config.name}-${std.sync.next_unique_id()}"
 }
 
-priv fn build_manager_config(config: OperatorConfig) -> marrow.ctrl.ManagerConfig needs { std.sys.Env } {
+/// `default_ns` is the namespace of the pod, or of the kubeconfig context outside a cluster.
+priv fn build_manager_config(config: OperatorConfig, default_ns: str) -> marrow.ctrl.ManagerConfig needs { std.sys.Env } {
     let mgr_cfg = marrow.ctrl.ManagerConfig.new(config.name)
         .with_shutdown_grace(std.time.seconds(SHUTDOWN_GRACE_SECS))
     if config.leader_elect {
@@ -356,7 +358,7 @@ priv fn build_manager_config(config: OperatorConfig) -> marrow.ctrl.ManagerConfi
         } else if !config.ns.trim().is_empty() {
             config.ns.trim()
         } else {
-            "default"
+            default_ns
         }
         let lease_name = if !config.lease_name.trim().is_empty() {
             config.lease_name.trim()
@@ -663,7 +665,7 @@ priv fn run_probes_and_signals(
 
     let probe_cfg = ProbeServerConfig.new(cfg.probe_addr)
         .with_process_metrics(cfg.include_process_metrics)
-    let mgr_cfg = build_manager_config(cfg)
+    let mgr_cfg = build_manager_config(cfg, runtime.cluster_cfg.default_ns)
 
     let (sig_err, probe_err): (Option<marrow.ctrl.Error>, Option<marrow.ctrl.Error>) = scope {
         let probe_task = fork {

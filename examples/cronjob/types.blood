@@ -1,7 +1,7 @@
 namespace examples.cronjob
 
 /// Policy governing how concurrent executions of a `CronJob` are handled.
-@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy, std.Json)
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy, std.Json, marrow.schema.TypeSchema)
 pub enum ConcurrencyPolicy {
     /// Allows concurrently running Jobs.
     Allow,
@@ -21,7 +21,7 @@ pub fn ConcurrencyPolicy.as_str(policy: ConcurrencyPolicy) -> str {
 }
 
 /// Desired state of a `CronJob` resource (`batch.example.io/v1`).
-@derive(std.Json, std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show, marrow.schema.TypeSchema)
 @std.Json(rename_all: "camelCase")
 pub struct CronJobSpec {
     /// UTC 5-field cron expression (or shorthand alias such as `"@hourly"`).
@@ -45,7 +45,7 @@ pub struct CronJobSpec {
 }
 
 /// Observed state of a `CronJob` resource.
-@derive(std.Json, std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show, marrow.schema.TypeSchema)
 @std.Json(rename_all: "camelCase")
 pub struct CronJobStatus {
     /// Latest `.metadata.generation` processed by the CronJob controller.
@@ -399,12 +399,14 @@ pub fn rbac_spec() -> marrow.schema.ClusterRoleSpec {
     let leases_gvr = marrow.core.Gvr.new("coordination.k8s.io", "v1", "leases")
 
     marrow.schema.ClusterRoleSpec.new("cronjob-operator-manager")
-        .rule(marrow.schema.PolicyRule.for_crd(crd, marrow.schema.Verb.read_write()))
-        .rule(marrow.schema.PolicyRule.for_status(cj_gvr))
+        .rule(marrow.schema.PolicyRule.for_crd(crd, [.Get, .List, .Watch, .Patch]))
+        .rule(marrow.schema.PolicyRule.new([cj_gvr.group.clone()], ["cronjobs/status"], [.Update]))
         .rule(marrow.schema.PolicyRule.for_finalizers(cj_gvr))
-        .rule(marrow.schema.PolicyRule.for_gvr(job_gvr, marrow.schema.Verb.read_write()))
-        .rule(marrow.schema.PolicyRule.for_gvr(events_gvr, [.Create, .Patch]))
-        .rule(marrow.schema.PolicyRule.for_gvr(leases_gvr, [.Get, .Create, .Update]))
+        .rule(marrow.schema.PolicyRule.for_gvr(job_gvr, [.List, .Watch, .Create, .Delete]))
+        .rule(marrow.schema.PolicyRule.for_gvr(events_gvr, [.Create]))
+        // RBAC cannot limit `create` by name.
+        .rule(marrow.schema.PolicyRule.for_gvr(leases_gvr, [.Create]))
+        .rule(marrow.schema.PolicyRule.for_gvr(leases_gvr, [.Get, .Update]).resource_names(["marrow-cronjob-leader"]))
 }
 
 /// Builds the `MutatingWebhookConfiguration` spec for `CronJob` defaulting.

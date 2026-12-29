@@ -1,0 +1,271 @@
+namespace marrow.schema
+
+priv type Percent = u32 where self <= 100
+
+@derive(Copy, std.Json, TypeSchema)
+@std.Json(rename_all: "lowercase")
+priv enum Mode {
+    Fast,
+    Safe,
+}
+
+@derive(std.Json, TypeSchema)
+@std.Json(rename_all: "camelCase")
+priv struct Port {
+    priv port_name: str,
+    priv number: u16,
+}
+
+@derive(Copy, std.Json, TypeSchema)
+priv struct Limits {
+    priv cpu: Option<f64> = .None,
+}
+
+/// One field of every form that std.Json can write.
+@derive(std.Json, TypeSchema)
+@std.Json(rename_all: "camelCase")
+priv struct Everything {
+    /// This text must not reach the comparison.
+    priv display_name: str,
+    priv percent: Percent = 5,
+    priv enabled: Option<bool> = .None,
+    priv mode: Mode = .Fast,
+    priv maybe_mode: Option<Mode> = .None,
+    priv ports: Vec<Port> = [],
+    priv maybe_ports: Option<Vec<Port>> = .None,
+    priv by_name: Map<str, Port>,
+    priv labels: marrow.core.StringMap,
+    priv conditions: Vec<marrow.core.Condition> = [],
+    @std.Json(flatten)
+    priv limits: Limits,
+    @std.Json(raw)
+    priv template: str,
+    priv extra: std.json.Value,
+    @std.Json(rename: "type", alias: "oldType")
+    priv kind: str,
+}
+
+priv fn port_schema() -> Schema {
+    Schema.object().req("portName", Schema.string()).req("number", Schema.int32())
+}
+
+/// Bounds, formats, defaults, `required` and `nullable` that the type does not state.
+priv fn everything_schema() -> Schema {
+    Schema.object()
+        .description("Anything")
+        .req("displayName", Schema.string().min_len(1).pattern("^[a-z]+$").enum_values(["a", "b"]))
+        .opt("percent", Schema.int32().min(0).max(100).default_int(7))
+        .opt("enabled", Schema.boolean().nullable())
+        .opt("mode", Schema.string().enum_values(["safe", "fast"]).default_str("fast"))
+        .opt("maybeMode", Schema.string().nullable().enum_json(["\"fast\"", "\"safe\"", "null"]))
+        .opt("ports", Schema.array(port_schema()).max_items(4))
+        .opt("maybePorts", Schema.array(port_schema()).nullable())
+        .opt("byName", Schema.map_values(port_schema()))
+        .opt("labels", Schema.map_values(Schema.string()))
+        .opt("conditions", Schema.conditions_array())
+        .opt("cpu", Schema.number().nullable())
+        .opt("template", Schema.embedded_resource())
+        .opt("extra", Schema.object().opt("anything", Schema.string()))
+        .req("type", Schema.string())
+        .opt("oldType", Schema.string())
+}
+
+/// Replaces the schema of the property `name`.
+priv fn with_property(move schema: Schema, name: str, move prop: Schema) -> Schema {
+    for i in 0..schema.properties.len() {
+        if schema.properties[i].name == name {
+            schema.properties[i].schema = move prop
+            return schema
+        }
+    }
+    schema.opt(name, move prop)
+}
+
+priv fn without_property(move schema: Schema, name: str) -> Schema {
+    schema.properties.retain { p => p.name != name }
+    schema
+}
+
+priv fn assert_differs<T: TypeSchema>(schema: Schema, path: str, message: str) needs { std.test.Asserts } {
+    match try check_type<T>(schema) {
+        .Ok(_) => std.test.fail_msg("no difference found; wanted ${path}: ${message}")
+        .Err(err) => {
+            std.test.assert_eq("path", err.path, path)
+            std.test.assert_msg(err.message.contains(message), "wanted '${message}' in '${err.message}'")
+            assert !err.hint.is_empty()
+        }
+    }
+}
+
+test "check_type accepts what a type cannot say" {
+    check_type<Everything>(everything_schema())?
+}
+
+test "check_type names a property that is missing on either side" {
+    let in_schema = "missing from the schema"
+    let in_type = "missing from the type"
+    assert_differs<Everything>(without_property(everything_schema(), "enabled"), "schema.enabled", in_schema)
+    assert_differs<Everything>(without_property(everything_schema(), "cpu"), "schema.cpu", in_schema)
+    assert_differs<Everything>(everything_schema().opt("color", Schema.string()), "schema.color", in_type)
+
+    // The Blood name instead of the JSON name.
+    let misnamed = without_property(everything_schema(), "displayName").req("display_name", Schema.string())
+    assert_differs<Everything>(misnamed, "schema.displayName", in_schema)
+
+    let short = without_property(port_schema(), "number")
+    let long = port_schema().opt("protocol", Schema.string())
+    assert_differs<Everything>(with_property(everything_schema(), "ports", Schema.array(short.clone())), "schema.ports[].number", in_schema)
+    assert_differs<Everything>(with_property(everything_schema(), "maybePorts", Schema.array(long)), "schema.maybePorts[].protocol", in_type)
+    assert_differs<Everything>(with_property(everything_schema(), "byName", Schema.map_values(short)), "schema.byName.*.number", in_schema)
+}
+
+test "check_type reports a different type" {
+    let cases = [
+        ("displayName", Schema.integer(), "the type has string, but the schema has integer"),
+        ("percent", Schema.number(), "the type has integer, but the schema has number"),
+        ("enabled", Schema.string(), "the type has boolean, but the schema has string"),
+        ("ports", port_schema(), "the type has array, but the schema has object"),
+        ("percent", Schema.int_or_string(), "the type has integer, but the schema has integer or string"),
+        ("displayName", Schema { schema_type: .Any }, "the type has string, but the schema has no type"),
+        ("byName", port_schema(), "the type is a map"),
+        ("labels", Schema.object(), "the type is a map"),
+        ("oldType", Schema.integer(), "the type has string, but the schema has integer"),
+    ]
+    for (name, prop, message) in cases {
+        assert_differs<Everything>(with_property(everything_schema(), name, prop.clone()), "schema.${name}", message)
+    }
+    assert_differs<Port>(Schema.map_values(Schema.string()), "schema", "the schema is a map")
+    assert_differs<Vec<u32>>(Schema.array(Schema.string()), "schema[]", "the type has integer")
+}
+
+test "check_type compares enum values in any order" {
+    let cases = [
+        (Schema.string().enum_values(["fast"]), "\"safe\" is missing from the schema"),
+        (Schema.string().enum_values(["fast", "safe", "slow"]), "\"slow\" is missing from the type"),
+        (Schema.string().enum_values(["Fast", "Safe"]), "\"fast\" is missing from the schema"),
+        (Schema.string(), "the schema allows every string"),
+    ]
+    for (prop, message) in cases {
+        assert_differs<Everything>(with_property(everything_schema(), "mode", prop.clone()), "schema.mode", message)
+        assert_differs<Everything>(with_property(everything_schema(), "maybeMode", prop.clone()), "schema.maybeMode", message)
+    }
+}
+
+test "check_type accepts fields that an open schema keeps" {
+    check_type<Port>(Schema.object().preserve_unknown_fields())?
+    check_type<Port>(Schema.any())?
+    check_type<Map<str, u32>>(Schema.object().preserve_unknown_fields())?
+    check_type<marrow.core.TypeMeta>(Schema { schema_type: .Object, embedded_resource: true })?
+    // A property that the open schema does list must still agree.
+    let open = Schema.object().preserve_unknown_fields()
+    assert_differs<Port>(open.clone().opt("number", Schema.string()), "schema.number", "the type has integer")
+    assert_differs<Port>(open.opt("protocol", Schema.string()), "schema.protocol", "missing from the type")
+}
+
+@derive(std.Json, TypeSchema)
+priv enum Source {
+    Url { address: str },
+    File { path: str },
+}
+
+@derive(std.Json, TypeSchema)
+@std.Json(tag: "kind")
+priv enum Trigger {
+    Manual,
+    Every { seconds: u32 },
+    At { time: str },
+}
+
+test "check_type covers every variant of an enum with data" {
+    let source = Schema.object()
+        .opt("Url", Schema.object().req("address", Schema.string()))
+        .opt("File", Schema.object().req("path", Schema.string()))
+    check_type<Source>(source)?
+    assert_differs<Source>(without_property(source, "File"), "schema.File", "missing from the schema")
+
+    let trigger = Schema.object()
+        .req("kind", Schema.string().enum_values(["Manual", "Every", "At"]))
+        .opt("seconds", Schema.int32())
+        .opt("time", Schema.string())
+    check_type<Trigger>(trigger)?
+    assert_differs<Trigger>(without_property(trigger.clone(), "time"), "schema.time", "missing from the schema")
+    let narrow = with_property(trigger, "kind", Schema.string().enum_values(["Manual", "Every"]))
+    assert_differs<Trigger>(narrow, "schema.kind", "\"At\" is missing from the schema")
+}
+
+/// A handwritten shape in the form that Blood's own deriver uses for optional values.
+@derive(Copy)
+priv struct IntOrText {}
+
+impl TypeSchema for IntOrText {
+    fn json_schema() -> std.json.Value {
+        std.json.Value.parse("{\"anyOf\":[{\"type\":[\"string\",\"null\"]},{\"type\":\"integer\"},{\"type\":\"null\"}]}") catch {
+            std.json.Bad { .. } => std.json.Value.Null
+        }
+    }
+}
+
+test "check_type reads a handwritten shape" {
+    check_type<IntOrText>(Schema.int_or_string())?
+    assert_differs<IntOrText>(Schema.string(), "schema", "the type has integer or string")
+}
+
+test "check_type refuses an invalid schema first" {
+    let twice = port_schema().opt("number", Schema.int32())
+    assert_differs<Port>(twice, "schema.properties.number", "duplicate property")
+}
+
+/// The keys that `T` writes must be the ones its handwritten shape lists.
+priv fn assert_shape_keys<T: TypeSchema + std.Json>(full: T) needs { std.test.Asserts } fails { std.json.Bad } {
+    let written = std.json.Value.parse(std.json.encode(full))?
+    let shape = TypeSchema.json_schema<T>()
+    let .Some(props) = shape.get_view("properties") else { assert false; return }
+    std.test.assert_eq("number of keys", props.len(), written.len())
+    match written {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(prop) = props.get_view(keys[i]) else {
+                    std.test.fail_msg("shape has no '${keys[i]}'")
+                    return
+                }
+                let kinds: Vec<str> = []
+                push_kinds(mut kinds, prop)
+                let same = match values[i] {
+                    .Str { .. } => kinds == ["string"]
+                    .Bool { .. } => kinds == ["boolean"]
+                    .Number { .. } => kinds == ["integer"]
+                    .List { .. } => kinds == ["array"]
+                    .Object { .. } => kinds == ["object"]
+                    .Null => false
+                }
+                std.test.assert_msg(same, "shape of '${keys[i]}' has another type")
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "handwritten shapes match the JSON of the core types" {
+    let gvk = marrow.core.Gvk.new("apps", "v1", "Deployment")
+    let owner = marrow.core.OwnerReference.controller_of(gvk, "web", "uid-1")
+    let cond = marrow.core.Condition.new("Ready", .True, "Up", "all up", "2026-01-01T00:00:00Z")
+    cond.observed_generation = 2
+    let meta = marrow.core.ObjectMeta.named("default", "web")
+        .with_label("a", "b")
+        .with_annotation("c", "d")
+        .with_finalizer("x/y")
+        .with_owner(owner)
+    meta.uid = "uid-2"
+    meta.resource_version = "1"
+    meta.generation = 1
+    meta.creation_timestamp = .Some("2026-01-01T00:00:00Z")
+    meta.deletion_timestamp = .Some("2026-01-01T00:00:00Z")
+
+    assert_shape_keys(gvk)?
+    assert_shape_keys(marrow.core.Gvr.new("apps", "v1", "deployments"))?
+    assert_shape_keys(marrow.core.NamespacedName.new("default", "web"))?
+    assert_shape_keys(marrow.core.TypeMeta.new("apps/v1", "Deployment"))?
+    assert_shape_keys(owner)?
+    assert_shape_keys(cond)?
+    assert_shape_keys(meta)?
+}

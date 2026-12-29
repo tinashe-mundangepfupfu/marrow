@@ -1,0 +1,14 @@
+namespace examples.cronjob
+
+test "CronJobSpec matches its CRD schema" {
+    marrow.schema.check_type<CronJobSpec>(crd_spec().versions[0].spec_schema) catch {
+        err => std.test.fail_msg("${err}")
+    }
+}
+
+test "CronJobStatus matches its CRD schema" {
+    let .Some(status) = crd_spec().versions[0].status_schema else { assert false; return }
+    marrow.schema.check_type<CronJobStatus>(status) catch {
+        err => std.test.fail_msg("${err}")
+    }
+}

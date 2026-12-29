@@ -182,3 +182,30 @@ test "AC-502 handle_convert converts objects and handle_convert_result reports F
     assert resp_fail.converted_objects_json.is_empty()
     assert resp_fail.result.message.contains("cannot convert")
 }
+
+/// Answers a review whose `object` part is given, and fails if the author's function runs.
+priv fn mutate_without_object(op: str, object_part: str) -> str fails { Error } {
+    let old = "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"a\"}}"
+    let review = "{\"apiVersion\":\"admission.k8s.io/v1\",\"kind\":\"AdmissionReview\",\"request\":{\"uid\":\"uid-del\",\"operation\":\"${op}\"${object_part},\"oldObject\":${old}}}"
+    handle_mutate<TestWidget>(review) { _obj, _op =>
+        fail Error.patch_failed("the author's function ran")
+    }?
+}
+
+test "handle_mutate allows a DELETE without an object and does not call the author" {
+    // The API server sends an explicit null.
+    for object_part in ["", ",\"object\":null"] {
+        let review = parse_admission_review(mutate_without_object("DELETE", object_part)?)?
+        let .Some(resp) = review.response else { assert false; return }
+        assert resp.uid == "uid-del"
+        assert resp.allowed
+        assert resp.patch_base64.is_none()
+        assert resp.patch_type.is_none()
+
+        for op in ["CREATE", "UPDATE"] {
+            let refused = try mutate_without_object(op, object_part)
+            let .Err(err) = refused else { assert false; return }
+            assert err is .InvalidReview { .. }
+        }
+    }
+}
