@@ -66,6 +66,11 @@ jobs:
           python3 scripts/test_verify_release.py
           python3 scripts/test_release_order.py
 
+      - name: Check that pkg/k8s matches the pinned Kubernetes API definition
+        run: |
+          python3 scripts/test_k8s_types.py
+          python3 scripts/k8s_types.py --check
+
       - name: Check native HTTPS proxy handling
         run: python3 pkg/kube_ffitls/c/test_connect.py
 
@@ -79,6 +84,7 @@ jobs:
           blood test --engine vm pkg/core
           blood test --engine vm pkg/schema
           blood test --engine vm pkg/kube
+          blood test --engine vm pkg/k8s
           blood test --engine vm pkg/cron
           blood test --engine vm pkg/ctrl
           blood test --engine vm pkg/verify
