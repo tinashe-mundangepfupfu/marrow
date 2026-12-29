@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Follow the README of a freshly generated project, from `marrow init` to a running operator, in a
 # disposable kind cluster. The commands come from the README itself, so a broken README fails here.
+# Then add a webhook and call its server in the rebuilt image over HTTPS, without a cluster.
 #   scripts/e2e-scaffold.sh [marrow CLI]   (default: build one; 2 to 5 minutes)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,6 +29,7 @@ cleanup() {
         fi
         kind delete cluster --name "$name" --kubeconfig "$KUBECONFIG" || rc=1
     fi
+    docker rm -f "$name-webhook" >/dev/null 2>&1 || true
     docker image rm "$name:dev" >/dev/null 2>&1 || true
     rm -rf "$tmp"
     exit "$rc"
@@ -151,4 +153,30 @@ k delete "$crd/first" "$crd/blocked" "$crd/second" --timeout=60s
 readme 'logs -l'
 readme 'kind delete cluster'
 (( steps == total + 1 )) || { echo "ran $((steps - 1)) of the $total README blocks" >&2; exit 1; }
+
+check 'add a webhook, rebuild, and serve it over HTTPS'
+marrow create webhook --group apps --version v1 --kind Widget --dir "$project"
+readme 'blood pkg lock'
+readme 'marrow gen manifests'
+readme 'docker build'
+mkdir "$tmp/tls"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/tls/tls.key" -out "$tmp/tls/tls.crt" -days 2 \
+    -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null
+# The server runs as another user, and this key is worthless.
+chmod 755 "$tmp" "$tmp/tls"
+chmod 644 "$tmp/tls/tls.key"
+docker run -d --name "$name-webhook" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -p 127.0.0.1::9443 -v "$tmp/tls:/tls:ro" --entrypoint /webhook "$name:dev" >/dev/null
+port=$(docker port "$name-webhook" 9443/tcp | head -1 | sed 's/.*://')
+call() { curl -4 -fsS --max-time 5 --cacert "$tmp/tls/tls.crt" "https://localhost:$port$1" "${@:2}"; }
+eventually 20 call /healthz
+review() { # path, replicas
+    call "$1" -H 'Content-Type: application/json' -d '{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"r1","operation":"CREATE","object":{"apiVersion":"apps.acme.test/v1","kind":"Widget","metadata":{"name":"a"},"spec":{"replicas":'"$2"'}}}}'
+}
+review /validate-apps-acme-test-v1-widget 2 | grep -q '"allowed":true'
+review /validate-apps-acme-test-v1-widget 5000 | grep -q '"allowed":false'
+review /mutate-apps-acme-test-v1-widget 0 | grep -q '"patchType":"JSONPatch"'
+docker stop --time 8 "$name-webhook" >/dev/null
+[[ "$(docker inspect "$name-webhook" --format '{{.State.ExitCode}}')" == 0 ]]
+
 echo "PASS: the generated README leads to a running operator (${SECONDS}s)"
