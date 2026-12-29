@@ -11,10 +11,13 @@ priv struct Bound {
 
 priv const TEXT_LENGTH: str = "std.text.char_count(self)"
 
+/// The API server keeps `minimum` and `maximum` as `f64`, which is exact for whole numbers up to here.
+priv const MAX_EXACT: i64 = 9_007_199_254_740_992
+
 /// Translates the rule of a refined type, for example `self >= 1 && self <= 50`. The result allows
 /// exactly the values that the rule allows. `.None` when that is impossible.
 ///
-/// `kind` is the OpenAPI type of the base. Kubernetes counts characters, so for a text only
+/// `kind` is the OpenAPI type of the base, or `float` for an `f32`. Kubernetes counts characters, so for a text only
 /// `std.text.char_count(self)` is exact; `self.len()` counts bytes, and Blood shows no text for it.
 priv fn translate_rule(rule: str, kind: str) -> Option<Vec<Bound>> {
     let out: Vec<Bound> = []
@@ -26,17 +29,19 @@ priv fn translate_rule(rule: str, kind: str) -> Option<Vec<Bound>> {
         let .Some(limit) = parse_limit(raw) else { return .None }
         let (lower, upper) = if kind == "string" { ("minLength", "maxLength") } else { ("minimum", "maximum") }
         // Only a fraction can lie between a limit and the next whole number.
-        let step = if kind == "number" { 0 } else { 1 }
-        let strict = kind == "number" && (direction == "<" || direction == ">")
+        let fractions = kind == "number" || kind == "float"
+        let step = if fractions { 0 } else { 1 }
+        let strict = fractions && (direction == "<" || direction == ">")
+        // The API server compares 1.99999999 with the limit before the operator rounds it to 2.0.
+        if strict && kind == "float" { return .None }
         if direction == ">=" || direction == "==" { out.push(Bound { keyword: lower.clone(), value: limit }) }
         if direction == "<=" || direction == "==" { out.push(Bound { keyword: upper.clone(), value: limit }) }
         if direction == ">" { out.push(Bound { keyword: lower.clone(), value: limit + step, exclusive: strict }) }
         if direction == "<" { out.push(Bound { keyword: upper.clone(), value: limit - step, exclusive: strict }) }
     }
-    if kind == "string" {
-        for i in 0..out.len() {
-            if out[i].value < 0 { return .None }
-        }
+    for i in 0..out.len() {
+        if kind == "string" && out[i].value < 0 { return .None }
+        if kind == "integer" && (out[i].value > MAX_EXACT || out[i].value < -MAX_EXACT) { return .None }
     }
     .Some(out)
 }
