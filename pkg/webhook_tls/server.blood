@@ -1,0 +1,224 @@
+namespace marrow.webhook.tls
+
+priv const MAX_CONNECTIONS: u32 = 512u32
+priv const HANDSHAKE_MS: i64 = 10_000
+priv const FIRST_BYTE_MS: i64 = 10_000
+priv const IDLE_MS: i64 = 90_000
+/// How long connections may take to deliver their last bytes once the HTTP side has finished.
+priv const FLUSH_MS: i64 = 1_000
+
+priv const RELOAD_INTERVAL_NS: u64 = 10_000_000_000u64
+priv const WATCH_STEP_NS: u64 = 100_000_000u64
+/// Lets requests that were received just before the listener closed reach the HTTP server, which
+/// refuses new loopback connections once it drains.
+priv const SETTLE_NS: u64 = 250_000_000u64
+
+/// Failure subjects reported by the C adapter; kept in step with `enum subject` in marrow_whtls.c.
+priv const SUBJECT_CERT: u32 = 1u32
+priv const SUBJECT_KEY: u32 = 2u32
+priv const SUBJECT_PAIR: u32 = 3u32
+priv const SUBJECT_BIND: u32 = 4u32
+
+priv const REPORT_BYTES: u64 = 256u64
+
+/// The C adapter. Its rules are at the top of c/marrow_whtls.c; `OpenSslServer` upholds them.
+priv shareable extern service Native {
+    fn start(
+        ip: u32,
+        port: u32,
+        upstream_port: u32,
+        cert: [u8],
+        mut key: [u8],
+        max_connections: u32,
+        handshake_ms: i64,
+        first_byte_ms: i64,
+        idle_ms: i64,
+        mut subject: u32,
+        mut text: [u8],
+    ) -> u64 = "marrow_whtls_start";
+    fn port(handle: u64) -> u32 = "marrow_whtls_port";
+    fn reload(
+        handle: u64,
+        cert: [u8],
+        mut key: [u8],
+        mut subject: u32,
+        mut text: [u8],
+    ) -> u32 = "marrow_whtls_reload";
+    fn stop_accept(handle: u64) = "marrow_whtls_stop_accept";
+    fn free(handle: u64, grace_ms: i64) = "marrow_whtls_free";
+}
+
+/// Reads the NUL-terminated text the C adapter wrote.
+priv fn report_text(move buf: Vec<u8>) -> str {
+    let n = 0u64
+    while n < buf.len() && buf[n] != 0u8 { n += 1 }
+    buf.truncate(n)
+    std.text.from_utf8(buf) catch { std.Malformed { .. } => "unreadable error text" }
+}
+
+/// Where the certificate comes from and where it is served, for error messages.
+priv struct Endpoint {
+    cert_path: str,
+    key_path: str,
+    bind_addr: str,
+}
+
+priv fn native_error(subject: u32, detail: str, at: Endpoint) -> marrow.webhook.Error {
+    if subject == SUBJECT_BIND { return marrow.webhook.Error.io(at.bind_addr, detail) }
+    let (field, files) = if subject == SUBJECT_CERT {
+        ("cert_path", "'${at.cert_path}'")
+    } else if subject == SUBJECT_KEY {
+        ("key_path", "'${at.key_path}'")
+    } else if subject == SUBJECT_PAIR {
+        ("tls", "'${at.cert_path}' and '${at.key_path}'")
+    } else {
+        return marrow.webhook.Error.invalid_config("tls", detail, "check the resources of this process")
+    }
+    marrow.webhook.Error.invalid_config(
+        field,
+        "${files}: ${detail}",
+        "provide a current PEM certificate chain, leaf first, and its unencrypted private key",
+    )
+}
+
+/// What the rotation watcher remembers between two looks at the files.
+priv struct Rotation {
+    reloader: marrow.webhook.http.CertReloader,
+    /// `reloader` generation in service.
+    active: u64,
+    /// Last problem logged, so a broken pair is reported once and not every 10 s.
+    reported: str,
+}
+
+priv fn warn_once(mut r: Rotation, problem: str) needs { std.Log } {
+    if r.reported == problem { return }
+    r.reported = problem.clone()
+    std.Log.warn("webhook certificate not reloaded, still serving the previous one", [
+        std.log.Field.Str("error", problem),
+    ])
+}
+
+/// Looks at the files once and hands a changed pair to `apply`, which returns the reason when it
+/// refuses. A refused pair is tried again at every look: it can become usable without another
+/// change to the files, for example when its validity period begins.
+priv fn look_once(
+    mut r: Rotation,
+    apply: |marrow.webhook.http.CertBundle| -> Option<str>,
+) needs { std.sys.Fs, std.Log } {
+    if (try r.reloader.reload_if_changed()) is .Err(err) {
+        warn_once(mut r, std.text.show(err))
+        return
+    }
+    let generation = r.reloader.generation()
+    if generation == r.active {
+        r.reported = ""
+        return
+    }
+    match apply(r.reloader.current()) {
+        .Some(problem) => warn_once(mut r, "${problem} (change ${generation})")
+        .None => {
+            r.active = generation
+            r.reported = ""
+            std.Log.info("webhook certificate reloaded")
+        }
+    }
+}
+
+priv fn reload_native(
+    handle: u64,
+    bundle: marrow.webhook.http.CertBundle,
+    at: Endpoint,
+) -> Option<str> needs { Native } {
+    let key = std.slice.to_vec(std.bytes.of_str(bundle.key_pem))
+    let subject = 0u32
+    let text = Vec.filled<u8>(REPORT_BYTES, 0u8)
+    if Native.reload(handle, std.bytes.of_str(bundle.cert_pem), mut key, mut subject, mut text) == 1u32 {
+        return .None
+    }
+    .Some(std.text.show(native_error(subject, report_text(move text), at)))
+}
+
+priv layer OpenSslServer: Server needs {
+    Native, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks,
+} {
+    fn serve(
+        config: marrow.webhook.http.ServerConfig,
+        router: marrow.webhook.http.Router,
+        cancel: std.tasks.CancelToken,
+    ) fails { marrow.webhook.Error } {
+        let (ip, port) = config.socket_addr()?
+        let (.Some(cert_path), .Some(key_path)) = (config.cert_path.clone(), config.key_path.clone()) else {
+            fail marrow.webhook.Error.invalid_config(
+                "tls",
+                "no certificate configured for the HTTPS webhook server",
+                "set the tls.crt and tls.key paths with ServerConfig.with_tls_files",
+            )
+        }
+        let reloader = marrow.webhook.http.CertReloader.load(cert_path, key_path)?
+        let at = Endpoint { cert_path: move cert_path, key_path: move key_path, bind_addr: config.bind_addr.clone() }
+
+        // The HTTP side of the relay. Closed after Native.free (defers run in reverse), so no other
+        // process can take over the port while connections are still relayed to it.
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+            std.sys.ListenOptions { backlog: 1024 },
+        ) catch {
+            err => fail marrow.webhook.Error.io("loopback listener", err.kind.message())
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let upstream_port = std.sys.Net.local_port(listener) catch {
+            err => fail marrow.webhook.Error.io("loopback listener", err.kind.message())
+        }
+
+        let first = reloader.current()
+        let key = std.slice.to_vec(std.bytes.of_str(first.key_pem))
+        let subject = 0u32
+        let text = Vec.filled<u8>(REPORT_BYTES, 0u8)
+        let handle = Native.start(
+            ip, port.to_u32(), upstream_port.to_u32(),
+            std.bytes.of_str(first.cert_pem), mut key,
+            MAX_CONNECTIONS, HANDSHAKE_MS, FIRST_BYTE_MS, IDLE_MS,
+            mut subject, mut text,
+        )
+        let note = report_text(move text)
+        if handle == 0u64 {
+            fail native_error(subject, note, at)
+        }
+        defer Native.free(handle, FLUSH_MS)
+        if !note.is_empty() {
+            std.Log.warn("webhook connection limit reduced", [std.log.Field.Str("reason", note)])
+        }
+        std.Log.info("webhook server listening", [
+            std.log.Field.Uint("port", Native.port(handle).to_u64()),
+        ])
+
+        // Set to end the HTTP side; `finished` ends the watcher if the HTTP side ended by itself.
+        let stop = std.sync.Atomic.new<bool>(false)
+        let finished = std.sync.Atomic.new<bool>(false)
+        let served = scope {
+            let watcher = fork {
+                let rotation = Rotation { active: reloader.generation(), reloader: reloader.clone(), reported: "" }
+                let next_look = std.sys.Clock.now() + RELOAD_INTERVAL_NS
+                while !finished.load(std.sync.Ordering.SeqCst)
+                    && !std.tasks.scope_cancelled()
+                    && !cancel.wait_timeout(WATCH_STEP_NS) {
+                    if std.sys.Clock.now() < next_look { continue }
+                    look_once(mut rotation) { bundle => reload_native(handle, bundle, at) }
+                    next_look = std.sys.Clock.now() + RELOAD_INTERVAL_NS
+                }
+                Native.stop_accept(handle)
+                if !finished.load(std.sync.Ordering.SeqCst) {
+                    let settle = std.sync.WaitFlag.new()
+                    let _ = settle.wait_timeout(SETTLE_NS)
+                    std.sync.WaitFlag.close(move settle)
+                }
+                stop.store(true, std.sync.Ordering.SeqCst)
+            }
+            let res = try marrow.webhook.http.serve_webhooks_on(listener, config, router, stop)
+            finished.store(true, std.sync.Ordering.SeqCst)
+            watcher.join_ok()
+            move res
+        }
+        served?
+    }
+}
