@@ -1,0 +1,186 @@
+namespace marrow.webhook.http
+
+priv const METRICS_PATH: str = "/metrics"
+priv const METRICS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+@derive(Copy)
+priv struct CodeCount {
+    code: u16,
+    count: u64,
+}
+
+/// What is measured about one webhook path.
+priv struct RouteMetrics {
+    path: str,
+    codes: Vec<CodeCount>,
+    in_flight: u64,
+    latency: marrow.core.DurationHistogram,
+}
+
+/// Connections that a TLS terminator refused, closed early or lost, counted since it started.
+@derive(std.Eq, std.Show, Copy)
+pub struct ConnectionTotals {
+    /// Refused because the server was full.
+    pub refused: u64 = 0,
+    /// Closed for a new one while they were inactive.
+    pub inactive: u64 = 0,
+    /// Closed for a new one because their client held the most.
+    pub busiest_client: u64 = 0,
+    /// Closed because the request buffer was full.
+    pub buffer_full: u64 = 0,
+    /// Took too long to send the request or to take the answer.
+    pub timeout: u64 = 0,
+    /// Failed in the TLS handshake.
+    pub tls_handshake: u64 = 0,
+    /// Sent too many TLS control messages.
+    pub control_messages: u64 = 0,
+}
+
+priv struct WebhookMetricsState {
+    routes: Vec<RouteMetrics>,
+    certificate_reads: u64,
+    certificate_errors: u64,
+    connections: ConnectionTotals,
+}
+
+/// Metrics of a webhook server, with the names and meanings of controller-runtime.
+///
+/// Holds a linear handle: release it with `WebhookMetrics.close(move m)`.
+pub struct WebhookMetrics {
+    priv state: std.sync.Shared<std.sync.Mutex<WebhookMetricsState>>,
+}
+
+/// Creates the metrics of a server for `router`. As in controller-runtime, each path starts with 0
+/// answers of the statuses 200 and 500.
+pub fn WebhookMetrics.new(router: Router) -> WebhookMetrics {
+    let routes: Vec<RouteMetrics> = []
+    for i in 0..router.routes.len() {
+        routes.push(RouteMetrics {
+            path: router.routes[i].path.clone(),
+            codes: [CodeCount { code: 200, count: 0 }, CodeCount { code: 500, count: 0 }],
+            in_flight: 0,
+            latency: marrow.core.DurationHistogram.new(.PowersOfTen),
+        })
+    }
+    WebhookMetrics {
+        state: std.sync.Shared.new_mutex<WebhookMetricsState>(WebhookMetricsState {
+            routes: move routes, certificate_reads: 0, certificate_errors: 0, connections: ConnectionTotals {},
+        }),
+    }
+}
+
+/// Returns another handle to the same metrics.
+pub fn WebhookMetrics.share(m: WebhookMetrics) -> WebhookMetrics { WebhookMetrics { state: m.state.share() } }
+
+/// Releases this handle.
+pub fn WebhookMetrics.close(move m: WebhookMetrics) {
+    let WebhookMetrics { state } = move m
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn request_begun(m: WebhookMetrics, path: str) {
+    m.state.with_mutex { mut st =>
+        for i in 0..st.routes.len() {
+            if st.routes[i].path == path { st.routes[i].in_flight += 1 }
+        }
+    }
+}
+
+priv fn request_answered(m: WebhookMetrics, path: str, code: u16, took_ns: u64) {
+    m.state.with_mutex { mut st =>
+        for i in 0..st.routes.len() {
+            if st.routes[i].path != path { continue }
+            st.routes[i].in_flight -= 1
+            st.routes[i].latency.observe(took_ns)
+            for c in 0..st.routes[i].codes.len() {
+                if st.routes[i].codes[c].code == code {
+                    st.routes[i].codes[c].count += 1
+                    return
+                }
+            }
+            st.routes[i].codes.push(CodeCount { code: code, count: 1 })
+        }
+    }
+}
+
+/// Counts one look at the certificate files. `usable` is false when they could not be read, or held
+/// a pair that cannot be served.
+pub fn WebhookMetrics.count_certificate_read(m: WebhookMetrics, usable: bool) {
+    m.state.with_mutex { mut st =>
+        st.certificate_reads += 1
+        if !usable { st.certificate_errors += 1 }
+    }
+}
+
+/// Replaces the connection totals.
+pub fn WebhookMetrics.set_connections(m: WebhookMetrics, totals: ConnectionTotals) {
+    m.state.with_mutex { mut st => st.connections = totals }
+}
+
+/// Renders the metrics in the Prometheus text format 0.0.4.
+pub fn WebhookMetrics.render_prometheus(m: WebhookMetrics) -> str {
+    let state = m.state.with_mutex { mut st => st.clone() }
+    let t = marrow.core.MetricText.new()
+    let none = marrow.core.MetricLabels.new()
+    t.family("certwatcher_read_certificate_errors_total", .Counter, "Total number of certificate read errors")
+    t.count(none, state.certificate_errors)
+    t.family("certwatcher_read_certificate_total", .Counter, "Total number of certificate reads")
+    t.count(none, state.certificate_reads)
+    if !state.routes.is_empty() {
+        t.family("controller_runtime_webhook_latency_seconds", .Histogram, "Histogram of the latency of processing admission requests")
+        for route in state.routes {
+            t.histogram(marrow.core.MetricLabels.new().with("webhook", route.path), route.latency)
+        }
+        t.family("controller_runtime_webhook_requests_in_flight", .Gauge, "Current number of admission requests being served.")
+        for route in state.routes {
+            t.count(marrow.core.MetricLabels.new().with("webhook", route.path), route.in_flight)
+        }
+        t.family("controller_runtime_webhook_requests_total", .Counter, "Total number of admission requests by HTTP status code.")
+        for route in state.routes {
+            for entry in route.codes {
+                let labels = marrow.core.MetricLabels.new()
+                    .with("webhook", route.path).with("code", std.text.show(entry.code))
+                t.count(labels, entry.count)
+            }
+        }
+    }
+    t.build_info()
+    t.family("marrow_webhook_failed_connections_total", .Counter, "Total number of connections that were refused, closed early or lost, by reason.")
+    let totals = state.connections
+    for (reason, count) in [
+        ("refused", totals.refused), ("inactive", totals.inactive), ("busiest_client", totals.busiest_client),
+        ("buffer_full", totals.buffer_full), ("timeout", totals.timeout),
+        ("tls_handshake", totals.tls_handshake), ("control_messages", totals.control_messages),
+    ] {
+        t.count(marrow.core.MetricLabels.new().with("reason", reason), count)
+    }
+    marrow.core.MetricText.finish(move t)
+}
+
+/// Answers `GET /metrics` and nothing else.
+priv layer MetricsApp(metrics: WebhookMetrics): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, METRICS_PATH, 1u32)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 404u16 { return http.Response.text(404u16, "not found\n") }
+        if req.match_status == 405u16 {
+            return http.Response.text(405u16, "method not allowed\n").with_header("Allow", "GET")
+        }
+        http.Response.text(200u16, metrics.render_prometheus()).with_content_type(METRICS_CONTENT_TYPE)
+    }
+}
+
+/// Serves `/metrics` over plain HTTP on the caller's `listener` until `stop` becomes `true`. Runs apart
+/// from the webhook handlers, so it answers while they are busy.
+pub fn serve_metrics_on(
+    listener: std.os.Fd,
+    metrics: WebhookMetrics,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { marrow.webhook.Error } {
+    provide { MetricsApp(metrics) } {
+        http.serve_on(listener, small_port_options()) { _now_ns => tick_action(stop) } catch {
+            std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io("metrics listener", kind.message())
+            rc => fail route_conflict(std.text.show(rc))
+        }
+    }
+}

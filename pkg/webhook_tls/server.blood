@@ -118,19 +118,27 @@ priv fn warn_once(mut r: Rotation, problem: str) needs { std.Log } {
 }
 
 /// Looks at the files once and hands a changed pair to `apply`, which returns the reason when it
-/// refuses. A refused pair is tried again at every look: it can become usable without another
+/// refuses, and counts the look in `metrics`. A refused pair is tried again at every look: it can become usable without another
 /// change to the files, for example when its validity period begins.
 priv fn look_once(
     mut r: Rotation,
+    metrics: marrow.webhook.http.WebhookMetrics,
     apply: |mut marrow.webhook.http.CertBundle| -> Option<str>,
 ) needs { std.sys.Fs, std.Log } {
     match try r.reloader.next() {
-        .Err(err) => warn_once(mut r, std.text.show(err))
-        .Ok(.None) => r.reported = ""
+        .Err(err) => {
+            metrics.count_certificate_read(false)
+            warn_once(mut r, std.text.show(err))
+        }
+        .Ok(.None) => {
+            metrics.count_certificate_read(true)
+            r.reported = ""
+        }
         .Ok(.Some(bundle)) => {
             let generation = bundle.generation
             let refused = apply(mut bundle)
             bundle.wipe()
+            metrics.count_certificate_read(refused is .None)
             if refused is .Some(problem) {
                 warn_once(mut r, "${problem} (change ${generation})")
             } else {
@@ -217,16 +225,33 @@ priv fn warn_about_expiry(mut h: Health, remaining: i64, lifetime: i64, now: u64
     }
 }
 
-priv fn report_health(mut h: Health, handle: u64, now: u64) needs { Native, std.Log } {
+priv fn connection_totals(counts: Vec<u64>) -> marrow.webhook.http.ConnectionTotals {
+    marrow.webhook.http.ConnectionTotals {
+        refused: counts[COUNT_REFUSED],
+        inactive: counts[COUNT_EVICTED_IDLE],
+        busiest_client: counts[COUNT_EVICTED_SOURCE],
+        buffer_full: counts[COUNT_EVICTED_BUDGET],
+        timeout: counts[COUNT_TIMED_OUT],
+        tls_handshake: counts[COUNT_HANDSHAKE],
+        control_messages: counts[COUNT_ABUSE],
+    }
+}
+
+priv fn report_health(
+    mut h: Health,
+    metrics: marrow.webhook.http.WebhookMetrics,
+    handle: u64,
+    now: u64,
+) needs { Native, std.Log } {
     let remaining: i64 = 0
     let lifetime: i64 = 0
     Native.expiry(handle, mut remaining, mut lifetime)
     warn_about_expiry(mut h, remaining, lifetime, now)
-    if now < h.next_report { return }
     let counts = Vec.filled<u64>(COUNTS, 0u64)
     let text = Vec.filled<u8>(REPORT_BYTES, 0u8)
     Native.counts(handle, mut counts, mut text)
-    if counts != h.counts {
+    metrics.set_connections(connection_totals(counts))
+    if now >= h.next_report && counts != h.counts {
         report_counts(h.counts, counts, report_text(move text))
         h.counts = move counts
         h.next_report = now + REPORT_INTERVAL_NS
@@ -240,6 +265,27 @@ priv fn note_acceptor(liveness: marrow.webhook.http.Liveness, handle: u64, now: 
     if age_ms < 0 { return }
     let age = age_ms.to_u64()
     if age < now / 1_000_000u64 { liveness.note_acceptor(now - age * 1_000_000u64) }
+}
+
+/// Listens on the metrics address, if there is one.
+priv fn listen_for_metrics(
+    config: marrow.webhook.http.ServerConfig,
+) -> Option<std.os.Fd> needs { std.sys.Net } fails { marrow.webhook.Error } {
+    let .Some((ip, port)) = config.metrics_socket_addr()? else { return .None }
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port),
+        std.sys.ListenOptions {},
+    ) catch {
+        err => fail marrow.webhook.Error.io("metrics address ${config.metrics_addr ?? ""}", err.kind.message())
+    }
+    .Some(move listener)
+}
+
+priv fn close_listener(move listener: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move listener {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
 }
 
 priv layer OpenSslServer: Server needs {
@@ -286,6 +332,11 @@ priv layer OpenSslServer: Server needs {
             err => fail marrow.webhook.Error.io("health address ${config.health_addr}", err.kind.message())
         }
 
+        let metrics_listener = listen_for_metrics(config)?
+        defer close_listener(move metrics_listener)
+        let metrics = marrow.webhook.http.WebhookMetrics.new(router)
+        defer marrow.webhook.http.WebhookMetrics.close(move metrics)
+
         let .Some(first) = reloader.next()? else {
             fail marrow.webhook.Error.invalid_config("tls", "no certificate was read", "check the files")
         }
@@ -305,6 +356,7 @@ priv layer OpenSslServer: Server needs {
             fail native_error(subject, note, at)
         }
         defer Native.free(handle, FLUSH_MS)
+        metrics.count_certificate_read(true)
         if !note.is_empty() {
             std.Log.warn("webhook connection limit reduced", [std.log.Field.Str("reason", note)])
         }
@@ -324,6 +376,13 @@ priv layer OpenSslServer: Server needs {
                     std.Log.error("webhook health port stopped", [std.log.Field.Str("error", std.text.show(err))])
                 }
             }
+            let metrics_server = fork {
+                if metrics_listener is .Some(fd) {
+                    if (try marrow.webhook.http.serve_metrics_on(fd, metrics, finished)) is .Err(err) {
+                        std.Log.error("webhook metrics port stopped", [std.log.Field.Str("error", std.text.show(err))])
+                    }
+                }
+            }
             let watcher = fork {
                 let rotation = Rotation { reloader: reloader.clone(), reported: "" }
                 let health = Health {
@@ -337,9 +396,9 @@ priv layer OpenSslServer: Server needs {
                     && !std.tasks.scope_cancelled()
                     && !cancel.wait_timeout(WATCH_STEP_NS) {
                     note_acceptor(liveness, handle, std.sys.Clock.now())
-                    report_health(mut health, handle, std.sys.Clock.now())
+                    report_health(mut health, metrics, handle, std.sys.Clock.now())
                     if std.sys.Clock.now() < next_look { continue }
-                    look_once(mut rotation) { mut bundle => reload_native(handle, mut bundle, at) }
+                    look_once(mut rotation, metrics) { mut bundle => reload_native(handle, mut bundle, at) }
                     next_look = std.sys.Clock.now() + RELOAD_INTERVAL_NS
                 }
                 Native.stop_accept(handle)
@@ -350,10 +409,11 @@ priv layer OpenSslServer: Server needs {
                 }
                 stop.store(true, std.sync.Ordering.SeqCst)
             }
-            let res = try marrow.webhook.http.serve_webhooks_on(listener, config, router, stop, liveness)
+            let res = try marrow.webhook.http.serve_webhooks_on(listener, config, router, stop, liveness, metrics)
             finished.store(true, std.sync.Ordering.SeqCst)
             watcher.join_ok()
             health_server.join_ok()
+            metrics_server.join_ok()
             move res
         }
         served?

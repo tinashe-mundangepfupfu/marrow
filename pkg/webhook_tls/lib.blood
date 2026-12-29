@@ -5,7 +5,7 @@ namespace marrow.webhook.tls
 pub shareable service Server {
     /// Serves `router` over HTTPS on `config.bind_addr` until `cancel` fires, then stops accepting
     /// and gives requests in flight up to 5 s to finish. Answers health checks over plain HTTP on
-    /// `config.health_addr`, a port of its own.
+    /// `config.health_addr`, a port of its own, and serves metrics on `config.metrics_addr` if set.
     ///
     /// `config` must name a certificate and key (`ServerConfig.with_tls_files`). Startup fails when
     /// they are missing, malformed, mismatched, expired or not yet valid. Afterwards the files are

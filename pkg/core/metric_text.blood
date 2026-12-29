@@ -221,5 +221,11 @@ pub fn MetricText.histogram(mut t: MetricText, labels: MetricLabels, h: Duration
     t.out.push("\n")
 }
 
+/// Adds the family `marrow_build_info`.
+pub fn MetricText.build_info(mut t: MetricText) {
+    t.family("marrow_build_info", .Gauge, "Always 1. The version of Marrow, and the version of Blood it is made for.")
+    t.count(MetricLabels.new().with("version", version()).with("blood_version", blood_version()), 1)
+}
+
 /// Returns the text.
 pub fn MetricText.finish(move t: MetricText) -> str { move t.out }

@@ -350,8 +350,7 @@ pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
             t.count(marrow.core.MetricLabels.new().with("name", entry.lease), if entry.leading { 1u64 } else { 0u64 })
         }
     }
-    t.family("marrow_build_info", .Gauge, "Always 1. The version of Marrow, and the version of Blood it is made for.")
-    t.count(marrow.core.MetricLabels.new().with("version", version()).with("blood_version", marrow.core.blood_version()), 1)
+    t.build_info()
     if !state.contacts.is_empty() {
         // An age, not a timestamp: it needs no wall clock, and alerts compare it with a constant.
         t.family("marrow_informer_last_contact_age_seconds", .Gauge, "Seconds since the last completed LIST, accepted watch or watch event.")

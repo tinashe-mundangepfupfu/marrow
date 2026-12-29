@@ -57,28 +57,39 @@ priv fn serving_one() -> Rotation needs { std.sys.Fs } fails { std.sys.IoError, 
     Rotation { reloader: move reloader, reported: "" }
 }
 
+priv fn no_metrics() -> marrow.webhook.http.WebhookMetrics {
+    marrow.webhook.http.WebhookMetrics.new(marrow.webhook.http.Router.new())
+}
+
 test "a half-rotated pair stays out of service, is logged once, and the completed pair is taken" {
     let lines = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move lines)
     provide { std.sys.MemFs, LinesLog(lines) } {
         let rotation = serving_one()?
-        look_once(mut rotation, apply_matching)
+        let metrics = no_metrics()
+        defer marrow.webhook.http.WebhookMetrics.close(move metrics)
+        look_once(mut rotation, metrics, apply_matching)
         assert lines.with_mutex { l => l.is_empty() }
 
         write_pair("two", "one")?
-        for _ in 0..3 { look_once(mut rotation, apply_matching) }
+        for _ in 0..3 { look_once(mut rotation, metrics, apply_matching) }
         assert lines.with_mutex { l => l.clone() } == ["warn"]
 
         write_pair("two", "two")?
-        for _ in 0..3 { look_once(mut rotation, apply_matching) }
+        for _ in 0..3 { look_once(mut rotation, metrics, apply_matching) }
         assert lines.with_mutex { l => l.clone() } == ["warn", "info"]
 
         // A file that disappears is reported once as well and does not end the watch.
         std.sys.Fs.remove(KEY_PATH)?
-        for _ in 0..3 { look_once(mut rotation, apply_matching) }
+        for _ in 0..3 { look_once(mut rotation, metrics, apply_matching) }
         write_pair("three", "three")?
-        look_once(mut rotation, apply_matching)
+        look_once(mut rotation, metrics, apply_matching)
         assert lines.with_mutex { l => l.clone() } == ["warn", "info", "warn", "info"]
+
+        // 11 looks: 3 at the pair that does not match, and 3 without a key file.
+        let read = marrow.core.MetricSamples.parse(metrics.render_prometheus())?
+        assert read.value("certwatcher_read_certificate_total") == .Some(11.0)
+        assert read.value("certwatcher_read_certificate_errors_total") == .Some(6.0)
     }
 }
 
@@ -87,10 +98,12 @@ test "a refused pair is retried without another change to the files" {
     defer std.sync.Shared.release_mutex(move lines)
     provide { std.sys.MemFs, LinesLog(lines) } {
         let rotation = serving_one()?
+        let metrics = no_metrics()
+        defer marrow.webhook.http.WebhookMetrics.close(move metrics)
         write_pair("two", "two")?
         // For example a certificate whose validity period starts a little later.
-        look_once(mut rotation) { mut _bundle => .Some("certificate is not valid before noon") }
-        look_once(mut rotation) { mut _bundle => .None }
+        look_once(mut rotation, metrics) { mut _bundle => .Some("certificate is not valid before noon") }
+        look_once(mut rotation, metrics) { mut _bundle => .None }
         assert lines.with_mutex { l => l.clone() } == ["warn", "info"]
     }
 }
@@ -129,6 +142,45 @@ test "only totals that grew are reported" {
         assert lines.with_mutex { l => l.is_empty() }
         report_counts([5u64, 0u64, 0u64, 0u64, 2u64, 0u64, 0u64], [6u64, 0u64, 0u64, 0u64, 9u64, 0u64, 0u64], "http request from 10.0.0.1")
         assert lines.with_mutex { l => l.len() } == 2u64
+    }
+}
+
+test "every total of the C adapter gets its own reason" {
+    let metrics = no_metrics()
+    defer marrow.webhook.http.WebhookMetrics.close(move metrics)
+    let counts = Vec.filled<u64>(COUNTS, 0u64)
+    counts[COUNT_EVICTED_IDLE] = 1u64
+    counts[COUNT_REFUSED] = 2u64
+    counts[COUNT_EVICTED_BUDGET] = 3u64
+    counts[COUNT_TIMED_OUT] = 4u64
+    counts[COUNT_HANDSHAKE] = 5u64
+    counts[COUNT_ABUSE] = 6u64
+    counts[COUNT_EVICTED_SOURCE] = 7u64
+    metrics.set_connections(connection_totals(counts))
+    let read = marrow.core.MetricSamples.parse(metrics.render_prometheus())?
+    for (reason, count) in [
+        ("inactive", 1.0f64), ("refused", 2.0f64), ("buffer_full", 3.0f64), ("timeout", 4.0f64),
+        ("tls_handshake", 5.0f64), ("control_messages", 6.0f64), ("busiest_client", 7.0f64),
+    ] {
+        assert read.value("marrow_webhook_failed_connections_total{reason=\"${reason}\"}") == .Some(count)
+    }
+}
+
+test "the metrics port is off until it gets an address, and a taken port fails the start" {
+    provide { std.sys.Host } {
+        let config = marrow.webhook.http.ServerConfig.default()
+        let off = listen_for_metrics(config)?
+        assert off is .None
+        close_listener(move off)
+        let first = listen_for_metrics(config.clone().with_metrics_addr("127.0.0.1:0"))?
+        defer close_listener(move first)
+        let port = if first is .Some(fd) { std.sys.Net.local_port(fd)? } else { 0u16 }
+        assert port != 0u16
+        let second = try listen_for_metrics(config.clone().with_metrics_addr("127.0.0.1:${port}"))
+        match move second {
+            .Ok(listener) => { close_listener(move listener); assert false }
+            .Err(err) => assert std.text.show(err).contains("metrics address")
+        }
     }
 }
 

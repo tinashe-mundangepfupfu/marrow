@@ -41,6 +41,20 @@ The label `controller` is the name of the `ControllerSpec`. A replica shows thes
 | `rest_client_requests_total` | counter | `code`, `method`, `host` | HTTP requests to the API server, one for each attempt. `code` is `<error>` when no answer came. A watch counts once, when it is opened |
 | `leader_election_master_status` | gauge | `name` | 1 while this replica holds the lease `name`, otherwise 0. Absent without leader election |
 
+## Webhooks
+
+The webhook server is a program of its own and serves its metrics on a port of its own, which is off by default. [How to turn it on](WEBHOOKS.md#metrics)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `controller_runtime_webhook_requests_total` | counter | `webhook`, `code` | Answered requests by path and HTTP status. 200 and 500 start at 0 |
+| `controller_runtime_webhook_latency_seconds` | histogram | `webhook` | Time from the complete request to the answer |
+| `controller_runtime_webhook_requests_in_flight` | gauge | `webhook` | Requests that a handler is working on. Handlers run one at a time, so all paths together have at most 1 |
+| `certwatcher_read_certificate_total` | counter | | Looks at the certificate files, one every 10 seconds |
+| `certwatcher_read_certificate_errors_total` | counter | | Looks that found no usable pair. The server then keeps the previous one |
+| `marrow_webhook_failed_connections_total` | counter | `reason` | Connections that never became a counted request, or ended before their answer: `refused`, `inactive`, `busiest_client` and `buffer_full` when a limit was reached, `timeout`, `tls_handshake`, `control_messages`. controller-runtime has no such limits |
+| `marrow_build_info` | gauge | `version`, `blood_version` | As above |
+
 ## Process
 
 | Metric | Type | Linux | macOS |
@@ -51,7 +65,7 @@ The label `controller` is the name of the `ControllerSpec`. A replica shows thes
 | `process_start_time_seconds` | gauge | yes | yes |
 | `process_network_receive_bytes_total`, `process_network_transmit_bytes_total` | counter | yes, for the whole pod | no |
 
-They mean the same as in the Prometheus client for Go. A figure that the system does not give is absent and not 0.
+They mean the same as in the Prometheus client for Go. The webhook server does not have them yet. A figure that the system does not give is absent and not 0.
 
 ## Marrow's own
 
@@ -67,7 +81,9 @@ With the Prometheus Operator, the label `namespace` of the first one arrives as 
 
 - `controller_runtime_reconcile_panics_total` does not exist. A panic in Blood ends the process with exit status 101, so no scrape could ever see the counter rise. Watch for restarts instead.
 - `go_*` metrics do not exist, because there is no Go runtime.
-- Kubebuilder serves webhooks from the manager. In Marrow they are a program of their own, so the manager has no `controller_runtime_webhook_*` and `certwatcher_*` metrics.
+- Kubebuilder serves webhooks from the manager. In Marrow they are a program of their own, so their metrics come from other pods.
+- A webhook answers a malformed review with the HTTP status 400. controller-runtime puts the 400 into a review with the HTTP status 200. So `code="400"` is a request that Marrow refused, and no request that the API server sends.
+- A request that is refused before it is complete, such as one over the size limit, is not in `controller_runtime_webhook_requests_total`.
 - The latency, size and retry metrics of the API client (`rest_client_request_duration_seconds` and others) are opt-in in controller-runtime and do not exist here.
 - Histograms have the classic buckets only. Native histograms need the protobuf format.
 - While all workers are busy, it can take up to 5 seconds until `workqueue_depth` and `workqueue_adds_total` include a delayed object that has become due. `workqueue_queue_duration_seconds` still counts from the right moment.
@@ -94,6 +110,11 @@ groups:
       - alert: ObjectsWaitTooLong
         expr: histogram_quantile(0.99, sum by (namespace, name, le) (rate(workqueue_queue_duration_seconds_bucket[5m]))) > 60
         for: 10m
+      - alert: WebhookFails
+        expr: sum by (namespace, webhook) (rate(controller_runtime_webhook_requests_total{code="500"}[5m])) > 0
+        for: 5m
+      - alert: WebhookCertificateUnusable
+        expr: increase(certwatcher_read_certificate_errors_total[10m]) > 5
       - alert: OperatorKeepsRestarting
         expr: changes(process_start_time_seconds[1h]) > 3
 ```
