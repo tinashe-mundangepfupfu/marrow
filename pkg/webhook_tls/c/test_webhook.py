@@ -665,7 +665,10 @@ def one_source_fills_the_connections():
         stop.set()
         print(f"     {answered} of {reviews} reviews and {probed} of {probes} probes answered")
         assert probed == probes
-        assert answered >= 0.95 * reviews
+        # The thread sanitizer slows the server so much that a small machine cannot keep up with 600
+        # handshakes at a time. That mode looks for races, the others check the share of answers.
+        if MODE != "tsan":
+            assert answered >= 0.95 * reviews
 
 
 def finished_requests_are_never_evicted():
