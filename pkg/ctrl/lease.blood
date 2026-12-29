@@ -310,7 +310,7 @@ pub fn LeaseGuard.try_acquire(
         },
     }
 
-    let save_res = try marrow.kube.update<Lease>(updated)
+    let save_res = try marrow.kube.replace<Lease>(updated)
     match save_res {
         .Ok(saved) => {
             .Some(LeaseGuard {
@@ -378,7 +378,7 @@ pub fn LeaseGuard.renew(
             },
         }
 
-        let save_res = try marrow.kube.update<Lease>(updated)
+        let save_res = try marrow.kube.replace<Lease>(updated)
         match save_res {
             .Ok(saved) => {
                 g.rv = saved.metadata.resource_version.clone()
@@ -446,7 +446,7 @@ pub fn LeaseGuard.release(move g: LeaseGuard) needs { marrow.kube.Api } {
             lease_transitions: .Some(transitions),
         },
     }
-    let updated_res = try marrow.kube.update<Lease>(released)
+    let updated_res = try marrow.kube.replace<Lease>(released)
     match updated_res {
         .Ok(_) => {}
         .Err(err) => {

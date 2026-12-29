@@ -327,7 +327,7 @@ priv fn take_over_lease(name: str, holder: str) needs { marrow.kube.Api } fails 
     let lease = marrow.kube.get<Lease>("default", name)?
     lease.spec.holder_identity = .Some(holder.clone())
     lease.spec.lease_transitions = .Some((lease.spec.lease_transitions ?? 0u64) + 1)
-    let _ = marrow.kube.update<Lease>(lease)?
+    let _ = marrow.kube.replace<Lease>(lease)?
 }
 
 test "A renewal whose reply was lost keeps leadership" {
