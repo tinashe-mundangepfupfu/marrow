@@ -21,7 +21,7 @@ priv fn exchange(port: u16, raw: str) -> str needs { std.sys.Net } fails { std.s
 
 priv fn post(body_bytes: u64) -> str {
     let body = "x".repeat(body_bytes)
-    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body_bytes}\r\n\r\n${body}"
+    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body_bytes}\r\n\r\n${body}"
 }
 
 test "serve_webhooks refuses a configured certificate instead of serving it as plain HTTP" {
@@ -56,7 +56,7 @@ test "serve_webhooks_on enforces max_body_bytes and returns once stopped" {
                 stop.store(true, std.sync.Ordering.SeqCst)
                 (move at_limit, move over_limit)
             }
-            let served = try serve_webhooks_on(listener, config, echo_router(), stop)
+            let served = try serve_webhooks_on(listener, config, echo_router(), stop, Liveness.new())
             let got = client.join_ok()
             assert served.is_ok()
             move got
@@ -79,4 +79,81 @@ test "max_body_bytes defaults to 16 MiB and must be between 1 byte and 1 GiB" {
     let (ip, port) = ServerConfig.new("127.0.0.1:9443").with_max_body_bytes(1u64).socket_addr()?
     assert ip == 0x7f00_0001u32
     assert port == 9443u16
+}
+
+priv fn get(path: str) -> str { "GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n" }
+
+/// Answers of a health port whose halves were last seen at the given times, `0` for never.
+priv fn health_answer(raw: str, handlers_at: u64, acceptor_at: u64) -> str needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+        std.sys.ListenOptions {},
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let liveness = Liveness.new()
+    liveness.handlers.store(handlers_at, std.sync.Ordering.SeqCst)
+    liveness.note_acceptor(acceptor_at)
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+        let client = fork {
+            let answer = exchange(port, raw) ?? "failed"
+            stop.store(true, std.sync.Ordering.SeqCst)
+            answer
+        }
+        let served = try serve_health_on(listener, ServerConfig.default(), liveness, stop)
+        let answer = client.join_ok()
+        assert served.is_ok()
+        move answer
+    }
+}
+
+test "the health port reports a stopped half and serves nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let now = std.sys.Clock.now()
+        assert now > STOPPED_AFTER_NS
+        let long_ago = now - STOPPED_AFTER_NS
+        assert health_answer(get("/healthz"), now, now)?.starts_with("HTTP/1.1 200")
+        assert health_answer(get("/healthz"), long_ago, now)?.starts_with("HTTP/1.1 503")
+        assert health_answer(get("/healthz"), now, long_ago)?.starts_with("HTTP/1.1 503")
+        assert health_answer(get("/healthz"), 0u64, now)?.starts_with("HTTP/1.1 503")
+        assert health_answer(get("/healthz"), now, 0u64)?.starts_with("HTTP/1.1 503")
+        assert health_answer(get("/echo"), now, now)?.starts_with("HTTP/1.1 404")
+        assert health_answer(post(2u64), now, now)?.starts_with("HTTP/1.1 4")
+    }
+}
+
+test "serving webhooks notes that the handler loop runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let liveness = Liveness.new()
+        liveness.note_acceptor(std.sys.Clock.now())
+        let stop = std.sync.Atomic.new<bool>(false)
+        assert !liveness.is_alive(std.sys.Clock.now())
+        scope {
+            let client = fork {
+                let _ = exchange(port, post(10u64)) ?? "failed"
+                stop.store(true, std.sync.Ordering.SeqCst)
+            }
+            let served = try serve_webhooks_on(listener, ServerConfig.default(), echo_router(), stop, liveness)
+            client.join_ok()
+            assert served.is_ok()
+        }
+        assert liveness.is_alive(std.sys.Clock.now())
+    }
+}
+
+test "health_addr has a default and is validated" {
+    assert ServerConfig.default().health_socket_addr()? == (0u32, 8081u16)
+    assert ServerConfig.new("0.0.0.0:9443").with_health_addr("127.0.0.1:0").health_socket_addr()? == (0x7f00_0001u32, 0u16)
+    let bad = try ServerConfig.default().with_health_addr("8081").socket_addr()
+    let .Err(err) = bad else { assert false; return }
+    assert std.text.show(err).contains("health_addr")
 }

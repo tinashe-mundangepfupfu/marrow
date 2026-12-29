@@ -3,6 +3,7 @@ namespace marrow.webhook.http
 priv const JSON_CONTENT_TYPE: str = "application/json"
 priv const TEXT_CONTENT_TYPE: str = "text/plain; charset=utf-8"
 priv const SERVER_CANCEL_POLL_NS: u64 = 20_000_000u64
+priv const DEFAULT_HEALTH_ADDR: str = "0.0.0.0:8081"
 priv const DEFAULT_MAX_BODY_BYTES: u64 = 16_777_216u64
 priv const LARGEST_MAX_BODY_BYTES: u64 = 1_073_741_824u64
 /// With this budget the example server stays below 512 MiB: see docs/WEBHOOKS.md for the sum.
@@ -14,6 +15,12 @@ priv const BUFFER_HEADROOM_BYTES: u64 = 1_048_576u64
 priv const IDLE_MS: u64 = 95_000u64
 priv const READ_PROGRESS_MS: u64 = 10_000u64
 priv const DRAIN_MS: u64 = 5_000u64
+/// A handler loop or TLS acceptor that has not moved for this long counts as stopped. The API server
+/// waits 10 s for a webhook by default, so a handler that takes longer has already failed.
+priv const STOPPED_AFTER_NS: u64 = 10_000_000_000u64
+/// Limits of the health port. A probe is one short request, so nothing may linger there.
+priv const HEALTH_MAX_CONNS: u64 = 64u64
+priv const HEALTH_IDLE_MS: u64 = 1_000u64
 /// Above the 512 connections `marrow.webhook.tls` relays, so a relay slot reused before the
 /// previous loopback connection has finished closing is still accepted.
 priv const MAX_RELAYED_CONNS: u64 = 1_024u64
@@ -132,13 +139,16 @@ pub struct ServerConfig {
     pub cert_path: Option<str> = .None,
     /// Optional path to PEM-encoded TLS server private key file (`tls.key`).
     pub key_path: Option<str> = .None,
-    /// HTTP path serving liveness health checks (`GET`, defaults to `"/healthz"`).
+    /// Path that answers health checks on `health_addr` (`GET`, defaults to `"/healthz"`).
     pub healthz_path: str = "/healthz",
     /// Largest accepted request body in bytes (16 MiB by default). A larger one is answered `413`.
     pub max_body_bytes: u64 = 16_777_216u64,
     /// Most request bytes `marrow.webhook.tls` buffers for all connections together (64 MiB by
     /// default), beyond the first 32 KiB of each. The plain HTTP servers here do not enforce it.
     pub max_buffered_bytes: u64 = 67_108_864u64,
+    /// Address on which `marrow.webhook.tls` answers `healthz_path` over plain HTTP, for the probes of
+    /// the kubelet. It serves nothing else, and keeps answering while the HTTPS port is overloaded.
+    pub health_addr: str = "0.0.0.0:8081",
 }
 
 impl std.Default for ServerConfig {
@@ -150,6 +160,7 @@ impl std.Default for ServerConfig {
             healthz_path: "/healthz",
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
+            health_addr: DEFAULT_HEALTH_ADDR,
         }
     }
 }
@@ -168,6 +179,7 @@ pub fn ServerConfig.new(bind_addr: str) -> ServerConfig {
         healthz_path: "/healthz",
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
+        health_addr: DEFAULT_HEALTH_ADDR,
     }
 }
 
@@ -185,6 +197,19 @@ pub fn ServerConfig.with_max_body_bytes(move config: ServerConfig, bytes: u64) -
 pub fn ServerConfig.with_max_buffered_bytes(move config: ServerConfig, bytes: u64) -> ServerConfig {
     config.max_buffered_bytes = bytes
     config
+}
+
+/// Sets the address of the health port. It answers `503` once the HTTPS port or the handlers have
+/// stopped working.
+pub fn ServerConfig.with_health_addr(move config: ServerConfig, addr: str) -> ServerConfig {
+    config.health_addr = addr.clone()
+    config
+}
+
+/// Validates `config` and returns its health address, like `socket_addr`.
+pub fn ServerConfig.health_socket_addr(config: ServerConfig) -> (u32, u16) fails { marrow.webhook.Error } {
+    validate_server_config(config)?
+    parse_bind_addr(config.health_addr)?
 }
 
 /// Validates `config` and returns its bind address as an IPv4 address in host byte order and a TCP
@@ -221,26 +246,13 @@ pub struct RouteEntry {
     pub handler: fn(str) -> Result<str, marrow.webhook.Error>,
 }
 
-/// Pure admission & conversion webhook router mapping `POST` paths to webhook handlers and `GET`
-/// health probes to `healthz_path`.
+/// Pure admission & conversion webhook router mapping `POST` paths to webhook handlers.
 pub struct Router {
     priv routes: Vec<RouteEntry>,
-    priv healthz_path: str = "/healthz",
 }
 
-/// Constructs an empty `Router` with healthz enabled at `"/healthz"`.
-pub fn Router.new() -> Router {
-    Router {
-        routes: [],
-        healthz_path: "/healthz",
-    }
-}
-
-/// Overrides the `GET` health check path on `r`.
-pub fn Router.with_healthz(move r: Router, path: str) -> Router {
-    r.healthz_path = path.clone()
-    r
-}
+/// Constructs an empty `Router`.
+pub fn Router.new() -> Router { Router { routes: [] } }
 
 /// Registers a `POST` webhook `handler` at `path`. If `path` was already registered, replaces its
 /// handler.
@@ -280,28 +292,12 @@ priv fn encode_error_json(msg: str) -> str {
 }
 
 /// Dispatches an HTTP webhook request (`method`, `path`, `body`) through `r`:
-/// - `GET <healthz_path>` -> `200 OK` (`"ok\n"`), non-`GET` -> `405 Method Not Allowed`.
 /// - `POST <registered_path>` -> `200 OK` (`application/json`) on success, `400 Bad Request` on
 ///   malformed review/decode errors, or `500 Internal Server Error` on other failures.
 /// - Non-`POST` on a registered webhook path -> `405 Method Not Allowed`.
 /// - Unknown path -> `404 Not Found`.
 pub fn Router.dispatch(r: Router, method: str, path: str, body: str) -> RouteResponse {
     let clean_path = strip_query(path)
-
-    if clean_path == r.healthz_path {
-        if method == "GET" {
-            return RouteResponse {
-                status: 200u16,
-                content_type: TEXT_CONTENT_TYPE,
-                body: "ok\n",
-            }
-        }
-        return RouteResponse {
-            status: 405u16,
-            content_type: TEXT_CONTENT_TYPE,
-            body: "method not allowed\n",
-        }
-    }
 
     for i in 0..r.routes.len() {
         if r.routes[i].path == clean_path {
@@ -425,6 +421,13 @@ priv fn parse_bind_addr(bind_addr: str) -> (u32, u16) fails { marrow.webhook.Err
 
 priv fn validate_server_config(cfg: ServerConfig) fails { marrow.webhook.Error } {
     let _ = parse_bind_addr(cfg.bind_addr)?
+    let _ = parse_bind_addr(cfg.health_addr) catch {
+        err => fail marrow.webhook.Error.invalid_config(
+            "health_addr",
+            std.text.show(err),
+            "specify health_addr as 'host:port', for example '0.0.0.0:8081'",
+        )
+    }
     if cfg.max_body_bytes == 0u64 || cfg.max_body_bytes > LARGEST_MAX_BODY_BYTES {
         fail marrow.webhook.Error.invalid_config(
             "max_body_bytes",
@@ -458,13 +461,18 @@ priv fn validate_server_config(cfg: ServerConfig) fails { marrow.webhook.Error }
     }
 }
 
+/// Whether a Content-Type names JSON. Parameters such as `charset` are allowed.
+priv fn is_json(content_type: str) -> bool {
+    let end = content_type.find(";") catch { std.NotFound {} => content_type.len() }
+    content_type[0..end].trim().eq_ignore_ascii_case(JSON_CONTENT_TYPE)
+}
+
 /// Private `http.App` layer bridging `Router` onto `pkg/http` without leaking any `http.*` types
 /// into `marrow.webhook.http`'s public API (`AC-UPG-01`).
 priv layer WebhookApp(router: Router): http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, router.healthz_path, 1u32)?
         for i in 0..router.routes.len() {
-            let route_id = (i + 2).to_u32()
+            let route_id = (i + 1).to_u32()
             b.add(.Post, router.routes[i].path, route_id)?
         }
     }
@@ -479,6 +487,10 @@ priv layer WebhookApp(router: Router): http.App {
             return http.Response.text(405u16, "method not allowed\n")
                 .with_content_type(TEXT_CONTENT_TYPE)
                 .with_header("Allow", allow)
+        }
+        if !is_json(req.header("Content-Type") ?? "") {
+            return http.Response.text(400u16, encode_error_json("Content-Type must be application/json"))
+                .with_content_type(JSON_CONTENT_TYPE)
         }
         let method_str = method_to_str(req.method())
         let path_res = try std.text.from_utf8_slice(req.path())
@@ -495,8 +507,7 @@ priv layer WebhookApp(router: Router): http.App {
         let out = http.Response.text(resp.status, resp.body)
             .with_content_type(resp.content_type)
         if resp.status == 405u16 {
-            let allow_hdr = if strip_query(path_str) == router.healthz_path { "GET" } else { "POST" }
-            out.with_header("Allow", allow_hdr)
+            out.with_header("Allow", "POST")
         } else {
             out
         }
@@ -515,12 +526,97 @@ priv fn route_conflict(detail: str) -> marrow.webhook.Error {
     marrow.webhook.Error.invalid_config(
         "routes",
         "webhook server route conflict: ${detail}",
-        "ensure webhook routes and healthz_path are distinct paths starting with '/'",
+        "use distinct paths that start with '/'",
     )
+}
+
+/// When the two halves of an HTTPS webhook server last showed that they are running.
+pub struct Liveness {
+    priv handlers: std.sync.Atomic<u64>,
+    priv acceptor: std.sync.Atomic<u64>,
+}
+
+/// Creates a `Liveness` that is not alive until both halves have been noted.
+pub fn Liveness.new() -> Liveness {
+    Liveness { handlers: std.sync.Atomic.new<u64>(0u64), acceptor: std.sync.Atomic.new<u64>(0u64) }
+}
+
+/// Notes that the TLS acceptor was running at monotonic time `at_ns`.
+pub fn Liveness.note_acceptor(l: Liveness, at_ns: u64) {
+    l.acceptor.store(at_ns, std.sync.Ordering.SeqCst)
+}
+
+/// Whether both halves were running within the last 10 s before `now_ns`.
+pub fn Liveness.is_alive(l: Liveness, now_ns: u64) -> bool {
+    let handlers = l.handlers.load(std.sync.Ordering.SeqCst)
+    let acceptor = l.acceptor.load(std.sync.Ordering.SeqCst)
+    handlers != 0u64 && acceptor != 0u64
+        && now_ns < handlers + STOPPED_AFTER_NS
+        && now_ns < acceptor + STOPPED_AFTER_NS
+}
+
+/// Answers `path` and nothing else on `listener`: `200` while `liveness` is alive, `503` otherwise.
+priv layer HealthApp(path: str, liveness: Liveness): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, path, 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 404u16 { return http.Response.text(404u16, "not found\n") }
+        if req.match_status == 405u16 {
+            return http.Response.text(405u16, "method not allowed\n").with_header("Allow", "GET")
+        }
+        if liveness.is_alive(std.sys.Clock.now()) {
+            http.Response.text(200u16, "ok\n")
+        } else {
+            http.Response.text(503u16, "stopped\n")
+        }
+    }
+}
+
+/// Serves `config.healthz_path` over plain HTTP on the caller's `listener` until `stop` becomes
+/// `true`. Runs apart from the webhook handlers, so it answers while they are busy, and reports
+/// through `liveness` when they or the TLS acceptor have stopped.
+pub fn serve_health_on(
+    listener: std.os.Fd,
+    config: ServerConfig,
+    liveness: Liveness,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { marrow.webhook.Error } {
+    let opts = http.ServeOptions {
+        config: http.Config {
+            max_body: 0u64,
+            idle_ms: HEALTH_IDLE_MS,
+            linger_ms: HEALTH_IDLE_MS,
+            max_requests: 1u64,
+            // A probe waits its turn instead of being closed when others fill the port.
+            queue_at_cap: true,
+        },
+        max_conns: HEALTH_MAX_CONNS,
+        tick_ms: .Some(50u64),
+        drain_ms: 0u64,
+    }
+    provide { HealthApp(config.healthz_path, liveness) } {
+        http.serve_on(listener, opts) { _now_ns => tick_action(stop) } catch {
+            std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io("health listener", kind.message())
+            rc => fail route_conflict(std.text.show(rc))
+        }
+    }
+}
+
+priv fn tick_action(stop: std.sync.Atomic<bool>) -> http.TickAction {
+    if stop.load(std.sync.Ordering.SeqCst) || std.tasks.scope_cancelled() {
+        http.TickAction.Stop
+    } else {
+        http.TickAction.Continue
+    }
 }
 
 /// Serves plain HTTP on the caller's `listener` until `stop` becomes `true`, then gives requests in
 /// flight up to 5 s to finish. The caller keeps ownership of `listener` and closes it afterwards.
+///
+/// Notes in `liveness` that the handler loop is running. The loop and the handlers share a thread, so
+/// a handler that never returns stops the notes.
 ///
 /// Every answer carries `Connection: close`. A relay cannot tell which bytes an answer covers, so
 /// only a connection that ends returns the memory a client may have filled behind its request.
@@ -532,6 +628,7 @@ pub fn serve_webhooks_on(
     config: ServerConfig,
     router: Router,
     stop: std.sync.Atomic<bool>,
+    liveness: Liveness,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { marrow.webhook.Error } {
     validate_server_config(config)?
     let opts = http.ServeOptions {
@@ -542,11 +639,8 @@ pub fn serve_webhooks_on(
     }
     provide { WebhookApp(router) } {
         http.serve_on(listener, opts) { _now_ns =>
-            if stop.load(std.sync.Ordering.SeqCst) || std.tasks.scope_cancelled() {
-                http.TickAction.Stop
-            } else {
-                http.TickAction.Continue
-            }
+            liveness.handlers.store(std.sys.Clock.now(), std.sync.Ordering.SeqCst)
+            tick_action(stop)
         } catch {
             std.sys.IoError { kind, .. } => fail marrow.webhook.Error.io("webhook listener", kind.message())
             rc => fail route_conflict(std.text.show(rc))
@@ -557,7 +651,7 @@ pub fn serve_webhooks_on(
 /// Serves registered admission and conversion webhook routes on `config.bind_addr` until `cancel`
 /// fires, draining active connections gracefully before returning.
 ///
-/// This is **plain HTTP**, for local tests. The Kubernetes API server only calls webhooks over
+/// This is **plain HTTP**, for local tests, and has no health port. The Kubernetes API server only calls webhooks over
 /// HTTPS, so a `config` with `cert_path` and `key_path` is refused here instead of being served
 /// without encryption: use `marrow.webhook.tls` for those.
 ///

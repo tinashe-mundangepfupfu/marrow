@@ -180,10 +180,11 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/tls/tls.key" -out "$tmp/
 chmod 755 "$tmp" "$tmp/tls"
 chmod 644 "$tmp/tls/tls.key"
 docker run -d --name "$name-webhook" --read-only --cap-drop ALL --security-opt no-new-privileges \
-    -p 127.0.0.1::9443 -v "$tmp/tls:/tls:ro" --entrypoint /webhook "$name:dev" >/dev/null
+    -p 127.0.0.1::9443 -p 127.0.0.1::8081 -v "$tmp/tls:/tls:ro" --entrypoint /webhook "$name:dev" >/dev/null
 port=$(docker port "$name-webhook" 9443/tcp | head -1 | sed 's/.*://')
+health=$(docker port "$name-webhook" 8081/tcp | head -1 | sed 's/.*://')
 call() { curl -4 -fsS --max-time 5 --cacert "$tmp/tls/tls.crt" "https://localhost:$port$1" "${@:2}"; }
-eventually 20 call /healthz
+eventually 20 curl -4 -fsS --max-time 5 "http://localhost:$health/healthz"
 review() { # path, replicas
     call "$1" -H 'Content-Type: application/json' -d '{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"r1","operation":"CREATE","object":{"apiVersion":"apps.acme.test/v1","kind":"Widget","metadata":{"name":"a"},"spec":{"replicas":'"$2"'}}}}'
 }

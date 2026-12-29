@@ -24,13 +24,14 @@ priv const SUBJECT_BIND: u32 = 4u32
 priv const REPORT_BYTES: u64 = 256u64
 
 /// Indexes into the totals of the C adapter; kept in step with `enum count` in marrow_whtls.c.
-priv const COUNTS: u64 = 6u64
+priv const COUNTS: u64 = 7u64
 priv const COUNT_EVICTED_IDLE: u64 = 0u64
 priv const COUNT_REFUSED: u64 = 1u64
 priv const COUNT_EVICTED_BUDGET: u64 = 2u64
 priv const COUNT_TIMED_OUT: u64 = 3u64
 priv const COUNT_HANDSHAKE: u64 = 4u64
 priv const COUNT_ABUSE: u64 = 5u64
+priv const COUNT_EVICTED_SOURCE: u64 = 6u64
 
 /// Clients decide how often connections fail, so those are summed up at most this often.
 priv const REPORT_INTERVAL_NS: u64 = 10_000_000_000u64
@@ -63,6 +64,7 @@ priv shareable extern service Native {
     ) -> u32 = "marrow_whtls_reload";
     fn counts(handle: u64, mut counts: [u64], mut text: [u8]) = "marrow_whtls_counts";
     fn expiry(handle: u64, mut remaining: i64, mut lifetime: i64) = "marrow_whtls_expiry";
+    fn acceptor_age(handle: u64) -> i64 = "marrow_whtls_acceptor_age";
     fn stop_accept(handle: u64) = "marrow_whtls_stop_accept";
     fn free(handle: u64, grace_ms: i64) = "marrow_whtls_free";
 }
@@ -159,6 +161,7 @@ priv fn reload_native(
 priv fn report_counts(before: Vec<u64>, now: Vec<u64>, last_failure: str) needs { std.Log } {
     let messages = [
         (COUNT_EVICTED_IDLE, "webhook server full, oldest inactive connections closed"),
+        (COUNT_EVICTED_SOURCE, "webhook server full, unfinished requests of the busiest client closed"),
         (COUNT_REFUSED, "webhook server full, new connections refused"),
         (COUNT_EVICTED_BUDGET, "webhook request buffer exhausted, oldest requests closed"),
         (COUNT_TIMED_OUT, "webhook requests not completed in time"),
@@ -230,6 +233,15 @@ priv fn report_health(mut h: Health, handle: u64, now: u64) needs { Native, std.
     }
 }
 
+/// The watcher passes on what the C acceptor reports. If the watcher itself hangs, for example on
+/// the certificate files, the notes stop too and the health port reports it.
+priv fn note_acceptor(liveness: marrow.webhook.http.Liveness, handle: u64, now: u64) needs { Native } {
+    let age_ms = Native.acceptor_age(handle)
+    if age_ms < 0 { return }
+    let age = age_ms.to_u64()
+    if age < now / 1_000_000u64 { liveness.note_acceptor(now - age * 1_000_000u64) }
+}
+
 priv layer OpenSslServer: Server needs {
     Native, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks,
 } {
@@ -262,6 +274,18 @@ priv layer OpenSslServer: Server needs {
             err => fail marrow.webhook.Error.io("loopback listener", err.kind.message())
         }
 
+        let (health_ip, health_port) = config.health_socket_addr()?
+        let health_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(health_ip), health_port),
+            std.sys.ListenOptions {},
+        ) catch {
+            err => fail marrow.webhook.Error.io("health address ${config.health_addr}", err.kind.message())
+        }
+        defer std.sys.Net.close_quiet(move health_listener)
+        let bound_health_port = std.sys.Net.local_port(health_listener) catch {
+            err => fail marrow.webhook.Error.io("health address ${config.health_addr}", err.kind.message())
+        }
+
         let .Some(first) = reloader.next()? else {
             fail marrow.webhook.Error.invalid_config("tls", "no certificate was read", "check the files")
         }
@@ -286,12 +310,20 @@ priv layer OpenSslServer: Server needs {
         }
         std.Log.info("webhook server listening", [
             std.log.Field.Uint("port", Native.port(handle).to_u64()),
+            std.log.Field.Uint("health_port", bound_health_port.to_u64()),
         ])
 
         // Set to end the HTTP side; `finished` ends the watcher if the HTTP side ended by itself.
         let stop = std.sync.Atomic.new<bool>(false)
         let finished = std.sync.Atomic.new<bool>(false)
+        let liveness = marrow.webhook.http.Liveness.new()
         let served = scope {
+            // Its own task, so probes are answered while handlers run and connections are full.
+            let health_server = fork {
+                if (try marrow.webhook.http.serve_health_on(health_listener, config, liveness, finished)) is .Err(err) {
+                    std.Log.error("webhook health port stopped", [std.log.Field.Str("error", std.text.show(err))])
+                }
+            }
             let watcher = fork {
                 let rotation = Rotation { reloader: reloader.clone(), reported: "" }
                 let health = Health {
@@ -304,6 +336,7 @@ priv layer OpenSslServer: Server needs {
                 while !finished.load(std.sync.Ordering.SeqCst)
                     && !std.tasks.scope_cancelled()
                     && !cancel.wait_timeout(WATCH_STEP_NS) {
+                    note_acceptor(liveness, handle, std.sys.Clock.now())
                     report_health(mut health, handle, std.sys.Clock.now())
                     if std.sys.Clock.now() < next_look { continue }
                     look_once(mut rotation) { mut bundle => reload_native(handle, mut bundle, at) }
@@ -317,9 +350,10 @@ priv layer OpenSslServer: Server needs {
                 }
                 stop.store(true, std.sync.Ordering.SeqCst)
             }
-            let res = try marrow.webhook.http.serve_webhooks_on(listener, config, router, stop)
+            let res = try marrow.webhook.http.serve_webhooks_on(listener, config, router, stop, liveness)
             finished.store(true, std.sync.Ordering.SeqCst)
             watcher.join_ok()
+            health_server.join_ok()
             move res
         }
         served?

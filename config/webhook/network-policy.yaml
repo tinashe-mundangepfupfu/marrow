@@ -1,5 +1,7 @@
 # Allows HTTPS in and nothing out. The API server has no portable selector, so any source may
 # connect until you add a "from" list with the addresses of your control plane and nodes.
+# The health port is not listed, so other Pods cannot reach it. Probes still do: the kubelet connects
+# from the Pod's own node, and Kubernetes always allows that traffic whatever a policy says.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
