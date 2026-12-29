@@ -369,3 +369,216 @@ test "run_controller coordinates Informer, Controller workers, and LeaseGuard" {
         }
     }
 }
+
+/// Reconciles forever unless cancelled, and records when the last call ended.
+priv layer StuckReconcileHandler(
+    ended_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+): ReconcileHandler {
+    fn finalizer_name() -> Option<str> { .None }
+
+    fn apply_raw(_obj_json: str, _now_rfc3339: str) -> RawApplyResult fails { Error } {
+        let flag = std.sync.WaitFlag.new()
+        let _ = flag.wait_cancel(.Some(3_600_000_000_000u64))
+        std.sync.WaitFlag.close(move flag)
+        // Virtual time, read without `Clock`, which a layer may not need in this package.
+        let now_ns = std.tasks.fiber_now()
+        ended_ns.with { a => a.store(now_ns, std.sync.Ordering.SeqCst) }
+        RawApplyResult { outcome: .Done, updated_status_json: .None }
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { Error } {
+        .Cleaned
+    }
+}
+
+/// Runs a controller whose only reconcile never returns, asking it to stop after `stop_after`.
+/// Returns the outcome and when the reconcile ended.
+priv fn run_stuck_controller(
+    lease: LeaseConfig,
+    grace: std.time.Duration,
+    stop_after: std.time.Duration,
+) -> (ManagerOutcome, u64) needs { marrow.kube.Api, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let ended = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move ended)
+    let probes = ProbeRegistry.new()
+    defer ProbeRegistry.close(move probes)
+    let ctrl = Controller.new<TestWidget>(
+        ControllerConfig.new("stuck").with_reconcile_timeout(std.time.seconds(3600)),
+    )
+    defer Controller.close(move ctrl)
+    let queue = ctrl.queue()
+    defer WorkQueue.close(move queue)
+    let store = Store.new<TestWidget>()
+    let inf = Informer.new<TestWidget>(ReflectorConfig.new(), move store)
+        .with_queue(queue, Predicate.always<TestWidget>())
+    let config = ManagerConfig.new("stuck").with_leader_election(lease).with_shutdown_grace(grace)
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let cancel_tok = cancel_src.token()
+    let outcome = ManagerOutcome.Stopped
+    provide { StuckReconcileHandler(ended), std.Log.Null } {
+        defer Informer.close(move inf)
+        scope {
+            let stopper = fork {
+                let cs = cancel_src.share()
+                defer cs.close()
+                let _ = try std.tasks.sleep(stop_after)
+                cs.cancel()
+            }
+            let res = try run_controller<TestWidget>(config, probes, cancel_tok, inf, ctrl)
+            stopper.cancel()
+            outcome = res?
+        }
+    }
+    (outcome, ended.with { a => a.load(std.sync.Ordering.SeqCst) })
+}
+
+test "A reconcile that outlasts the grace period is cancelled and the lease is held until it ended" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "app", "v1", 1))?
+        let lease_a = LeaseConfig.new("default", "drain", "pod-a").with_timings(10, 6, 2)
+        let lease_b = LeaseConfig.new("default", "drain", "pod-b").with_timings(10, 6, 2)
+        let taken_over_ns = std.sync.Atomic.new<u64>(0)
+        let rival_src = std.tasks.CancelSource.new()
+        defer rival_src.close()
+        let rival_tok = rival_src.token()
+
+        provide { marrow.kube.Api.Memory(cluster) } {
+            scope {
+                let rival = fork {
+                    let _ = try std.tasks.sleep(std.time.seconds(1))
+                    let probes = ProbeRegistry.new()
+                    defer ProbeRegistry.close(move probes)
+                    let config = ManagerConfig.new("rival").with_leader_election(lease_b)
+                    let _ = try run_managed(config, probes, rival_tok) { _tok =>
+                        taken_over_ns.store(std.sys.Clock.now(), std.sync.Ordering.SeqCst)
+                    }
+                }
+                // The grace period is longer than the lease, so only renewals keep it held.
+                let res = try run_stuck_controller(lease_a, std.time.seconds(20), std.time.seconds(5))
+                rival.join_ok()
+                let (outcome, ended_ns) = res?
+                assert outcome == .Stopped
+                assert ended_ns >= 25_000_000_000u64
+                assert ended_ns < 26_000_000_000u64
+                assert taken_over_ns.load(std.sync.Ordering.SeqCst) >= ended_ns
+                assert taken_over_ns.load(std.sync.Ordering.SeqCst) < ended_ns + 3_000_000_000u64
+            }
+        }
+    }
+}
+
+test "Losing the lease cancels an in-flight reconcile without waiting for the grace period" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed<TestWidget>("default", make_widget("default", "app", "v1", 1))?
+        let lease = LeaseConfig.new("default", "lost", "pod-a").with_timings(10, 6, 2)
+        provide { marrow.kube.Api.Memory(cluster), HangingUpdates } {
+            let (outcome, ended_ns) = run_stuck_controller(
+                lease,
+                std.time.seconds(25),
+                std.time.seconds(3600),
+            )?
+            assert outcome == .LeaseLost
+            assert ended_ns >= 6_000_000_000u64
+            // Another candidate may take the lease 10 s after the last renewal.
+            assert ended_ns < 10_000_000_000u64
+        }
+    }
+}
+
+priv fn count_call(calls: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    calls.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+}
+
+/// Fails `denied` reads of a Lease after the first `allow_first`, the way an API server does when credentials lapse.
+priv layer DeniedLeaseReads(
+    calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    allow_first: u64,
+    denied: u64,
+): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
+        let n = count_call(calls)
+        if gvr.resource == "leases" && n >= allow_first && n < allow_first + denied {
+            let code = if n % 2 == 0 { 401u16 } else { 403u16 }
+            fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(code, "denied"))
+        }
+        marrow.kube.Api.get(gvr, ns, name)?
+    }
+    fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } { marrow.kube.Api.list(gvr, ns, options)? }
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.create(gvr, ns, body)? }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update(gvr, ns, name, body)? }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch_status(gvr, ns, name, kind, body)? }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update_status(gvr, ns, name, body)? }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.apply(gvr, ns, name, options, body)? }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } { marrow.kube.Api.delete(gvr, ns, name, options)? }
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } { marrow.kube.Api.watch(gvr, ns, options)? }
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_next(id)? }
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_try_next(id)? }
+    fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
+}
+
+/// Leads for `lead_secs` while `denied` Lease reads fail after the first `allow_first`. Returns
+/// the outcome, when the workload started, and the warnings logged.
+priv fn lead_with_denied_reads(
+    lease: LeaseConfig,
+    allow_first: u64,
+    denied: u64,
+    lead_secs: u64,
+) -> (ManagerOutcome, u64, Vec<str>) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let cluster = make_lease_cluster()
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let probes = ProbeRegistry.new()
+    defer ProbeRegistry.close(move probes)
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    let logs = log_capture_new()
+    defer log_capture_close(move logs)
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let started_ns = 0u64
+    let config = ManagerConfig.new("denied").with_leader_election(lease)
+    let outcome = provide {
+        marrow.kube.Api.Memory(cluster),
+        DeniedLeaseReads(calls, allow_first, denied),
+        CaptureLog(logs),
+    } {
+        run_managed_logged(config, probes, cancel_src.token()) { workload =>
+            started_ns = std.sys.Clock.now()
+            let _ = workload.wait_timeout(lead_secs * 1_000_000_000u64)
+        }?
+    }
+    (outcome, started_ns, logs.state.with_mutex { mut st => st.warn_msgs.clone() })
+}
+
+test "A standby keeps trying through 401 and 403 and logs each failure" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let lease = LeaseConfig.new("default", "denied", "pod-a").with_timings(10, 6, 2)
+        let (outcome, started_ns, warnings) = lead_with_denied_reads(lease, 0, 3, 1)?
+        assert outcome == .Stopped
+        // Three failures, one retry period apart.
+        assert started_ns >= 6_000_000_000u64
+        assert started_ns < 7_000_000_000u64
+        assert warnings.len() == 3
+        assert warnings[0] == "lease not acquired, retrying"
+
+        // A lease that can never be valid is a mistake to report, not to retry.
+        let invalid = LeaseConfig.new("default", "denied", "pod-a").with_timings(5, 6, 2)
+        assert (try lead_with_denied_reads(invalid, 0, 0, 1)) is .Err(Error.LeaseInvalid { .. })
+    }
+}
+
+test "A failed renewal is logged and does not end leadership before the deadline" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let lease = LeaseConfig.new("default", "denied", "pod-a").with_timings(10, 6, 2)
+        // The first read acquires the lease; the next two are renewals.
+        let (outcome, _, warnings) = lead_with_denied_reads(lease, 1, 2, 9)?
+        assert outcome == .Stopped
+        assert warnings.len() == 2
+        assert warnings[0] == "lease not renewed, retrying"
+    }
+}

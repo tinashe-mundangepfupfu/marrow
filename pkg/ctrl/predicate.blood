@@ -59,6 +59,9 @@ pub fn Predicate.always<T>() -> Predicate<T> {
 
 /// Constructs a predicate accepting updates where `metadata.generation` changed (plus creates
 /// and deletes).
+///
+/// Types such as `ConfigMap` and `Secret` have no `metadata.generation`. For them an update counts
+/// when `metadata.resourceVersion` changed, or no update would ever match.
 pub fn Predicate.generation_changed<T>() -> Predicate<T> {
     single_node(move PredicateNode.GenerationChanged)
 }
@@ -178,7 +181,13 @@ priv fn eval_update_node<T: marrow.kube.Resource>(
     match nodes[idx] {
         .Always => true
         .GenerationChanged => {
-            marrow.kube.Resource.meta(old_obj).generation != marrow.kube.Resource.meta(new_obj).generation
+            let old_meta = marrow.kube.Resource.meta(old_obj)
+            let new_meta = marrow.kube.Resource.meta(new_obj)
+            if old_meta.generation == 0 && new_meta.generation == 0 {
+                old_meta.resource_version != new_meta.resource_version
+            } else {
+                old_meta.generation != new_meta.generation
+            }
         }
         .ResourceVersionChanged => {
             marrow.kube.Resource.meta(old_obj).resource_version != marrow.kube.Resource.meta(new_obj).resource_version

@@ -11,6 +11,7 @@ test "OperatorConfig defaults and fluent builders preserve every field accuratel
     assert def.ns == ""
     assert def.probe_addr == "127.0.0.1:8081"
     assert def.concurrency == 2u64
+    assert def.reconcile_timeout_secs == 30u64
     assert def.resync_secs == 0u64
     assert def.api_qps == 0u64
     assert def.api_burst == 30u64
@@ -26,6 +27,7 @@ test "OperatorConfig defaults and fluent builders preserve every field accuratel
         .with_ns("batch")
         .with_probe_addr("0.0.0.0:9090")
         .with_concurrency(4u64)
+        .with_reconcile_timeout_secs(90u64)
         .with_resync_secs(5u64)
         .with_rate_limit(20u64, 40u64)
         .with_cache(false)
@@ -37,6 +39,7 @@ test "OperatorConfig defaults and fluent builders preserve every field accuratel
     assert built.ns == "batch"
     assert built.probe_addr == "0.0.0.0:9090"
     assert built.concurrency == 4u64
+    assert built.reconcile_timeout_secs == 90u64
     assert built.resync_secs == 5u64
     assert built.api_qps == 20u64
     assert built.api_burst == 40u64
@@ -47,36 +50,69 @@ test "OperatorConfig defaults and fluent builders preserve every field accuratel
     assert built.lease_name == "cronjob-leader"
     assert built.holder_id == "pod-0"
 
-    // Zero concurrency clamps safely to 1.
-    let clamped = OperatorConfig.new("clamped").with_concurrency(0u64)
+    // Zero would stop all work, so it clamps to 1.
+    let clamped = OperatorConfig.new("clamped").with_concurrency(0u64).with_reconcile_timeout_secs(0u64)
     assert clamped.concurrency == 1u64
+    assert clamped.reconcile_timeout_secs == 1u64
 }
 
-test "resolve_cluster_config prefers explicit server, falls back to load_auto via KUBECONFIG, else defaults" {
-    provide { std.sys.MemFs(), std.sys.Env.Test } {
-        // 1. No server and no kubeconfig -> falls back to default 127.0.0.1:8001.
-        let def_cfg = resolve_cluster_config(OperatorConfig.new("test-op"))
-        assert def_cfg.server_url == "http://127.0.0.1:8001"
+priv fn cluster_error(config: OperatorConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    match try resolve_cluster_config(config) {
+        .Ok(cluster) => "resolved ${cluster.server_url}"
+        .Err(err) => std.text.show(err)
+    }
+}
 
-        // 2. KUBECONFIG present in MemFs -> load_auto resolves cluster URL & namespace.
+test "resolve_cluster_config prefers an explicit server, then KUBECONFIG" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/etc/kube")?
         std.sys.write_text("/etc/kube/config", sample_kubeconfig("https://10.96.0.1:443", "prod"))?
         std.sys.Env.TestControl.set("KUBECONFIG", "/etc/kube/config")
 
-        let auto_cfg = resolve_cluster_config(OperatorConfig.new("test-op"))
+        let auto_cfg = resolve_cluster_config(OperatorConfig.new("test-op"))?
         assert auto_cfg.server_url == "https://10.96.0.1:443"
         assert auto_cfg.default_ns == "prod"
 
-        // 3. Explicit config.server overrides KUBECONFIG.
         let override_op = OperatorConfig.new("test-op")
             .with_server(.Some("  http://127.0.0.1:18080  "))
-        let explicit_cfg = resolve_cluster_config(override_op)
-        assert explicit_cfg.server_url == "http://127.0.0.1:18080"
+        assert resolve_cluster_config(override_op)?.server_url == "http://127.0.0.1:18080"
 
-        // 4. Whitespace-only server falls back to load_auto.
+        // A blank server means "not set".
         let blank_op = OperatorConfig.new("test-op").with_server(.Some("   "))
-        let fallback_cfg = resolve_cluster_config(blank_op)
-        assert fallback_cfg.server_url == "https://10.96.0.1:443"
+        assert resolve_cluster_config(blank_op)?.server_url == "https://10.96.0.1:443"
+    }
+}
+
+test "resolve_cluster_config fails and names every path it tried" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/op")
+        std.sys.Env.TestControl.set("KUBECONFIG", "/missing/config")
+        let config = OperatorConfig.new("test-op")
+        let message = cluster_error(config)
+        assert message.contains("'cluster': no kubeconfig file found and not running in a pod")
+        assert message.contains("KUBECONFIG=/missing/config")
+        assert message.contains("/home/op/.kube/config")
+        assert message.contains("/var/run/secrets/kubernetes.io/serviceaccount")
+        assert message.contains("--server")
+        match try OperatorRuntime.new(config) {
+            .Ok(runtime) => {
+                OperatorRuntime.close(move runtime)
+                assert false
+            }
+            .Err(err) => assert err is marrow.ctrl.Error.InvalidConfig { .. }
+        }
+    }
+}
+
+test "resolve_cluster_config names the malformed kubeconfig and the cause" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/etc/kube")?
+        std.sys.write_text("/etc/kube/config", "current-context: ctx\nclusters: [}\n")?
+        std.sys.Env.TestControl.set("KUBECONFIG", "/etc/kube/config")
+        let malformed = cluster_error(OperatorConfig.new("test-op"))
+        assert malformed.contains("'cluster': /etc/kube/config: ")
+        // Falling through to the in-cluster account would hide the real cause.
+        assert !malformed.contains("KUBERNETES_SERVICE_HOST")
     }
 }
 
@@ -88,6 +124,7 @@ test "build_manager_config and OperatorRuntime initialize and release cleanly" {
             .with_ns("jobs")
             .with_rate_limit(15u64, 25u64)
             .with_leader_elect("", "", "")
+            .with_server(.Some("http://10.0.0.9:8001"))
 
         let mgr_cfg = build_manager_config(op_cfg)
         assert mgr_cfg.name == "marrow-cronjob"
@@ -99,9 +136,12 @@ test "build_manager_config and OperatorRuntime initialize and release cleanly" {
         assert lease.name == "marrow-cronjob-leader"
         assert lease.holder_identity == "cronjob-pod-1"
 
-        let rt = OperatorRuntime.new(op_cfg)
+        // Must leave time inside the default 30 s pod grace period to release the lease.
+        assert mgr_cfg.shutdown_grace == std.time.seconds(25)
+
+        let rt = OperatorRuntime.new(op_cfg)?
         assert rt.config().name == "marrow-cronjob"
-        assert rt.cluster_config().server_url == "http://127.0.0.1:8001"
+        assert rt.cluster_config().server_url == "http://10.0.0.9:8001"
         let rc = rt.raw_cache()
         assert rc.hits() == 0u64
         marrow.ctrl.RawCache.close(move rc)

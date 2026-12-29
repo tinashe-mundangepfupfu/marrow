@@ -1,0 +1,262 @@
+namespace marrow.ctrl.http
+
+priv const SECOND: u64 = 1_000_000_000u64
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct OwnedItem {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+}
+
+impl marrow.kube.Resource for OwnedItem {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("test.io", "v1", "OwnedItem") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("test.io", "v1", "owneditems") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: OwnedItem) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+impl marrow.ctrl.StatusResource for FakeItem {
+    fn get_status_json(_obj: FakeItem) -> str { "{}" }
+    fn with_status_json(obj: FakeItem, _status_json: str) -> FakeItem fails { marrow.ctrl.Error } { obj.clone() }
+}
+
+/// Records the virtual time of the first reconcile.
+priv layer FirstReconcile(at_ns: std.sync.Shared<std.sync.Atomic<u64>>): marrow.ctrl.ReconcileHandler {
+    fn finalizer_name() -> Option<str> { .None }
+    fn apply_raw(_obj_json: str, _now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        let now_ns = std.tasks.fiber_now()
+        at_ns.with { a =>
+            if a.load(std.sync.Ordering.SeqCst) == 0u64 { a.store(now_ns, std.sync.Ordering.SeqCst) }
+        }
+        marrow.ctrl.RawApplyResult { outcome: .Done, updated_status_json: .None }
+    }
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } { .Cleaned }
+}
+
+/// Counts error-level records.
+priv layer CountErrors(errors: std.sync.Shared<std.sync.Atomic<u64>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _ctx: Option<std.log.SpanContext>,
+        _msg: str,
+        _fields: [std.log.Field],
+    ) {
+        if level is .Error { let _ = errors.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) } }
+    }
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+}
+
+/// Fails every LIST of `down` and delays every LIST of `OwnedItem` by `child_delay_ns`.
+priv layer SlowLists(down: bool, child_delay_ns: u64): marrow.kube.Api needs { marrow.kube.Api } {
+    fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } {
+        if down {
+            fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(503, "down"))
+        }
+        if gvr.resource == "owneditems" && child_delay_ns > 0u64 {
+            let flag = std.sync.WaitFlag.new()
+            let _ = flag.wait_cancel(.Some(child_delay_ns))
+            std.sync.WaitFlag.close(move flag)
+        }
+        marrow.kube.Api.list(gvr, ns, options)?
+    }
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.get(gvr, ns, name)? }
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.create(gvr, ns, body)? }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update(gvr, ns, name, body)? }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch_status(gvr, ns, name, kind, body)? }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update_status(gvr, ns, name, body)? }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.apply(gvr, ns, name, options, body)? }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } { marrow.kube.Api.delete(gvr, ns, name, options)? }
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } { marrow.kube.Api.watch(gvr, ns, options)? }
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_next(id)? }
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_try_next(id)? }
+    fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
+}
+
+/// What a run of the operator showed from outside.
+priv struct Observed {
+    result: Result<(), marrow.ctrl.Error>,
+    first_reconcile_ns: u64,
+    stopped_ns: u64,
+    errors_logged: u64,
+    /// One character per second while running: `r` ready, `-` not ready.
+    ready: str,
+    /// `marrow_leader` once per second: `0`, `1`, or `-` when absent.
+    leader: str,
+    leader_at_end: str,
+}
+
+priv fn leader_gauge(metrics: marrow.ctrl.MetricsRegistry) -> str {
+    let text = metrics.render_prometheus()
+    if text.contains("marrow_leader{controller=\"op\"} 1\n") { return "1" }
+    if text.contains("marrow_leader{controller=\"op\"} 0\n") { return "0" }
+    "-"
+}
+
+/// Runs an operator for `FakeItem` and owned `OwnedItem` for `run_secs` of virtual time. When
+/// `rival_from` is set, another holder writes itself into the lease at that second.
+priv fn observe_operator(
+    config: OperatorConfig,
+    cluster: marrow.kube.MemoryCluster,
+    run_secs: u64,
+    rival_from: Option<u64>,
+    down: bool,
+    child_delay_ns: u64,
+) -> Observed needs { std.tasks.Tasks, std.sys.Clock } fails { marrow.ctrl.Error } {
+    let first = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move first)
+    let errors = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move errors)
+    let runtime = provide { std.sys.MemFs(), std.sys.Env.Test } {
+        OperatorRuntime.new(config.clone().with_server(.Some("http://test")))?
+    }
+    defer OperatorRuntime.close(move runtime)
+    let mgr_cfg = provide { std.sys.Env.Test } { build_manager_config(config) }
+    let probes = runtime.probes.share()
+    defer marrow.ctrl.ProbeRegistry.close(move probes)
+    let metrics = runtime.metrics()
+    defer marrow.ctrl.MetricsRegistry.close(move metrics)
+    let src = std.tasks.CancelSource.new()
+    defer src.close()
+    let tok = src.token()
+    let result: Result<(), marrow.ctrl.Error> = .Ok(())
+    let stopped_ns = 0u64
+    let (ready, leader) = ("", "")
+
+    provide {
+        marrow.kube.Api.Memory(cluster),
+        SlowLists(down, child_delay_ns),
+        FirstReconcile(first),
+        CountErrors(errors),
+        std.sys.Stdio.Null,
+    } {
+        scope {
+            let sampler = fork {
+                let s = src.share()
+                defer s.close()
+                let (ready_seen, leader_seen) = ("", "")
+                // Sample between whole seconds, where the lease timers fire.
+                let _ = try std.tasks.sleep(std.time.millis(500))
+                for second in 0..run_secs {
+                    ready_seen.push(if probes.check_ready().healthy { "r" } else { "-" })
+                    leader_seen.push(leader_gauge(metrics))
+                    if rival_from == .Some(second) {
+                        let found = try marrow.kube.get<marrow.ctrl.Lease>("default", "op-leader")
+                        if move found is .Ok(lease) {
+                            lease.spec.holder_identity = .Some("rival")
+                            let _ = (try marrow.kube.update<marrow.ctrl.Lease>(lease)).is_ok()
+                        }
+                    }
+                    let _ = try std.tasks.sleep(std.time.seconds(1))
+                }
+                s.cancel()
+                (move ready_seen, move leader_seen)
+            }
+            result = try run_controller<FakeItem, OwnedItem>(
+                mgr_cfg, runtime, true, fake_item_is_active, probes, metrics, tok,
+            )
+            stopped_ns = std.sys.Clock.now()
+            let (r, l) = sampler.join_ok()
+            ready = move r
+            leader = move l
+        }
+    }
+    Observed {
+        result: move result,
+        first_reconcile_ns: first.with { a => a.load(std.sync.Ordering.SeqCst) },
+        stopped_ns: stopped_ns,
+        errors_logged: errors.with { a => a.load(std.sync.Ordering.SeqCst) },
+        ready: move ready,
+        leader: move leader,
+        leader_at_end: leader_gauge(metrics),
+    }
+}
+
+priv fn make_operator_cluster() -> marrow.kube.MemoryCluster fails { marrow.kube.Error } {
+    let cluster = marrow.kube.MemoryCluster.new()
+        .with_resource(marrow.kube.Resource.gvr<FakeItem>(), marrow.kube.ResourceOptions.namespaced_with_status())
+        .with_resource(marrow.kube.Resource.gvr<OwnedItem>(), marrow.kube.ResourceOptions.namespaced())
+        .with_resource(marrow.kube.Resource.gvr<marrow.ctrl.Lease>(), marrow.kube.ResourceOptions.namespaced())
+    errdefer { marrow.kube.MemoryCluster.close(move cluster) }
+    let _ = cluster.seed<FakeItem>("default", FakeItem {
+        metadata: marrow.core.ObjectMeta.named("default", "app"),
+        suspended: false,
+    })?
+    cluster
+}
+
+priv fn leader_config() -> OperatorConfig {
+    OperatorConfig.new("op").with_leader_elect("default", "op-leader", "pod-a")
+}
+
+test "A standby is ready while it waits, stays ready after takeover, and reports marrow_leader" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_operator_cluster()?
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        // A crashed leader: it holds the lease for 5 s and never renews it.
+        let lease = marrow.ctrl.Lease.new("default", "op-leader")
+        lease.spec.holder_identity = .Some("crashed")
+        lease.spec.lease_duration_seconds = .Some(5u64)
+        let _ = cluster.seed<marrow.ctrl.Lease>("default", lease)?
+
+        let seen = observe_operator(leader_config(), cluster, 12u64, .None, false, 3u64 * SECOND)?
+        assert seen.result is .Ok(_)
+        assert seen.ready == "rrrrrrrrrrrr"
+        assert seen.leader == "000000111111"
+        assert seen.leader_at_end == "0"
+        // The child LIST takes 3 s after the takeover at 6 s.
+        assert seen.first_reconcile_ns >= 9u64 * SECOND
+    }
+}
+
+test "Without leader election the operator is ready only after both caches have synced" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_operator_cluster()?
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let seen = observe_operator(OperatorConfig.new("op"), cluster, 6u64, .None, false, 3u64 * SECOND)?
+        assert seen.result is .Ok(_)
+        assert seen.ready == "---rrr"
+        assert seen.leader == "------"
+        // A worker that starts earlier would see no children and create duplicates.
+        assert seen.first_reconcile_ns >= 3u64 * SECOND
+        assert seen.first_reconcile_ns < 4u64 * SECOND
+    }
+}
+
+test "Losing the lease is logged and ends the operator with LeaseLost" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_operator_cluster()?
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let seen = observe_operator(leader_config(), cluster, 20u64, .Some(3u64), false, 0u64)?
+        assert seen.result is .Err(marrow.ctrl.Error.LeaseLost { .. })
+        assert seen.errors_logged == 1
+        assert seen.stopped_ns < 7u64 * SECOND
+        assert seen.leader_at_end == "0"
+    }
+}
+
+test "Shutdown during an API outage does not wait for the reconnect backoff" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_operator_cluster()?
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let seen = observe_operator(OperatorConfig.new("op"), cluster, 15u64, .None, true, 0u64)?
+        assert seen.result is .Ok(_)
+        assert seen.first_reconcile_ns == 0
+        assert seen.stopped_ns >= 15u64 * SECOND
+        assert seen.stopped_ns < 16u64 * SECOND
+    }
+}
