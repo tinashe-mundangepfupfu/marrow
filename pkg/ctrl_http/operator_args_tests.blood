@@ -3,7 +3,7 @@ namespace marrow.ctrl.http
 test "OperatorArgs defaults use the cache and leave resync and throttling disabled" {
     let args = OperatorArgs {}
     assert !args.ffi_tls
-    assert args.config("example") == OperatorConfig.new("example").with_concurrency(1u64)
+    assert args.config("example") == OperatorConfig.new("example")
 }
 
 test "OperatorArgs parses operator overrides and derives the leader lease" {

@@ -267,7 +267,7 @@ priv fn stop_deadline_watch(
 /// returning `.LeaseLost` or `.Stopped`. The lease keeps being renewed while work drains.
 ///
 /// Failed lease requests are logged as warnings and retried. Only an invalid configuration fails.
-pub fn run_managed_logged(
+pub fn run_managed(
     config: ManagerConfig,
     probes: ProbeRegistry,
     cancel: std.tasks.CancelToken,
@@ -407,18 +407,6 @@ priv fn run_informer<T: marrow.kube.Resource + std.Json + std.Clone + std.Storab
     }
 }
 
-/// Like `run_managed_logged`, but drops the warnings about failed lease requests.
-pub fn run_managed(
-    config: ManagerConfig,
-    probes: ProbeRegistry,
-    cancel: std.tasks.CancelToken,
-    run_workload: (std.tasks.CancelToken) -> () fails E,
-) -> ManagerOutcome needs { marrow.kube.Api, std.tasks.Tasks, std.sys.Clock } fails { Error, E } {
-    provide { std.Log.Null } {
-        run_managed_logged(config, probes, cancel, run_workload)?
-    }
-}
-
 /// Convenience runner coordinating an `Informer<T>` and `Controller<T>` worker pool inside
 /// `run_managed`. Workers start once the informer has synced, and are drained and joined on
 /// cancellation or lease loss.
@@ -438,7 +426,7 @@ pub fn run_controller<
     defer probes.set_ready("informer", false)
 
     let inf_err: Option<Error> = .None
-    let outcome = run_managed_logged(config, probes, cancel) { workload_cancel =>
+    let outcome = run_managed(config, probes, cancel) { workload_cancel =>
         let inner_src = std.tasks.CancelSource.new()
         defer inner_src.close()
         let inner_tok = inner_src.token()

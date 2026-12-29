@@ -242,7 +242,7 @@ test "A renewal that hangs stops the workload before another candidate can take 
         let mgr = ManagerConfig.new("hung").with_leader_election(
             LeaseConfig.new("default", "hung", "pod-a").with_timings(10, 6, 2),
         )
-        provide { marrow.kube.Api.Memory(cluster), HangingUpdates } {
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null, HangingUpdates } {
             let started = std.sys.Clock.now()
             let stopped_after = 0u64
             let outcome = run_managed(mgr, probes, cancel_tok) { workload =>
@@ -396,7 +396,7 @@ test "A manager keeps working when a Lease reply is lost" {
         let mgr = ManagerConfig.new("lossy").with_leader_election(
             LeaseConfig.new("default", "lossy-mgr", "pod-a").with_timings(10, 6, 2),
         )
-        provide { marrow.kube.Api.Memory(cluster), LostUpdateReplies(lost) } {
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null, LostUpdateReplies(lost) } {
             let fenced = true
             let outcome = run_managed(mgr, probes, cancel_src.token()) { workload =>
                 fenced = workload.wait_timeout(30_000_000_000u64)

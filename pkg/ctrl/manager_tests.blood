@@ -168,7 +168,7 @@ test "AC-310 run_managed lease-loss fencing joins inner worker BEFORE returning 
         let leader_ready_during_work = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic(move leader_ready_during_work)
 
-        provide { marrow.kube.Api.Memory(cluster) } {
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null } {
             let taken: Option<()> = .None
             let outcome = run_managed(mgr_cfg, probes, cancel_tok) { w_cancel =>
                 taken = try take_over_lease("fenced-lock", "rival")
@@ -235,7 +235,7 @@ test "AC-311 run_managed graceful shutdown cancels workers, joins cleanly, and r
         let worker_stopped = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic(move worker_stopped)
 
-        provide { marrow.kube.Api.Memory(cluster) } {
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null } {
             scope {
                 let stopper = fork {
                     let cs = cancel_src.share()
@@ -282,7 +282,7 @@ test "run_managed without leader election runs workload and returns Stopped" {
         let c1 = std.tasks.CancelSource.new()
         defer c1.close()
         let ran = false
-        provide { marrow.kube.Api.Memory(cluster) } {
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null } {
             let out = run_managed(ManagerConfig.new("no-le"), probes1, c1.token()) { _tok =>
                 ran = true
             }?
@@ -445,7 +445,7 @@ test "A reconcile that outlasts the grace period is cancelled and the lease is h
         defer rival_src.close()
         let rival_tok = rival_src.token()
 
-        provide { marrow.kube.Api.Memory(cluster) } {
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Null } {
             scope {
                 let rival = fork {
                     let _ = try std.tasks.sleep(std.time.seconds(1))
@@ -547,7 +547,7 @@ priv fn lead_with_denied_reads(
         DeniedLeaseReads(calls, allow_first, denied),
         CaptureLog(logs),
     } {
-        run_managed_logged(config, probes, cancel_src.token()) { workload =>
+        run_managed(config, probes, cancel_src.token()) { workload =>
             started_ns = std.sys.Clock.now()
             let _ = workload.wait_timeout(lead_secs * 1_000_000_000u64)
         }?

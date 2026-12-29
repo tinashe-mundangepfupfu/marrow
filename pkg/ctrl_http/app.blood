@@ -507,7 +507,7 @@ priv fn run_watches<
 }
 
 /// Runs the controller for `T`, and an informer for its owned `C` when `watch_child` is set, under
-/// `run_managed_logged`. Without a child, callers pass any resource type for `C`.
+/// `run_managed`. Without a child, callers pass any resource type for `C`.
 priv fn run_controller<
     T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
     C: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable,
@@ -530,7 +530,7 @@ priv fn run_controller<
     }
     defer probes.set_ready("informers", false)
 
-    let outcome = marrow.ctrl.run_managed_logged(mgr_cfg, probes, cancel) { workload_cancel =>
+    let outcome = marrow.ctrl.run_managed(mgr_cfg, probes, cancel) { workload_cancel =>
         if cfg.leader_elect { metrics.set_leader(cfg.name, true) }
         let stop = std.tasks.CancelSource.new()
         defer stop.close()

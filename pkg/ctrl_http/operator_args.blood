@@ -17,7 +17,7 @@ pub struct OperatorArgs {
     /// TCP bind address for /healthz, /readyz, and /metrics HTTP probes.
     pub probe_addr: str = "127.0.0.1:8081",
     /// Number of objects reconciled at the same time (minimum 1).
-    pub concurrency: u64 = 1u64,
+    pub concurrency: u64 = 2u64,
     /// Seconds one reconcile may take before it is cancelled and retried (minimum 1).
     pub reconcile_timeout_secs: u64 = 30u64,
     /// Periodic resync interval in seconds for eligible resources (0 disables).
