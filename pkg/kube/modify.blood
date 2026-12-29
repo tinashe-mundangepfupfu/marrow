@@ -2,8 +2,8 @@ namespace marrow.kube
 
 // How `modify<T>` turns an edited `T` into a merge patch.
 //
-// Three versions of every value are at hand: `raw` as stored, `known` as `T` read it, and `next` as
-// the caller left it. What is in `raw` but not in `known` is undeclared. A merge patch keeps it in
+// Three versions of every value are at hand: `raw` as the API answered, `known` as `T` read it, and
+// `next` as the caller left it. What is in `raw` but not in `known` is undeclared. A merge patch keeps it in
 // objects by leaving it out, but replaces a list whole, so list items are rebuilt from `raw`.
 
 /// Fails when `change` touched a field that says which object, or which version of it, was read.
@@ -28,16 +28,13 @@ priv fn check_same_object(before: JsonVal, after: JsonVal) fails { Error } {
     }
 }
 
-/// An edit that differs from what was read, both as JSON.
-priv struct Edit {
-    known: JsonVal,
-    next: JsonVal,
-    version: str,
-}
-
-/// `.None` when nothing changed. Both sides went through `T`, so neither a field unknown to `T` nor
-/// a default that `T` filled in counts as a change.
-priv fn edit_between<T: Resource + std.Json>(before: T, after: T) -> Option<Edit> fails { Error } {
+/// The patch for an edit of the object `raw`, which `T` read as `before` and the caller left as
+/// `after`. `.None` when nothing changed. Both sides went through `T`, so neither a field unknown to
+/// `T` nor a default that `T` filled in counts as a change.
+///
+/// The patch carries the `resourceVersion` that was read. The API server answers it with a conflict
+/// once the object has another version, which includes a new object under the same name.
+priv fn modify_patch<T: Resource + std.Json>(raw: str, before: T, after: T) -> Option<str> fails { Error } {
     let known = parse_json_val(std.json.encode(before))?
     let next = parse_json_val(std.json.encode(after))?
     check_same_object(known, next)?
@@ -49,38 +46,11 @@ priv fn edit_between<T: Resource + std.Json>(before: T, after: T) -> Option<Edit
             hint: "modify needs it to detect concurrent changes",
         }
     }
-    .Some(Edit { known: move known, next: move next, version: move version })
-}
-
-/// The patch for `edit`. `raw` is the stored object, or `null` when no list items change.
-///
-/// The patch carries the `resourceVersion` that was read. The API server answers it with a conflict
-/// once the object has another version, which includes a new object under the same name.
-priv fn patch_of_edit(edit: Edit, raw: JsonVal) -> str fails { Error } {
-    let patch = merge_patch_between(raw, edit.known, edit.next, "")? ?? JsonVal.Obj([])
+    let patch = merge_patch_between(parse_json_val(raw)?, known, next, "")? ?? JsonVal.Obj([])
     let meta = json_obj_get_cloned(patch, "metadata") ?? JsonVal.Obj([])
-    json_obj_set(mut meta, "resourceVersion", JsonVal.Str(edit.version.clone()))
+    json_obj_set(mut meta, "resourceVersion", JsonVal.Str(move version))
     json_obj_set(mut patch, "metadata", move meta)
-    encode_json_val(patch)
-}
-
-/// Options for reading one object as it is stored. `get` may be answered from a cache of typed
-/// objects, which has lost the undeclared fields. A LIST with a selector always reaches the server.
-priv fn stored_object_query(name: str) -> ListOptions {
-    ListOptions.new().with_field_selector("metadata.name=${name}")
-}
-
-/// The only object in `list`, which must still have the version that was edited.
-priv fn stored_object(list: RawList, name: str, version: str) -> JsonVal fails { Error } {
-    let items = items_of(member_or_null(parse_json_val(list.raw_json)?, "items"))
-    if items.is_empty() {
-        fail Error.Status(marrow.core.StatusError.not_found(name, "the object was deleted after it was read"))
-    }
-    let meta = member_or_null(items[0], "metadata")
-    if member_or_null(meta, "resourceVersion") != JsonVal.Str(version.clone()) {
-        fail Error.Status(marrow.core.StatusError.conflict(name, "the object changed after it was read"))
-    }
-    items[0].clone()
+    .Some(encode_json_val(patch))
 }
 
 /// The merge patch from `known` to `next`, `.None` when they are equal. A member that becomes `null`
@@ -110,23 +80,6 @@ priv fn merge_patch_between(raw: JsonVal, known: JsonVal, next: JsonVal, path: s
         return if changes.is_empty() { .None } else { .Some(.Obj(move changes)) }
     }
     .Some(keep_undeclared(raw, known, next, path)?)
-}
-
-/// Whether the patch replaces a list whose items may hold undeclared fields.
-priv fn changes_items(known: JsonVal, next: JsonVal) -> bool {
-    if known == next { return false }
-    if known is .Obj(known_entries) && next is .Obj(_) {
-        for i in 0..known_entries.len() {
-            if changes_items(known_entries[i].value, member_or_null(next, known_entries[i].key)) { return true }
-        }
-        return false
-    }
-    if known is .Arr(items) && next is .Arr(_) {
-        for i in 0..items.len() {
-            if items[i] is .Obj(_) || items[i] is .Arr(_) { return true }
-        }
-    }
-    false
 }
 
 /// `next` with everything undeclared in `raw` put back, and without members that are `null` or that

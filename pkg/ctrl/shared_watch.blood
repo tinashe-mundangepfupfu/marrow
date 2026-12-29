@@ -315,6 +315,36 @@ priv fn list_source(
     hub.with { mut h => hub_replace(mut h, feeds, s, items, rv) }
 }
 
+/// What a watch event did to the cache.
+priv enum CachedEvent {
+    /// The object is now in the cache, or no longer when `deleted` is set.
+    Object { object: WatchedObject, deleted: bool },
+    /// A bookmark with the version to watch from.
+    Version(str),
+}
+
+/// Writes a watch event to `cache`. The object is kept whole, whatever type its readers use.
+priv fn cache_watch_event(
+    cache: RawCache,
+    gvr: marrow.core.Gvr,
+    raw: marrow.kube.RawWatchEvent,
+) -> CachedEvent fails { Error } {
+    if raw.kind is .Bookmark | .Error {
+        let event = marrow.kube.decode_watch_event<OwnedObject>(raw) catch { err => fail Error.from_api(err) }
+        let .Bookmark { resource_version: rv } = event else { return .Version("") }
+        raw_cache_set_rv(cache, gvr, rv)
+        return .Version(rv.clone())
+    }
+    let object = read_watched_object(raw.object_json)?
+    let deleted = raw.kind is .Deleted
+    if deleted {
+        cache.delete(gvr, object.key, object.rv)
+    } else {
+        cache.upsert(gvr, object.key, object.json, object.rv)
+    }
+    .Object { object: move object, deleted: deleted }
+}
+
 /// Returns whether `raw` carried an object.
 priv fn apply_source_event(
     hub: std.sync.Mutex<WatchHub>,
@@ -324,23 +354,14 @@ priv fn apply_source_event(
     cache: RawCache,
     raw: marrow.kube.RawWatchEvent,
 ) -> bool fails { Error } {
-    if raw.kind is .Bookmark | .Error {
-        let event = marrow.kube.decode_watch_event<OwnedObject>(raw) catch { err => fail Error.from_api(err) }
-        if event is .Bookmark { resource_version: rv } {
-            if !rv.is_empty() {
-                raw_cache_set_rv(cache, source.gvr, rv)
-                hub.with { mut h => h.seen[s].last_rv = rv.clone() }
-            }
+    match cache_watch_event(cache, source.gvr, raw)? {
+        .Object { object, deleted } => {
+            hub.with { mut h => hub_apply(mut h, feeds, s, object, deleted) }
+            true
         }
-        return false
+        .Version(rv) => {
+            if !rv.is_empty() { hub.with { mut h => h.seen[s].last_rv = rv.clone() } }
+            false
+        }
     }
-    let object = read_watched_object(raw.object_json)?
-    let deleted = raw.kind is .Deleted
-    if deleted {
-        cache.delete(source.gvr, object.key, object.rv)
-    } else {
-        cache.upsert(source.gvr, object.key, object.json, object.rv)
-    }
-    hub.with { mut h => hub_apply(mut h, feeds, s, object, deleted) }
-    true
 }

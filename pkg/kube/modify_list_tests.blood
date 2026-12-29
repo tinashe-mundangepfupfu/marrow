@@ -52,16 +52,6 @@ priv fn seen_container(name: str, image: str) -> SeenContainer {
 
 priv fn seen_rule(host: str, weight: u64) -> SeenRule { SeenRule { host: host.clone(), weight: weight } }
 
-/// Answers `get` the way a cache of typed objects does: without the fields the type does not declare.
-layer ReadApi.FromTypedCache: ReadApi needs { Api } {
-    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { Error } {
-        std.json.encode(decode_typed<SeenPod>(Api.get(gvr, ns, name)?, "cache")?)
-    }
-    fn list(gvr: marrow.core.Gvr, ns: str, options: ListOptions) -> RawList fails { Error } {
-        Api.list(gvr, ns, options)?
-    }
-}
-
 /// Stores a pod with `spec`, runs `change` on its spec, and returns the spec stored afterwards.
 /// A refused change must leave the pod as it was.
 priv fn after_modify(spec: str, change: (SeenPodSpec) -> SeenPodSpec) -> str fails { Error } {
@@ -72,7 +62,7 @@ priv fn after_modify(spec: str, change: (SeenPodSpec) -> SeenPodSpec) -> str fai
     // A neighbour, so that reading the wrong object would show.
     let _ = cluster.seed_json(gvr, "d", "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"a\",\"namespace\":\"d\"},\"spec\":{\"containers\":[{\"name\":\"main\",\"wrong\":1}]}}")?
     cluster.reset_counters()
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster), ReadApi.FromTypedCache, WriteApi.FromApi } {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster), ReadApi.FromApi, WriteApi.FromApi } {
         let _ = std.sys.Clock.now()
         let result = try write_modify<SeenPod>("d", "p") { pod =>
             SeenPod { spec: change(pod.spec), ..pod.clone() }
@@ -228,7 +218,7 @@ test "a list of plain values is sent as the caller left it" {
     assert got == "{\"args\":[\"c\",\"a\"],\"x\":1}"
 }
 
-test "modify reports a conflict when the object changes before its list items are read" {
+test "modify reports a conflict when the object changes while its list items are edited" {
     let cluster = MemoryCluster.new().with_resource(Resource.gvr<SeenPod>(), ResourceOptions.namespaced())
     defer cluster.close()
     let gvr = Resource.gvr<SeenPod>()
@@ -236,7 +226,6 @@ test "modify reports a conflict when the object changes before its list items ar
     let _ = cluster.seed_json(gvr, "d", body)?
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
         let _ = std.sys.Clock.now()
-        cluster.reset_counters()
         let raced = try modify<SeenPod>("d", "p") { pod =>
             let _ = Api.patch(gvr, "d", "p", .Merge, "{\"spec\":{\"x\":1}}")?
             let next = pod.clone()
@@ -245,7 +234,7 @@ test "modify reports a conflict when the object changes before its list items ar
         }
         let .Err(conflict) = raced else { assert false; return }
         assert conflict.is_conflict()
-        assert cluster.write_count() == 1
+        assert !Api.get(gvr, "d", "p")?.contains("\"image\":\"z\"")
 
         let deleted = try modify<SeenPod>("d", "p") { pod =>
             Api.delete(gvr, "d", "p", DeleteOptions.new())?

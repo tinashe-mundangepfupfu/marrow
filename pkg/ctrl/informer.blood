@@ -209,8 +209,9 @@ pub fn Informer.new<T: marrow.kube.Resource + std.Json + std.Clone + std.Storabl
 }
 
 /// Attaches a `RawCache` handle to `inf` so list syncs and watch events populate it for
-/// read-through `ApiCached` serving. Filtered informers release the supplied handle and
-/// keep their typed store only. Their partial view cannot represent the entire scope.
+/// read-through `ApiCached` serving. The cache gets the objects as the API server sent them, not
+/// only the fields of `T`. Filtered informers release the supplied handle and keep their typed store
+/// only. Their partial view cannot represent the entire scope.
 pub fn Informer.with_raw_cache<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     move inf: Informer<T>,
     move cache: RawCache,
@@ -399,6 +400,7 @@ pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.S
     inf: Informer<T>,
 ) -> u64 needs { marrow.kube.Api } fails { Error } {
     let all_items: Vec<T> = []
+    let raw_items: Vec<(marrow.core.NamespacedName, str)> = []
     let list_rv = list_pages(inf.cfg, marrow.kube.Resource.gvr<T>(), effective_ns_for<T>(inf.cfg.ns)) { raw_page =>
         let page = raw_page.decode<T>() catch {
             err => fail name_undecodable(err, undecodable_item_key<T>(raw_page.raw_json))
@@ -406,22 +408,16 @@ pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.S
         for i in 0..page.items.len() {
             all_items.push(page.items[i].clone())
         }
+        if inf.raw_cache is .Some(_) {
+            let objects = read_watched_page(raw_page.raw_json)?
+            for i in 0..objects.len() { raw_items.push((objects[i].key.clone(), objects[i].json.clone())) }
+        }
     }?
 
     let count = all_items.len()
     if inf.raw_cache is .Some(rc) {
-        let raw_items: Vec<(marrow.core.NamespacedName, str)> = []
-        for i in 0..all_items.len() {
-            let key = marrow.kube.Resource.meta(all_items[i]).key()
-            let encoded = std.json.encode(all_items[i])
-            raw_items.push((move key, move encoded))
-        }
-        let eff_ns = if marrow.kube.Resource.is_namespaced<T>() {
-            inf.cfg.ns.clone()
-        } else {
-            ""
-        }
-        rc.replace_all(marrow.kube.Resource.gvr<T>(), eff_ns, move raw_items, list_rv)
+        let whole = std.mem.replace(mut raw_items, [])
+        rc.replace_all(marrow.kube.Resource.gvr<T>(), effective_ns_for<T>(inf.cfg.ns), move whole, list_rv)
     }
     let diffs = inf.cache.replace_all(all_items, list_rv)
     for i in 0..diffs.len() {
@@ -430,60 +426,34 @@ pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.S
     count
 }
 
-/// Applies a single decoded `WatchEvent<T>` to the store and dispatches any resulting diff.
+/// Applies one watch event to the store and the `RawCache`, and dispatches any resulting diff.
 /// Returns `true` for object mutations (`Added`, `Modified`, `Deleted`) and `false` for `Bookmark`.
+/// Fails before it changes anything when the object does not decode as `T`.
 pub fn Informer.apply_watch_event<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     inf: Informer<T>,
-    ev: marrow.kube.WatchEvent<T>,
-) -> bool {
+    raw: marrow.kube.RawWatchEvent,
+) -> bool fails { Error } {
+    let ev = marrow.kube.decode_watch_event<T>(raw) catch {
+        err => fail name_undecodable(err, object_key_of_json(raw.object_json))
+    }
+    if inf.raw_cache is .Some(rc) { let _ = cache_watch_event(rc, marrow.kube.Resource.gvr<T>(), raw)? }
     match ev {
-        .Added(obj) => {
-            if inf.raw_cache is .Some(rc) {
-                let meta = marrow.kube.Resource.meta(obj)
-                rc.upsert(
-                    marrow.kube.Resource.gvr<T>(),
-                    meta.key(),
-                    std.json.encode(obj),
-                    meta.resource_version,
-                )
-            }
-            let diff = inf.cache.upsert(obj)
-            dispatch_diff(inf, diff)
-            true
-        }
-        .Modified(obj) => {
-            if inf.raw_cache is .Some(rc) {
-                let meta = marrow.kube.Resource.meta(obj)
-                rc.upsert(
-                    marrow.kube.Resource.gvr<T>(),
-                    meta.key(),
-                    std.json.encode(obj),
-                    meta.resource_version,
-                )
-            }
+        .Added(obj) | .Modified(obj) => {
             let diff = inf.cache.upsert(obj)
             dispatch_diff(inf, diff)
             true
         }
         .Deleted(obj) => {
             let meta = marrow.kube.Resource.meta(obj)
-            let key = meta.key()
-            let rv = meta.resource_version.clone()
-            if inf.raw_cache is .Some(rc) {
-                rc.delete(marrow.kube.Resource.gvr<T>(), key, rv)
-            }
-            let _ = inf.cache.delete(key)
-            if !rv.is_empty() {
-                inf.cache.set_rv(rv)
+            let _ = inf.cache.delete(meta.key())
+            if !meta.resource_version.is_empty() {
+                inf.cache.set_rv(meta.resource_version)
             }
             dispatch_diff(inf, StoreDiff.Deleted(obj.clone()))
             true
         }
         .Bookmark { resource_version } => {
             if !resource_version.is_empty() {
-                if inf.raw_cache is .Some(rc) {
-                    raw_cache_set_rv(rc, marrow.kube.Resource.gvr<T>(), resource_version)
-                }
                 inf.cache.set_rv(resource_version)
             }
             false
@@ -497,11 +467,11 @@ pub fn Informer.watch_step<T: marrow.kube.Resource + std.Json + std.Clone + std.
     inf: Informer<T>,
     mut handle: marrow.kube.WatchHandle,
 ) -> bool needs { marrow.kube.Api } fails { Error } {
-    let ev_opt = handle.next_typed<T>() catch {
+    let next = handle.next() catch {
         err => fail Error.from_api(err)
     }
-    let .Some(ev) = ev_opt else { return false }
-    let _ = inf.apply_watch_event(ev)
+    let .Some(raw) = next else { return false }
+    let _ = inf.apply_watch_event(raw)?
     true
 }
 
@@ -694,12 +664,7 @@ pub fn Informer.run<T: marrow.kube.Resource + std.Json + std.Clone + std.Storabl
             }
         },
         { => inf.cache.last_rv() },
-        { raw =>
-            match try marrow.kube.decode_watch_event<T>(raw) {
-                .Ok(ev) => .Ok(inf.apply_watch_event(ev))
-                .Err(err) => .Err(name_undecodable(err, object_key_of_json(raw.object_json)))
-            }
-        },
+        { raw => try inf.apply_watch_event(raw) },
         { => note_contact(inf) },
     )?
 }
