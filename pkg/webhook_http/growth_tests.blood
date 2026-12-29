@@ -91,3 +91,11 @@ test "a review object with more than 10000 members is refused before it is decod
     let .Err(err) = refused else { assert false; return }
     assert std.text.show(err).contains("more than 10000 members")
 }
+
+test "a review with more than 150000 values is refused before it is decoded" {
+    let zeros: str = "0,".repeat(149_998u64)
+    assert allow_all(review_of("[${zeros}0]"))?.contains("\"allowed\":true")
+    let refused = try allow_all(review_of("[${zeros}0,0]"))
+    let .Err(err) = refused else { assert false; return }
+    assert std.text.show(err).contains("more than 150000 values")
+}

@@ -5,6 +5,9 @@ priv const MAX_JSON_DEPTH: u64 = 64
 /// a hash map with a published seed, so a caller can choose keys that all collide; this bounds what
 /// that costs. Kubernetes objects stay far below it.
 priv const MAX_OBJECT_MEMBERS: u64 = 10_000
+/// Most values one JSON document in a review may have. A value takes a few bytes as text and up to
+/// about 350 in memory, so 16 MiB of tiny objects would otherwise need more than 700 MB.
+priv const MAX_JSON_VALUES: u64 = 150_000
 /// Largest patch, counted over paths and values. Every operation repeats its whole path, so many
 /// changes below one long key would otherwise grow quadratically. etcd stores about 1.5 MiB.
 priv const MAX_PATCH_BYTES: u64 = 8_388_608
@@ -359,14 +362,19 @@ priv fn pull_node(
     }
 }
 
-/// Fails when `raw` is nested too deeply or has an object with too many members. Runs before typed
+/// Fails when `raw` is nested too deeply, has too many values or an object with too many members. Runs before typed
 /// decoding, which has no such limits of its own, and allocates nothing.
 priv fn check_json_shape(raw: str, context: str) fails { Error } {
     let p = std.json.Pull.new(std.bytes.of_str(raw))
-    skim_value(mut p, context, 0)?
+    let values: u64 = 0
+    skim_value(mut p, context, 0, mut values)?
 }
 
-priv fn skim_value(mut p: std.json.Pull, context: str, depth: u64) fails { Error } {
+priv fn skim_value(mut p: std.json.Pull, context: str, depth: u64, mut values: u64) fails { Error } {
+    values += 1
+    if values > MAX_JSON_VALUES {
+        fail Error.decode(context, "the JSON document has more than ${MAX_JSON_VALUES} values")
+    }
     if depth > MAX_JSON_DEPTH {
         fail Error.decode(context, "JSON nesting exceeds maximum depth (${MAX_JSON_DEPTH})")
     }
@@ -376,7 +384,7 @@ priv fn skim_value(mut p: std.json.Pull, context: str, depth: u64) fails { Error
         while true {
             let more = p.next_elem_kind() catch { err => fail Error.decode(context, err.format()) }
             if more is .None { return }
-            skim_value(mut p, context, depth + 1)?
+            skim_value(mut p, context, depth + 1, mut values)?
         }
     } else if kind is .Object {
         p.enter_object() catch { err => fail Error.decode(context, err.format()) }
@@ -388,7 +396,7 @@ priv fn skim_value(mut p: std.json.Pull, context: str, depth: u64) fails { Error
             if members > MAX_OBJECT_MEMBERS {
                 fail Error.decode(context, "a JSON object has more than ${MAX_OBJECT_MEMBERS} members")
             }
-            skim_value(mut p, context, depth + 1)?
+            skim_value(mut p, context, depth + 1, mut values)?
         }
     } else {
         p.skip_value() catch { err => fail Error.decode(context, err.format()) }

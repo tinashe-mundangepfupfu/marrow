@@ -1,6 +1,7 @@
 """End-to-end tests of the HTTPS webhook binary. Run through scripts/test-webhook-tls.sh.
 
 Usage: test_webhook.py BINARY MODE [TEST...]    MODE: plain, asan, ubsan, or tsan (a label)
+       test_webhook.py --attack PORT CA         memory exhaustion against a running server
 Certificates and keys are generated in a temporary directory for every run.
 """
 import base64
@@ -22,6 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 BINARY, MODE = sys.argv[1], sys.argv[2]
+KEY_UPDATE_FLOOD = "/key_update_flood"  # built from key_update_flood.c by the script
 HOST = "127.0.0.1"
 VALIDATE = "/validate-batch-v1-cronjob"
 MUTATE = "/mutate-batch-v1-cronjob"
@@ -84,6 +86,10 @@ class Server:
     def usage(self):
         base = f"/proc/{self.process.pid}/"
         return len(os.listdir(base + "fd")), len(os.listdir(base + "task"))
+
+    def peak_mib(self):
+        with open(f"/proc/{self.process.pid}/status") as f:
+            return int(re.search(r"VmHWM:\s+(\d+)", f.read()).group(1)) // 1024
 
     def cpu_seconds(self):
         with open(f"/proc/{self.process.pid}/stat") as f:
@@ -331,45 +337,30 @@ def bodies():
         assert done.stdout == "413", done.stdout
 
 
+def unread_client(server, size):
+    """Asks for a response of about `size` bytes, which echoes the uid, and does not read it."""
+    raw = socket.socket()
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    raw.settimeout(30)
+    raw.connect((HOST, server.port))
+    sock = client_context().wrap_socket(raw, server_hostname="localhost")
+    sock.sendall(request_bytes(review("u" * size)))
+    return sock
+
+
 def backpressure():
-    """A client that sends many requests and reads nothing must neither block others nor burn CPU."""
-    count = 40_000
+    """A client that does not read its response must neither block others nor burn CPU."""
+    size = 12_000_000
     with Server() as server:
-        with connect(server) as sock:
-            raw = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n" * count
-            sender = threading.Thread(target=lambda: sock.sendall(raw), daemon=True)
-            sender.start()
-            time.sleep(2)
+        with unread_client(server, size) as sock:
+            time.sleep(1)
             before = server.cpu_seconds()
             time.sleep(2)
             used = server.cpu_seconds() - before
             assert used < 0.5, f"{used} s of CPU in 2 s with a blocked client"
             check_review(server, "next-to-blocked")
-            received = 0
-            tail = b""
-            while received < count:
-                chunk = sock.recv(65536)
-                assert chunk, f"closed after {received} of {count} responses"
-                tail += chunk
-                received += tail.count(b"HTTP/1.1 200")
-                tail = tail[tail.rfind(b"HTTP/1.1 200") + 12:] if b"HTTP/1.1 200" in tail else tail[-12:]
-            sender.join(10)
-
-
-def unread_client(server, count, finish):
-    """Asks for `count` responses, reads none, and keeps the window small so they pile up."""
-    raw = socket.socket()
-    raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    raw.settimeout(1)
-    raw.connect((HOST, server.port))
-    sock = client_context().wrap_socket(raw, server_hostname="localhost")
-    try:
-        sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n" * count)
-        if finish:
-            sock.unwrap()  # sends close_notify, then times out waiting for the server's
-    except (OSError, ssl.SSLError):
-        pass
-    return sock
+            status, body = read_response(sock)
+            assert status == 200 and len(json.loads(body)["response"]["uid"]) == size
 
 
 def hung_up_upstream():
@@ -378,8 +369,7 @@ def hung_up_upstream():
     loopback buffers; those sizes depend on the kernel, hence the range."""
     with Server() as server:
         baseline = server.usage()
-        with ThreadPoolExecutor(20) as pool:
-            socks = list(pool.map(lambda n: unread_client(server, n * 500, finish=True), range(20, 40)))
+        socks = [unread_client(server, n * 50_000) for n in range(1, 31)]
         time.sleep(1)
         before = server.cpu_seconds()
         time.sleep(2)
@@ -388,6 +378,166 @@ def hung_up_upstream():
         assert used < 0.5, f"{used} s of CPU in 2 s with hung-up peers"
         for sock in socks:
             sock.close()
+
+
+def hold_bodies(port, context, count, size, stop, prefix=b""):
+    """Starts `count` clients that send all but the end of a `size` byte body, again and again."""
+    head = (f"POST {VALIDATE} HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n\r\n").encode()
+
+    def attack():
+        block = b"x" * 65536
+        while not stop.is_set():
+            try:
+                raw = socket.create_connection((HOST, port), timeout=5)
+                with context.wrap_socket(raw, server_hostname="localhost") as sock:
+                    sock.sendall(prefix + head)
+                    for _ in range(size // len(block) - 1):
+                        sock.sendall(block)
+                    while not stop.is_set():
+                        sock.sendall(b"x")
+                        time.sleep(1)
+            except (OSError, ssl.SSLError):
+                time.sleep(0.05)
+
+    threads = [threading.Thread(target=attack, daemon=True) for _ in range(count)]
+    for thread in threads:
+        thread.start()
+    return threads
+
+
+def small_reviews_during(port, context, seconds):
+    """Sends an ordinary review several times a second and returns how many failed, out of how many."""
+    class Target:
+        pass
+    target = Target()
+    target.port = port
+    failed = sent = 0
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        sent += 1
+        try:
+            check_review(target, f"small-{sent}", context)
+        except (OSError, ssl.SSLError, http.client.HTTPException) as error:
+            failed += 1
+            print(f"     small review failed: {error!r}")
+        time.sleep(0.1)
+    return failed, sent
+
+
+ATTACKS = [
+    ("40 unfinished 16 MiB bodies", 40, 16 << 20, b""),
+    ("200 unfinished 7 MiB bodies", 200, 7 << 20, b""),
+    # The answer to the small request must not hide the large one behind it.
+    ("100 large bodies behind a small request", 100, 16 << 20, request_bytes(review("first"))),
+]
+
+
+def request_budget():
+    for name, count, size, prefix in ATTACKS:
+        with Server() as server:
+            context = client_context()
+            stop = threading.Event()
+            threads = hold_bodies(server.port, context, count, size, stop, prefix)
+            failed, sent = small_reviews_during(server.port, context, 12)
+            peak = server.peak_mib()
+            stop.set()
+            for thread in threads:
+                thread.join(20)
+            print(f"     {name}: peak {peak} MiB, {failed} of {sent} small reviews failed")
+            assert failed == 0
+            # Clients of the last attack are closed after their first answer and never get that far.
+            assert prefix or "request buffer exhausted" in server.log(), server.log()
+            assert MODE != "plain" or peak < 400, f"{peak} MiB"
+            status, _ = post(server, review("large-after", padding=12_000_000))
+            assert status == 200, status
+    # Reviews that are not hostile wait for each other instead of being closed.
+    with Server() as server:
+        with ThreadPoolExecutor(12) as pool:
+            answers = list(pool.map(lambda i: post(server, review(f"big-{i}", padding=12_000_000))[0], range(24)))
+        assert answers == [200] * 24, answers
+
+
+def idle_clients_make_room():
+    with Server() as server:
+        idle = [connect(server) for _ in range(512)]
+        for sock in idle:  # one after the other, so the first is the oldest
+            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert read_response(sock)[0] == 200
+        time.sleep(0.2)
+        for i in range(30):
+            check_review(server, f"during-{i}")
+        # The oldest had to go, the newest are still served.
+        assert closed_after(idle[0], 2) < 2
+        idle[-1].sendall(request_bytes(review("still-here")))
+        assert read_response(idle[-1])[0] == 200
+        time.sleep(0.5)
+        assert 1 <= server.log().count("oldest inactive connections closed") <= 2, server.log()
+        for sock in idle:
+            sock.close()
+
+
+def handshake_failures_are_logged():
+    with Server() as server:
+        for _ in range(5):
+            socket.create_connection((HOST, server.port)).close()  # a TCP health check
+        time.sleep(0.5)
+        assert "handshakes failed" not in server.log(), server.log()
+        for _ in range(200):
+            with socket.create_connection((HOST, server.port)) as raw:
+                raw.sendall(b"GET /\n2026-01-01T00:00:00Z info forged HTTP/1.1\r\n\r\n")
+        time.sleep(1)
+        log = server.log()
+        assert 1 <= log.count("webhook TLS handshakes failed") <= 2, log
+        assert "from 127.0.0.1" in log and "forged" not in log, log
+
+
+def expiry_is_logged():
+    stamp = lambda offset: time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + offset))
+    make_pair("short", "-not_before", stamp(-90), "-not_after", stamp(10))
+    with Server("short.crt", "short.key") as server:
+        wait_for(lambda: "certificate has expired" in server.log(), 15, "the expiry message")
+        time.sleep(1)
+        assert server.log().count("expires soon") == 1, server.log()
+        assert server.log().count("certificate has expired") == 1, server.log()
+
+
+def key_update_flood():
+    for first_byte in ("0", "1"):
+        with Server() as server:
+            floods = [subprocess.Popen([KEY_UPDATE_FLOOD, str(server.port), "20", first_byte],
+                                       stdout=subprocess.PIPE, text=True) for _ in range(8)]
+            lived = [int(flood.communicate(timeout=30)[0]) for flood in floods]
+            assert max(lived) <= 2, f"floods lived {lived} s"
+            check_review(server, "after-flood")
+            time.sleep(0.5)
+            assert "too many TLS control messages" in server.log(), server.log()
+
+
+def private_key_is_wiped():
+    def copies(server, name):
+        with open(path(name + ".key"), "rb") as f:
+            needle = f.read().splitlines()[5]
+        found = 0
+        with open(f"/proc/{server.process.pid}/maps") as maps, open(f"/proc/{server.process.pid}/mem", "rb", 0) as mem:
+            for line in maps:
+                area = re.match(r"(\w+)-(\w+) r", line)
+                if not area or "[v" in line:
+                    continue
+                start, end = int(area.group(1), 16), int(area.group(2), 16)
+                if end - start > 1 << 32:  # sanitizer shadow memory
+                    continue
+                try:
+                    mem.seek(start)
+                    found += mem.read(end - start).count(needle)
+                except (OSError, ValueError):
+                    pass
+        return found
+
+    with Server() as server:
+        assert copies(server, "a") == 0, "the PEM key is still in memory after startup"
+        install(server.dir, "b.crt", "b.key")
+        wait_for(lambda: "certificate reloaded" in server.log(), 15, "the reload")
+        assert copies(server, "a") == 0 and copies(server, "b") == 0, "a PEM key is in memory after a reload"
 
 
 def rotation():
@@ -424,6 +574,10 @@ def rotation():
 
 def stalled_clients():
     with Server() as server:
+        silent = connect(server)
+        seconds = closed_after(silent, 20)
+        assert 9 <= seconds <= 13, f"silent connection closed after {seconds:.1f} s"
+    with Server() as server:
         baseline = server.usage()
         silent = connect(server)
         partial = connect(server)
@@ -435,6 +589,8 @@ def stalled_clients():
             watcher.start()
         idle = [socket.create_connection((HOST, server.port), timeout=5) for _ in range(600)]
         time.sleep(1.5)
+        # 602 clients for 512 places: the ones longest without a request had to go, which includes
+        # `silent` but not `partial`, whose request is in progress.
         closed = 0
         for sock in idle:
             sock.setblocking(False)
@@ -444,13 +600,13 @@ def stalled_clients():
                 pass
             except ConnectionError:
                 closed += 1
-        assert closed == 600 - 510, f"{closed} of 600 connections closed at once, expected 90 over the limit"
+        assert closed == 600 - 511, f"{closed} of 600 connections closed, expected 89 over the limit"
         time.sleep(10.5)
         check_review(server, "after-idle")
         for watcher in watchers:
             watcher.join()
-        for name, seconds in times.items():
-            assert 9 <= seconds <= 13, f"{name} connection closed after {seconds:.1f} s"
+        assert times["silent"] < 3, f"silent connection closed after {times['silent']:.1f} s"
+        assert 9 <= times["partial"] <= 13, f"partial request closed after {times['partial']:.1f} s"
         for sock in idle:
             sock.close()
         wait_for(lambda: back_to(server, baseline), 10, f"usage {baseline}, now {server.usage()}")
@@ -520,7 +676,8 @@ def drain():
     assert with_idle < alone + 0.6, f"{with_idle:.1f} s with idle clients, {alone:.1f} s without"
     # Neither must a client that does not read its responses.
     with Server() as server:
-        sock = unread_client(server, 200_000, finish=False)
+        sock = unread_client(server, 12_000_000)
+        time.sleep(0.5)
         print(f"     unread client cut after {server.stop():.1f} s")
         sock.close()
 
@@ -636,12 +793,30 @@ def keep_alive_limit(result):
         result.append(error)
 
 
+def attack_running_server(port, ca):
+    """Used against the release image under its documented memory limit."""
+    context = ssl.create_default_context(cafile=ca)
+    for name, count, size, prefix in ATTACKS:
+        stop = threading.Event()
+        threads = hold_bodies(port, context, count, size, stop, prefix)
+        failed, sent = small_reviews_during(port, context, 15)
+        stop.set()
+        for thread in threads:
+            thread.join(20)
+        print(f"     {name}: {failed} of {sent} small reviews failed")
+        if failed:
+            return 1
+    return 0
+
+
 def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (8192, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
     for name in ("a", "b"):
         make_pair(name)
     make_pair("ec", key=("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"))
-    tests = [startup_refusals, protocol, admission, bodies, backpressure, hung_up_upstream, rotation, stalled_clients, load,
+    tests = [startup_refusals, protocol, admission, bodies, backpressure, hung_up_upstream, request_budget,
+             idle_clients_make_room, handshake_failures_are_logged, expiry_is_logged, key_update_flood,
+             private_key_is_wiped, rotation, stalled_clients, load,
              low_descriptor_limit, drain, first_connections, concurrent_reloads]
     chosen = sys.argv[3:]
     if chosen:
@@ -675,4 +850,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(attack_running_server(int(MODE), sys.argv[3]) if BINARY == "--attack" else main())

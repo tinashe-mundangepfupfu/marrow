@@ -71,6 +71,10 @@ test "max_body_bytes defaults to 16 MiB and must be between 1 byte and 1 GiB" {
     assert ServerConfig.new("127.0.0.1:9443").max_body_bytes == 16_777_216u64
     assert (try ServerConfig.default().with_max_body_bytes(0u64).socket_addr()).is_err()
     assert (try ServerConfig.default().with_max_body_bytes(1_073_741_825u64).socket_addr()).is_err()
+    // The budget for all connections has to fit at least one body of the largest size.
+    assert (try ServerConfig.default().with_max_body_bytes(100_000_000u64).socket_addr()).is_err()
+    let _ = ServerConfig.default().with_max_body_bytes(100_000_000u64)
+        .with_max_buffered_bytes(200_000_000u64).socket_addr()?
     let (ip, port) = ServerConfig.new("127.0.0.1:9443").with_max_body_bytes(1u64).socket_addr()?
     assert ip == 0x7f00_0001u32
     assert port == 9443u16
