@@ -752,11 +752,18 @@ test "a proof fails when the operator never did what the model expects" {
     }
 }
 
-test "the first scenarios change the spec of an object whose child exists" {
-    let spec = make_app_model_spec().with_required_use(marrow.kube.Resource.gvr<TestConfigMap>(), .Patch)
-    provide { Runtime, GoodReconciler } {
-        verify_model<TestApp>(spec, Config.quick().with_trials(3)).assert_proved()
+test "the first scenarios change or delete something only after two reconciles" {
+    // The first reconcile adds the finalizer, the second creates the children.
+    let scenarios = build_canonical_scenarios(make_app_model_spec(), Config.quick())
+    let checked = 0u64
+    for i in 0..scenarios.len() {
+        for at in 0..scenarios[i].len() {
+            if !(scenarios[i][at] is .UserSpecUpdate { .. } | .ChildDeleted { .. }) { continue }
+            assert at >= 2 && scenarios[i][0] == .Reconcile && scenarios[i][1] == .Reconcile
+            checked += 1
+        }
     }
+    assert checked == 2
 }
 
 /// Exactly the rights that `GoodReconciler` uses, plus those of its manager.
