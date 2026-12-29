@@ -540,7 +540,7 @@ test "Readiness names the controller whose caches have not synced" {
         defer lab_close(move lab)
         let _ = cluster.seed<Site>("default", site_named("default", "a", "t"))?
         lab.state.with_mutex { mut st => let _ = st.denied.insert("databases") }
-        let run = run_lab(lab, cluster, leased_options(), [Part.Sites, Part.Databases]) { => wait_secs(30) }
+        let run = run_lab(lab, cluster, leased_options(), [Part.Sites, Part.Databases]) { => wait_secs(12) }
         assert run.result is .Ok(_)
         assert run.ready.details == "[-] controller/database failed\n"
         // Not even the healthy half may work.
@@ -708,7 +708,7 @@ test "A relist of one namespace leaves the objects of another alone" {
         assert hub.seen[1].items.contains(in_b.key)
         assert hub.seen[1].last_rv == "3"
         let got: Vec<str> = []
-        while feeds[0].try_recv() is .Ok(ev) { got.push("${ev.key.to_key()} ${ev.deleted}") }
+        while feeds[0].try_recv() is .Ok(ev) { got.push("${ev.key.to_key()} ${ev.gone is .Some(_)}") }
         assert got == ["a/x false", "b/x false", "a/x true"]
     }
 }
@@ -727,13 +727,20 @@ test "Watched objects are kept whole except for managedFields" {
     assert (try read_watched_page("{\"items\":[{}]}")).is_err()
 }
 
-priv fn primary_event(site: Site, deleted: bool) -> FeedEvent {
-    FeedEvent {
+/// Feeds one state of `site`, or its deletion, to a controller that has seen the ones before.
+priv fn after_change(
+    spec: ControllerSpec<Site>,
+    mut seen: ControllerView<Site>,
+    site: Site,
+    deleted: bool,
+) -> u64 fails { Error } {
+    let json = std.json.encode(site)
+    let event = FeedEvent {
         rule: 0u64,
         key: site.metadata.key(),
-        json: .Some(std.json.encode(site)),
-        deleted: deleted,
+        gone: if deleted { .Some(json.clone()) } else { .None },
     }
+    keys_to_reconcile(spec, mut seen, event, if deleted { .None } else { .Some(json) })?.len()
 }
 
 test "on_change decides which updates count, but never hides a deletion" {
@@ -741,14 +748,14 @@ test "on_change decides which updates count, but never hides a deletion" {
     let seen = controller_view_new(spec)
     let site = site_named("default", "a", "")
     site.metadata.generation = 1
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, false))?.is_empty()
+    assert after_change(spec, mut seen, site, false)? == 0
     site.metadata.generation = 2
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, false))?.is_empty()
+    assert after_change(spec, mut seen, site, false)? == 0
     site.metadata.set_label("tier", "gold")
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, false))?.len() == 1
+    assert after_change(spec, mut seen, site, false)? == 1
     site.metadata.deletion_timestamp = .Some("2026-01-01T00:00:00Z")
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, false))?.len() == 1
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, true))?.len() == 1
+    assert after_change(spec, mut seen, site, false)? == 1
+    assert after_change(spec, mut seen, site, true)? == 1
     assert seen.primaries.is_empty()
 }
 
@@ -757,15 +764,15 @@ test "By default a type without a generation is reconciled when its resourceVers
     let seen = controller_view_new(spec)
     let site = site_named("default", "a", "")
     site.metadata.resource_version = "1"
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, false))?.len() == 1
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, false))?.is_empty()
+    assert after_change(spec, mut seen, site, false)? == 1
+    assert after_change(spec, mut seen, site, false)? == 0
     site.metadata.resource_version = "2"
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, false))?.len() == 1
+    assert after_change(spec, mut seen, site, false)? == 1
     // With a generation, a status write alone does not count.
     site.metadata.generation = 1
-    let _ = keys_to_reconcile(spec, mut seen, primary_event(site, false))?
+    let _ = after_change(spec, mut seen, site, false)?
     site.metadata.resource_version = "3"
-    assert keys_to_reconcile(spec, mut seen, primary_event(site, false))?.is_empty()
+    assert after_change(spec, mut seen, site, false)? == 0
 }
 
 test "A change that another controller wrote through the cache still arrives" {
@@ -837,7 +844,7 @@ test "resync_when leaves other objects out of the periodic resync" {
         let active = site_named("default", "active", "")
         let paused = site_named("default", "paused", "")
         paused.spec.note = "paused"
-        for site in [active, paused] { let _ = keys_to_reconcile(spec, mut seen, primary_event(site, false))? }
+        for site in [active, paused] { let _ = after_change(spec, mut seen, site, false)? }
         let ctrl = Controller.new<Site>(ControllerConfig.new("site"))
         defer Controller.close(move ctrl)
         queue_all(spec, seen, ctrl)

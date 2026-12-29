@@ -181,8 +181,7 @@ priv fn send_change(
     feeds: Vec<std.sync.Channel<FeedEvent>>,
     s: u64,
     key: marrow.core.NamespacedName,
-    json: Option<str>,
-    deleted: bool,
+    gone: Option<str>,
 ) {
     for l in 0..hub.sources[s].listeners.len() {
         let listener = hub.sources[s].listeners[l]
@@ -191,8 +190,7 @@ priv fn send_change(
         let _ = feeds[listener.controller].try_send(FeedEvent {
             rule: listener.rule,
             key: key.clone(),
-            json: json.clone(),
-            deleted: deleted,
+            gone: gone.clone(),
         })
     }
 }
@@ -214,13 +212,12 @@ priv fn hub_subscribe(
             for l in 0..hub.sources[s].listeners.len() {
                 let listener = hub.sources[s].listeners[l]
                 if listener.controller != controller || (listener.rule == 0) != primaries { continue }
-                let items = raw_cache_items(cache, hub.sources[s].gvr, hub.sources[s].ns)
-                for (key, json) in move items {
+                let keys = raw_cache_keys(cache, hub.sources[s].gvr, hub.sources[s].ns)
+                for i in 0..keys.len() {
                     let _ = feeds[controller].try_send(FeedEvent {
                         rule: listener.rule,
-                        key: move key,
-                        json: .Some(move json),
-                        deleted: false,
+                        key: keys[i].clone(),
+                        gone: .None,
                     })
                 }
             }
@@ -241,12 +238,12 @@ priv fn hub_replace(
         next.insert(items[i].key.clone(), items[i].rv.clone())
         let known = hub.seen[s].items.get_view(items[i].key) is .Some(seen) && seen == items[i].rv
         if !known || items[i].rv.is_empty() {
-            send_change(hub, feeds, s, items[i].key, .Some(items[i].json.clone()), false)
+            send_change(hub, feeds, s, items[i].key, .None)
         }
     }
     let before = sorted_keys_of(hub.seen[s].items)
     for i in 0..before.len() {
-        if !next.contains(before[i]) { send_change(hub, feeds, s, before[i], .None, true) }
+        if !next.contains(before[i]) { send_change(hub, feeds, s, before[i], .Some("")) }
     }
     hub.seen[s] = SeenVersions { items: move next, last_rv: rv.clone(), synced: true }
 }
@@ -265,7 +262,7 @@ priv fn hub_apply(
         hub.seen[s].items.insert(object.key.clone(), object.rv.clone())
     }
     if !object.rv.is_empty() { hub.seen[s].last_rv = object.rv.clone() }
-    send_change(hub, feeds, s, object.key, .Some(object.json.clone()), deleted)
+    send_change(hub, feeds, s, object.key, if deleted { .Some(object.json.clone()) } else { .None })
 }
 
 /// Keeps source `s` current until `cancel` fires. The cache is written first, so a reconcile that a
@@ -309,8 +306,11 @@ priv fn list_source(
     let rv = list_pages(target.cfg, target.gvr, target.ns) { page =>
         items.append_move(read_watched_page(page.raw_json)?)
     }?
+    // The hub needs only the versions, so the text moves instead of existing twice.
     let raw_items: Vec<(marrow.core.NamespacedName, str)> = []
-    for i in 0..items.len() { raw_items.push((items[i].key.clone(), items[i].json.clone())) }
+    for i in 0..items.len() {
+        raw_items.push((items[i].key.clone(), std.mem.replace(mut items[i].json, "")))
+    }
     cache.replace_all(target.gvr, target.ns, move raw_items, rv)
     hub.with { mut h => hub_replace(mut h, feeds, s, items, rv) }
 }

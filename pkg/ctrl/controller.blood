@@ -235,13 +235,13 @@ priv fn set_references(
     index.objects_of.insert(primary.clone(), move objects)
 }
 
-/// A change of one watched object, as a controller's rule sees it. A deleted object comes with its
-/// last known JSON when the watch reported it, and without any when a relist missed it.
+/// Tells a controller that an object changed that one of its rules watches. The controller reads the
+/// object from the cache when it gets there, so a burst of changes costs no copies.
 priv struct FeedEvent {
     rule: u64,
     key: marrow.core.NamespacedName,
-    json: Option<str>,
-    deleted: bool,
+    /// Set when the object is gone: its last JSON, or `""` when only a relist showed it missing.
+    gone: Option<str>,
 }
 
 /// What a controller remembers of its watches, to compare the next change with.
@@ -257,15 +257,16 @@ priv fn controller_view_new<T>(spec: ControllerSpec<T>) -> ControllerView<T> {
     ControllerView { primaries: Map.new<marrow.core.NamespacedName, T>(), concerns: move concerns }
 }
 
-/// Applies a change of a primary object. Returns whether to reconcile it.
+/// Applies a change of a primary object, whose JSON is now `current`. Returns whether to reconcile it.
 priv fn apply_primary<T: marrow.kube.Resource + std.Json + std.Clone>(
     spec: ControllerSpec<T>,
     mut seen: ControllerView<T>,
     event: FeedEvent,
+    current: Option<str>,
 ) -> bool fails { Error } {
     let old = seen.primaries.remove(event.key)
     let now: Option<T> = .None
-    if !event.deleted && event.json is .Some(json) {
+    if current is .Some(json) {
         let obj = std.json.decode<T>(json) catch {
             err => fail Error.decode("object ${event.key.to_key()}", err.format())
         }
@@ -296,16 +297,19 @@ priv fn apply_primary<T: marrow.kube.Resource + std.Json + std.Clone>(
     due
 }
 
-/// Returns the keys that `event` asks a controller to reconcile. An object that moves from one
+/// Returns the keys that `event` asks a controller to reconcile. `current` is the JSON of the object,
+/// or `.None` when it is gone. An object that moves from one
 /// primary to another concerns both, so the previous answer counts as well as the new one.
 priv fn keys_to_reconcile<T: marrow.kube.Resource + std.Json + std.Clone>(
     spec: ControllerSpec<T>,
     mut seen: ControllerView<T>,
     event: FeedEvent,
+    current: Option<str>,
 ) -> Vec<marrow.core.NamespacedName> fails { Error } {
+    let json = current ?? (event.gone ?? "")
     let named: Vec<marrow.core.NamespacedName> = match spec.rules[event.rule].target {
         .Primary => {
-            return if apply_primary(spec, mut seen, event)? { [event.key.clone()] } else { [] }
+            return if apply_primary(spec, mut seen, event, current)? { [event.key.clone()] } else { [] }
         }
         .ReferencedBy(_) => {
             return if seen.concerns[event.rule].primaries_of.lookup(event.key) is .Some(users) {
@@ -314,23 +318,17 @@ priv fn keys_to_reconcile<T: marrow.kube.Resource + std.Json + std.Clone>(
                 []
             }
         }
-        .Owner => match event.json {
-            .Some(json) => owner_keys<T>(json)?
-            .None => []
-        }
-        .Mapped(keys_of) => match event.json {
-            .Some(json) => primary_keys<T>(keys_of(json).clone()?)
-            .None => []
-        }
+        .Owner => if json.is_empty() { [] } else { owner_keys<T>(json)? }
+        .Mapped(keys_of) => if json.is_empty() { [] } else { primary_keys<T>(keys_of(json).clone()?) }
     }
     let due = seen.concerns[event.rule].primaries_of.remove(event.key) ?? Set.new<marrow.core.NamespacedName>()
-    let current = Set.new<marrow.core.NamespacedName>()
+    let concerned = Set.new<marrow.core.NamespacedName>()
     for i in 0..named.len() {
         let _ = due.insert(named[i].clone())
-        let _ = current.insert(named[i].clone())
+        let _ = concerned.insert(named[i].clone())
     }
-    if !event.deleted && !current.is_empty() {
-        seen.concerns[event.rule].primaries_of.insert(event.key.clone(), move current)
+    if current is .Some(_) && !concerned.is_empty() {
+        seen.concerns[event.rule].primaries_of.insert(event.key.clone(), move concerned)
     }
     due.items_view().to_vec()
 }

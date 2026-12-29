@@ -235,7 +235,7 @@ priv fn follow_watches<T: marrow.kube.Resource + std.Json + std.Clone + std.Stor
             wait_ns = std.num.min<u64>(wait_ns, resync_ns - since)
         }
         match run.feeds[index].recv_timeout(wait_ns) {
-            .Ok(event) => queue_change(spec, mut seen, event, ctrl)
+            .Ok(event) => queue_change(run.cache, spec, mut seen, event, ctrl)
             .Err(.Timeout) => {}
             .Err(.Closed) => return
         }
@@ -243,19 +243,22 @@ priv fn follow_watches<T: marrow.kube.Resource + std.Json + std.Clone + std.Stor
 }
 
 priv fn queue_change<T: marrow.kube.Resource + std.Json + std.Clone>(
+    cache: RawCache,
     spec: ControllerSpec<T>,
     mut seen: ControllerView<T>,
     event: FeedEvent,
     ctrl: Controller<T>,
 ) needs { std.Log } {
-    match try keys_to_reconcile(spec, mut seen, event) {
+    let gvr = spec.rules[event.rule].watched.gvr.clone()
+    let current: Option<str> = if event.gone is .Some(_) { .None } else { cache.get(gvr, event.key.ns, event.key.name) }
+    match try keys_to_reconcile(spec, mut seen, event, current) {
         .Ok(keys) => {
             for i in 0..keys.len() { ctrl.enqueue(keys[i]) }
         }
         .Err(err) => {
             std.Log.error("cannot decode a watched object", [
                 std.log.Field.Str("controller", spec.name),
-                std.log.Field.Str("resource", spec.rules[event.rule].watched.gvr.resource),
+                std.log.Field.Str("resource", gvr.resource),
                 std.log.Field.Str("key", event.key.to_key()),
                 std.log.Field.Str("error", std.text.show(err)),
             ])
