@@ -429,19 +429,21 @@ priv fn reflector_config(ns: str) -> marrow.ctrl.ReflectorConfig {
     config
 }
 
-/// Runs `inf` until `stop` fires. An error it cannot recover from is kept in `failure` and stops
+/// Runs `inf` until `stop` fires, feeding its queue once `start` fires. An error it cannot recover from is kept in `failure` and stops
 /// the whole workload.
 priv fn run_watch<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     runtime: OperatorRuntime,
     move inf: marrow.ctrl.Informer<T>,
+    start: std.tasks.CancelToken,
     stop: std.tasks.CancelSource,
     failure: std.sync.Mutex<Option<marrow.ctrl.Error>>,
 ) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } {
     if runtime.cfg.enable_cache {
         inf = inf.with_raw_cache(runtime.raw_cache.share())
     }
+    inf = inf.with_metrics(runtime.metrics)
     defer marrow.ctrl.Informer.close(move inf)
-    let res = try inf.run(stop.token())
+    let res = try inf.run_held(stop.token(), start)
     if res is .Err(err) {
         if !stop.is_cancelled() {
             std.Log.error("informer stopped", [
@@ -464,6 +466,7 @@ priv fn run_watches<
     primary_reader: marrow.ctrl.StoreReader<T>,
     child_reader: marrow.ctrl.StoreReader<C>,
     watch_child: bool,
+    start: std.tasks.CancelToken,
     stop: std.tasks.CancelSource,
     failure: std.sync.Mutex<Option<marrow.ctrl.Error>>,
 ) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } {
@@ -480,7 +483,7 @@ priv fn run_watches<
                 .or(marrow.ctrl.Predicate.deleting<T>())
             let inf = marrow.ctrl.Informer.new<T>(reflector_config(ns), move store)
                 .with_queue(queue, move pred)
-            run_watch<T>(runtime, move inf, s, failure)
+            run_watch<T>(runtime, move inf, start, s, failure)
         }
         let child_watch = fork {
             if watch_child {
@@ -496,7 +499,7 @@ priv fn run_watches<
                         true,
                         marrow.ctrl.Predicate.always<C>(),
                     )
-                run_watch<C>(runtime, move inf, s, failure)
+                run_watch<C>(runtime, move inf, start, s, failure)
             }
         }
         stop_tok.wait()
@@ -506,8 +509,11 @@ priv fn run_watches<
     }
 }
 
-/// Runs the controller for `T`, and an informer for its owned `C` when `watch_child` is set, under
-/// `run_managed`. Without a child, callers pass any resource type for `C`.
+/// Runs the controller for `T`, and an informer for its owned `C` when `watch_child` is set.
+/// Without a child, callers pass any resource type for `C`.
+///
+/// Informers run for the life of the process, outside `run_managed`. The lease is sought only once
+/// they have all synced, because a replica that cannot read the API must not lead.
 priv fn run_controller<
     T: marrow.kube.Resource + marrow.ctrl.StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
     C: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable,
@@ -521,78 +527,88 @@ priv fn run_controller<
     cancel: std.tasks.CancelToken,
 ) needs { marrow.kube.Api, marrow.ctrl.ReconcileHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Log } fails { marrow.ctrl.Error } {
     let cfg = runtime.cfg
-    let run_err: Option<marrow.ctrl.Error> = .None
-    if cfg.leader_elect {
-        metrics.set_leader(cfg.name, false)
-        // A standby can do its job, which is to take over, so it is ready while it waits. Taking
-        // over must not make it unready either, or every failover would look like an outage.
-        probes.set_ready("informers", true)
-    }
+    // Otherwise a mistake here would show only after the first sync.
+    if mgr_cfg.leader_election is .Some(lease) { lease.validate()? }
     defer probes.set_ready("informers", false)
 
-    let outcome = marrow.ctrl.run_managed(mgr_cfg, probes, cancel) { workload_cancel =>
-        if cfg.leader_elect { metrics.set_leader(cfg.name, true) }
-        let stop = std.tasks.CancelSource.new()
-        defer stop.close()
-        let stop_tok = stop.token()
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let stop_tok = stop.token()
+    let start = std.tasks.CancelSource.new()
+    defer start.close()
+    let start_tok = start.token()
+    if cfg.leader_elect {
+        metrics.set_leader(cfg.name, false)
+    } else {
+        start.cancel()
+    }
 
-        let ctrl_cfg = marrow.ctrl.ControllerConfig.new(cfg.name)
-            .with_concurrency(cfg.concurrency)
-            .with_reconcile_timeout(std.time.seconds(std.num.min<u64>(cfg.reconcile_timeout_secs, MAX_TIMEOUT_SECS).to_i64()))
-        let ctrl = marrow.ctrl.Controller.new<T>(ctrl_cfg)
-            .with_metrics(metrics)
-        defer marrow.ctrl.Controller.close(move ctrl)
+    let ctrl_cfg = marrow.ctrl.ControllerConfig.new(cfg.name)
+        .with_concurrency(cfg.concurrency)
+        .with_reconcile_timeout(std.time.seconds(std.num.min<u64>(cfg.reconcile_timeout_secs, MAX_TIMEOUT_SECS).to_i64()))
+    let ctrl = marrow.ctrl.Controller.new<T>(ctrl_cfg)
+        .with_metrics(metrics)
+    defer marrow.ctrl.Controller.close(move ctrl)
 
-        let primary_reader = marrow.ctrl.StoreReader.new<T>()
-        defer marrow.ctrl.StoreReader.close(move primary_reader)
-        let child_reader = marrow.ctrl.StoreReader.new<C>()
-        defer marrow.ctrl.StoreReader.close(move child_reader)
-        let failure = std.sync.Mutex.new<Option<marrow.ctrl.Error>>(.None)
+    let primary_reader = marrow.ctrl.StoreReader.new<T>()
+    defer marrow.ctrl.StoreReader.close(move primary_reader)
+    let child_reader = marrow.ctrl.StoreReader.new<C>()
+    defer marrow.ctrl.StoreReader.close(move child_reader)
+    let failure = std.sync.Mutex.new<Option<marrow.ctrl.Error>>(.None)
+    let led: Result<marrow.ctrl.ManagerOutcome, marrow.ctrl.Error> = .Ok(.Stopped)
 
-        scope {
-            let fwd = fork {
-                let s = stop.share()
-                defer s.close()
-                forward_cancel(workload_cancel, s)
-            }
-
-            let watches = fork {
-                let s = stop.share()
-                defer s.close()
-                run_watches<T, C>(runtime, ctrl, primary_reader, child_reader, watch_child, s, failure)
-            }
-
-            // A reconcile that reads a cache before its first LIST sees children as missing and
-            // creates duplicates, so workers start only after every cache has synced.
-            while (!primary_reader.has_synced() || (watch_child && !child_reader.has_synced()))
-                && !stop_tok.wait_timeout(SYNC_POLL_NS)
-            {}
-            if !stop_tok.is_cancelled() {
-                let workers = fork {
-                    ctrl.run_workers(stop_tok)
-                }
-                probes.set_ready("informers", true)
-                std.sys.Stdio.eprintln("${cfg.name}: ready server=${runtime.cluster_cfg.server_url} probes=${cfg.probe_addr}")
-                let q_resync = ctrl.queue()
-                defer marrow.ctrl.WorkQueue.close(move q_resync)
-                run_smart_resync_loop<T>(primary_reader, q_resync, cfg.resync_secs, should_resync, stop_tok)
-                probes.set_ready("informers", false)
-                workers.join_ok()
-            }
-
-            stop.cancel()
-            watches.join_ok()
-            fwd.join_ok()
+    scope {
+        let fwd = fork {
+            let s = stop.share()
+            defer s.close()
+            forward_cancel(cancel, s)
+        }
+        let watches = fork {
+            let s = stop.share()
+            defer s.close()
+            run_watches<T, C>(runtime, ctrl, primary_reader, child_reader, watch_child, start_tok, s, failure)
         }
 
-        run_err = std.sync.Mutex.into_inner(move failure)
-        if cfg.leader_elect { metrics.set_leader(cfg.name, false) }
-    }?
+        // A reconcile that reads a cache before its first LIST sees children as missing and creates
+        // duplicates, so nothing else starts until every cache has synced.
+        while (!primary_reader.has_synced() || (watch_child && !child_reader.has_synced()))
+            && !stop_tok.wait_timeout(SYNC_POLL_NS)
+        {}
+        if !stop_tok.is_cancelled() {
+            // Stays true through takeover and later API outages, or either would take out every
+            // replica at once.
+            probes.set_ready("informers", true)
+            std.sys.Stdio.eprintln("${cfg.name}: ready server=${runtime.cluster_cfg.server_url} probes=${cfg.probe_addr}")
+            led = try marrow.ctrl.run_managed(mgr_cfg, probes, stop_tok) { workload_cancel =>
+                if cfg.leader_elect {
+                    metrics.set_leader(cfg.name, true)
+                    std.Log.info("leading", [std.log.Field.Str("controller", cfg.name)])
+                }
+                start.cancel()
+                scope {
+                    let workers = fork {
+                        ctrl.run_workers(workload_cancel)
+                    }
+                    let q_resync = ctrl.queue()
+                    defer marrow.ctrl.WorkQueue.close(move q_resync)
+                    run_smart_resync_loop<T>(primary_reader, q_resync, cfg.resync_secs, should_resync, workload_cancel)
+                    probes.set_ready("informers", false)
+                    workers.join_ok()
+                }
+                if cfg.leader_elect { metrics.set_leader(cfg.name, false) }
+            }
+        }
 
+        stop.cancel()
+        watches.join_ok()
+        fwd.join_ok()
+    }
+
+    let run_err = std.sync.Mutex.into_inner(move failure)
     if run_err is .Some(err) {
         fail err
     }
-    if outcome == .LeaseLost {
+    if led? == .LeaseLost {
         let .Some(lease) = mgr_cfg.leader_election else { return }
         std.Log.error("leadership lost, stopping", [
             std.log.Field.Str("lease", lease.name),
