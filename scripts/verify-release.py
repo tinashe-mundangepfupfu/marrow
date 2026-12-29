@@ -14,6 +14,8 @@ JOBS = {
     "Kind end-to-end (webhook)",
     "Webhook TLS and sanitizers",
     "Scaffold end-to-end",
+    "Find out what changed",
+    "CI passed",
 }
 
 

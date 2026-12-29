@@ -69,6 +69,8 @@ Blood `0.0.26`'s native `pkg/tls` and `pkg/http/tls` are unaudited pre-alpha. Do
 
 Review workflow, lockfile, compiler and native source changes before running them locally. CI runs untrusted PR code on disposable runners with read-only repository access. Do not pass credentials to PR jobs, use privileged PR triggers, or interpolate event text into shell scripts. Use quoted environment variables and validate input against the expected format. Keep the checkout action pinned to a full commit and review any new SHA before adding it to the repository Actions allowlist. When upgrading Blood, update the Linux digests in `scripts/ci-tools.sh` and the `Dockerfile` and the version check in `ci.yml` alongside the workspace pin.
 
+A pull request that changes only `docs/` and the Markdown files in the root skips the long jobs. Everything runs on main. The job `CI passed` succeeds only when every other job passed, or was skipped for that reason, so it is the one check that the rule for main needs to require. A release needs every job to have run on its pull request and on main, so a pull request with only text cannot be released directly.
+
 Record the full PR head SHA independently when reviewing the diff. From a trusted copy of the preflight script, run the following before merging, substituting the PR number and recorded SHA.
 
 ```sh

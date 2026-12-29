@@ -13,6 +13,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Pull requests that change only text skip the long jobs.
+  scope:
+    name: Find out what changed
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compare with the target branch
+        id: scope
+        run: |
+          set -euo pipefail
+          answer=$(python3 scripts/ci_gate.py scope)
+          echo "$answer" | tee -a "$GITHUB_OUTPUT"
+
   verify:
     name: Build, Test, Lint & Audit (ubuntu-24.04)
     timeout-minutes: 25
@@ -63,6 +83,7 @@ jobs:
 
       - name: Exercise the release checks with offline fixtures and fake tools
         run: |
+          python3 scripts/test_ci_gate.py
           python3 scripts/test_verify_release.py
           python3 scripts/test_release_order.py
 
@@ -188,6 +209,8 @@ jobs:
   # The image is built inside Docker, so these jobs need no compiler on the runner.
   kind:
     name: Kind end-to-end (${{ matrix.scenario }})
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     timeout-minutes: 40
     runs-on: ubuntu-24.04
     strategy:
@@ -212,6 +235,8 @@ jobs:
 
   webhook-tls:
     name: Webhook TLS and sanitizers
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     timeout-minutes: 40
     runs-on: ubuntu-24.04
     steps:
@@ -224,6 +249,8 @@ jobs:
 
   scaffold:
     name: Scaffold end-to-end
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     timeout-minutes: 40
     runs-on: ubuntu-24.04
     steps:
@@ -244,3 +271,20 @@ jobs:
         run: blood pkg fetch
       - name: From marrow init to a running operator
         run: scripts/e2e-scaffold.sh
+
+  # The one check that the rule for main has to require. It also runs when another job failed.
+  passed:
+    name: CI passed
+    needs: [scope, verify, kind, webhook-tls, scaffold]
+    if: always()
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require every needed job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_gate.py result
