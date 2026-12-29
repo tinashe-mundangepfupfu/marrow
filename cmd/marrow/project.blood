@@ -102,6 +102,16 @@ priv fn project_find_api_plural(cfg: ProjectConfig, group: str, version: str, ki
     .None
 }
 
+priv fn project_find_webhook(cfg: ProjectConfig, group: str, version: str, kind: str) -> Option<WebhookEntry> {
+    for i in 0..cfg.webhooks.len() {
+        let cur = cfg.webhooks[i]
+        if cur.group == group && cur.version == version && cur.kind == kind {
+            return .Some(cur.clone())
+        }
+    }
+    .None
+}
+
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' {
         return b + 32
@@ -294,12 +304,15 @@ priv fn encode_project_json(cfg: ProjectConfig) -> str {
     out.to_str() catch { std.Malformed { .. } => std.json.encode<ProjectConfig>(cfg) }
 }
 
-priv fn load_project(dir: str) -> ProjectConfig needs { std.sys.Fs } fails { CliError } {
-    let path = join_path(dir, PROJECT_CONFIG_FILE)
-    let exists = std.sys.Fs.exists(path) catch {
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.exists(path) catch {
         err => fail cli_error("cannot inspect '${path}': ${err.kind.message()}", "check directory permissions")
     }
-    if !exists {
+}
+
+priv fn load_project(dir: str) -> ProjectConfig needs { std.sys.Fs } fails { CliError } {
+    let path = join_path(dir, PROJECT_CONFIG_FILE)
+    if !path_exists(path)? {
         fail cli_error(
             "project file '${path}' not found",
             "run 'marrow init --domain <domain> --name <name>' first or pass --dir <workspace>",
