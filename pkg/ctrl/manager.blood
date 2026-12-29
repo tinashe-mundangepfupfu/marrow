@@ -137,18 +137,31 @@ priv fn release_opt_guard(move opt: Option<LeaseGuard>) needs { marrow.kube.Api 
     LeaseGuard.release(move g)
 }
 
+/// Waits until this replica holds the lease, and stores in `last_renew_ns` the time from which its
+/// renew deadline counts.
 priv fn acquire_lease_loop(
     lease_cfg: LeaseConfig,
     retry_ns: u64,
+    last_renew_ns: std.sync.Atomic<u64>,
     cancel: std.tasks.CancelToken,
 ) -> Option<LeaseGuard> needs { marrow.kube.Api, std.tasks.Tasks, std.sys.Clock, std.Log } fails { Error } {
     let seen = LeaseObservation.new()
+    let deadline_ns = lease_cfg.renew_deadline_seconds * 1_000_000_000u64
     while !cancel.is_cancelled() && !std.tasks.scope_cancelled() {
+        // As for a renewal, count from before the request. A standby counts from the write itself.
+        last_renew_ns.store(std.sys.Clock.now(), std.sync.Ordering.SeqCst)
         let attempt = try LeaseGuard.try_acquire(lease_cfg, mut seen, wall_clock_secs(), monotonic_secs())
         match move attempt {
             .Ok(got) => {
                 if got is .Some(_) {
-                    return move got
+                    if !renew_deadline_passed(last_renew_ns, deadline_ns) {
+                        return move got
+                    }
+                    // Another replica may have taken the lease while the reply was on its way.
+                    std.Log.warn("lease reply came too late to lead, retrying", [
+                        std.log.Field.Str("lease", lease_cfg.name),
+                        std.log.Field.Str("holder", lease_cfg.holder_identity),
+                    ])
                 }
                 release_opt_guard(move got)
             }
@@ -287,7 +300,8 @@ pub fn run_managed(
 
     let retry_ns = lease_cfg.retry_period_seconds * 1_000_000_000u64
     let deadline_ns = lease_cfg.renew_deadline_seconds * 1_000_000_000u64
-    let acquired = acquire_lease_loop(lease_cfg, retry_ns, cancel)?
+    let last_renew_ns = std.sync.Atomic.new<u64>(0)
+    let acquired = acquire_lease_loop(lease_cfg, retry_ns, last_renew_ns, cancel)?
     let .Some(guard) = move acquired else {
         return ManagerOutcome.Stopped
     }
@@ -300,7 +314,6 @@ pub fn run_managed(
     let workload_tok = workload_src.token()
     let renew_stop_tok = renew_stop_src.token()
     let lease_lost = std.sync.Atomic.new<bool>(false)
-    let last_renew_ns = std.sync.Atomic.new<u64>(std.sys.Clock.now())
 
     // Transfer linear `LeaseGuard` into the renewal task via a bounded Channel so `fork`
     // obeys Blood's worker-isolation law without dropping linearity.

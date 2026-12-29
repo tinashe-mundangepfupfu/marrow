@@ -98,6 +98,10 @@ test "AC-310 LeaseGuard acquire, contention, renew, expiry takeover, 409 conflic
                     assert b_still_none
 
                     // 5. Pod B first saw the renewed lease at t = 113s, so it takes over 10s later.
+                    let opt_b_early = LeaseGuard.try_acquire(cfg_b, mut seen_b, 122u64, 122u64)?
+                    let b_early_none = opt_b_early is .None
+                    release_opt_guard(move opt_b_early)
+                    assert b_early_none
                     let opt_b = LeaseGuard.try_acquire(cfg_b, mut seen_b, 123u64, 123u64)?
                     let .Some(guard_b) = move opt_b else { assert false; return }
                     defer LeaseGuard.release(move guard_b)
@@ -476,7 +480,7 @@ test "Losing the lease cancels an in-flight reconcile without waiting for the gr
         defer marrow.kube.MemoryCluster.close(move cluster)
         let _ = cluster.seed<TestWidget>("default", make_widget("default", "app", "v1", 1))?
         let lease = LeaseConfig.new("default", "lost", "pod-a").with_timings(10, 6, 2)
-        provide { marrow.kube.Api.Memory(cluster), HangingUpdates } {
+        provide { marrow.kube.Api.Memory(cluster), HangingUpdates(0, false) } {
             let (outcome, ended_ns) = run_stuck_controller(
                 lease,
                 std.time.seconds(25),

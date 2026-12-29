@@ -208,15 +208,25 @@ test "A candidate whose clock runs far ahead cannot take a lease that is being r
     }
 }
 
-/// Blocks every update for longer than the lease lasts, like an unresponsive API server.
-priv layer HangingUpdates: marrow.kube.Api needs { marrow.kube.Api } {
+priv fn hang_for(ns: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_cancel(.Some(ns))
+    std.sync.WaitFlag.close(move flag)
+}
+
+/// Blocks every update for longer than the lease lasts, like an unresponsive API server. A create
+/// is applied at once, but its reply takes `create_reply_ns`. With `rival`, pod-b holds the lease by then.
+priv layer HangingUpdates(create_reply_ns: u64, rival: bool): marrow.kube.Api needs { marrow.kube.Api } {
     fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.get(gvr, ns, name)? }
     fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } { marrow.kube.Api.list(gvr, ns, options)? }
-    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.create(gvr, ns, body)? }
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } {
+        let created = marrow.kube.Api.create(gvr, ns, body)?
+        if create_reply_ns > 0 { hang_for(create_reply_ns) }
+        if rival { take_over_lease("hung", "pod-b")? }
+        created
+    }
     fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
-        let flag = std.sync.WaitFlag.new()
-        let _ = flag.wait_cancel(.Some(60_000_000_000u64))
-        std.sync.WaitFlag.close(move flag)
+        hang_for(60_000_000_000u64)
         marrow.kube.Api.update(gvr, ns, name, body)?
     }
     fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
@@ -230,29 +240,55 @@ priv layer HangingUpdates: marrow.kube.Api needs { marrow.kube.Api } {
     fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
 }
 
+/// How long after its start `run_managed` ran and stopped the workload, or `.None` if it never ran.
+/// The manager is told to stop after 30 seconds.
+priv fn workload_stopped_after(
+    create_reply_ns: u64,
+    rival: bool,
+) -> Option<u64> needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let cluster = make_lease_cluster()
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let probes = ProbeRegistry.new()
+    defer ProbeRegistry.close(move probes)
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let cancel_tok = cancel_src.token()
+    let mgr = ManagerConfig.new("hung").with_leader_election(
+        LeaseConfig.new("default", "hung", "pod-a").with_timings(10, 6, 2),
+    )
+    let stopped_after: Option<u64> = .None
+    provide { marrow.kube.Api.Memory(cluster), std.Log.Null, HangingUpdates(create_reply_ns, rival) } {
+        let started = std.sys.Clock.now()
+        scope {
+            let stopper = fork {
+                let _ = try std.tasks.sleep(std.time.seconds(30))
+                cancel_src.cancel()
+            }
+            let ran = try run_managed(mgr, probes, cancel_tok) { workload =>
+                workload.wait()
+                stopped_after = .Some(std.sys.Clock.now() - started)
+            }
+            stopper.join_ok()
+            let _ = ran?
+        }
+    }
+    stopped_after
+}
+
 test "A renewal that hangs stops the workload before another candidate can take the lease" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let cluster = make_lease_cluster()
-        defer marrow.kube.MemoryCluster.close(move cluster)
-        let probes = ProbeRegistry.new()
-        defer ProbeRegistry.close(move probes)
-        let cancel_src = std.tasks.CancelSource.new()
-        defer cancel_src.close()
-        let cancel_tok = cancel_src.token()
-        let mgr = ManagerConfig.new("hung").with_leader_election(
-            LeaseConfig.new("default", "hung", "pod-a").with_timings(10, 6, 2),
-        )
-        provide { marrow.kube.Api.Memory(cluster), std.Log.Null, HangingUpdates } {
-            let started = std.sys.Clock.now()
-            let stopped_after = 0u64
-            let outcome = run_managed(mgr, probes, cancel_tok) { workload =>
-                workload.wait()
-                stopped_after = std.sys.Clock.now() - started
-            }?
-            assert outcome == .LeaseLost
-            assert stopped_after >= 6_000_000_000u64
-            assert stopped_after < 10_000_000_000u64
+        // The deadline counts from the request that acquired the lease, however late its reply.
+        for reply_ns in [0u64, 4_000_000_000u64] {
+            let .Some(stopped) = workload_stopped_after(reply_ns, false)? else { assert false; return }
+            assert stopped >= 6_000_000_000u64
+            assert stopped < 8_000_000_000u64
         }
+    }
+}
+
+test "A replica does not lead when the reply that made it leader comes too late" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert workload_stopped_after(20_000_000_000u64, true)? is .None
     }
 }
 
