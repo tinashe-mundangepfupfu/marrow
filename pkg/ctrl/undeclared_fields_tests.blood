@@ -1,0 +1,32 @@
+namespace marrow.ctrl
+
+test "taking, renewing and releasing a lease keeps its coordination fields" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.kube.Resource.gvr<Lease>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed_json(gvr, "ns", "{\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"l\"},\"spec\":{\"strategy\":\"OldestEmulationVersion\",\"preferredHolder\":\"other\"}}")?
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let seen = LeaseObservation.new()
+            let taken = LeaseGuard.try_acquire(LeaseConfig.new("ns", "l", "me"), mut seen, 100, 100)?
+            let .Some(guard) = taken else { assert false; return }
+            let after_take = try stored_lease()
+            let renewed = try guard.renew(101)
+            let after_renew = try stored_lease()
+            guard.release()
+            let after_release = stored_lease()?
+            assert renewed == .Ok(true)
+            assert !after_release.contains("holderIdentity")
+            for raw in [after_take?, after_renew?, after_release] {
+                assert raw.contains("\"strategy\":\"OldestEmulationVersion\"")
+                assert raw.contains("\"preferredHolder\":\"other\"")
+            }
+        }
+    }
+}
+
+priv fn stored_lease() -> str needs { marrow.kube.Api } fails { marrow.kube.Error } {
+    marrow.kube.Api.get(marrow.kube.Resource.gvr<Lease>(), "ns", "l")?
+}
