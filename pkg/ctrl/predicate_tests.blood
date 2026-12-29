@@ -1,0 +1,47 @@
+namespace marrow.ctrl
+
+priv fn versioned(generation: u64, resource_version: str) -> TestWidget {
+    let widget = make_widget("default", "app", "v1", generation)
+    widget.metadata.resource_version = resource_version.clone()
+    widget
+}
+
+test "generation_changed uses resourceVersion only for objects without a generation" {
+    let pred = Predicate.generation_changed<TestWidget>()
+
+    // A ConfigMap or Secret never has a generation, so its version is the only change signal.
+    assert pred.eval_update(versioned(0, "1"), versioned(0, "2"))
+    // A relist can deliver the same object again.
+    assert !pred.eval_update(versioned(0, "2"), versioned(0, "2"))
+
+    // A status write bumps the version but not the generation.
+    assert !pred.eval_update(versioned(3, "1"), versioned(3, "2"))
+    assert pred.eval_update(versioned(3, "1"), versioned(4, "2"))
+    assert pred.eval_update(versioned(0, "1"), versioned(1, "2"))
+}
+
+test "An informer enqueues updates of generation-less objects but not status-only updates" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let queue = WorkQueue.new<marrow.core.NamespacedName>(RateLimiterConfig.default())
+        defer WorkQueue.close(move queue)
+        let pred = Predicate.generation_changed<TestWidget>().or(Predicate.deleting<TestWidget>())
+        let store = Store.new<TestWidget>()
+        let _ = store.upsert(versioned(0, "1"))
+        let inf = Informer.new<TestWidget>(ReflectorConfig.new(), move store).with_queue(queue, move pred)
+        defer Informer.close(move inf)
+
+        let _ = inf.apply_watch_event(.Modified(versioned(0, "2")))
+        assert queue.len() == 1
+        let popped = queue.try_pop()
+        let .Some(ticket) = move popped else { assert false; return }
+        WorkTicket.ack(move ticket)
+
+        let _ = inf.apply_watch_event(.Modified(versioned(1, "3")))
+        let again = queue.try_pop()
+        let .Some(second) = move again else { assert false; return }
+        WorkTicket.ack(move second)
+        let _ = inf.apply_watch_event(.Modified(versioned(1, "4")))
+        assert queue.len() == 0
+    }
+}
