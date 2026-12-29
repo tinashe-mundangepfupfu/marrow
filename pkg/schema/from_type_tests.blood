@@ -182,7 +182,7 @@ test "integers have the range and the format of their type" {
     let share = part(s, "l")
     assert share.schema_type == .Number && share.minimum == .Some(0) && share.exclusive_minimum
     assert share.maximum == .Some(1) && !share.exclusive_maximum
-    // The API server enforces this format too. Without it, one object with 1e39 stops the operator.
+    // The API server enforces this format too. Without it, it stores 1e39, which the operator cannot read.
     assert part(s, "n").format == "float" && part(s, "o").format.is_empty()
 }
 

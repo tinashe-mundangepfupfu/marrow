@@ -166,7 +166,7 @@ FLOATS = {  # field: values around each limit
 
 
 def check_bounds(server):
-    """A value that the API server stores and the operator cannot decode stops the whole operator."""
+    """A value that the API server stores and the operator cannot decode is an object that nobody reconciles."""
     rows = []
     for field, (low, high) in INTEGERS.items():
         rows += [(field, str(value), low <= value <= high) for value in {low - 1, low, high, high + 1}]
