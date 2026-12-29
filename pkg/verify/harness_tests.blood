@@ -636,3 +636,118 @@ test "Periodic horizon includes boundary ticks and preserves retry and finalizer
         assert ce.invariant == .FinalizerTermination
     }
 }
+
+/// Creates one child per reconcile and compares the server's timestamps with the controller's clock.
+priv layer ClockWitness: marrow.ctrl.ReconcileHandler needs { marrow.kube.Api } {
+    fn finalizer_name() -> Option<str> { .None }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { obj, mut status =>
+            let earlier = marrow.kube.list<TestConfigMap>(obj.metadata.ns, marrow.kube.ListOptions.new()) catch {
+                err => fail marrow.ctrl.Error.from_api(err)
+            }
+            let n = earlier.items.len()
+            if n == 0 && obj.metadata.creation_timestamp != .Some(now_rfc3339.clone()) {
+                fail marrow.ctrl.Error.permanent("owner created at ${std.text.show(obj.metadata.creation_timestamp)}, now ${now_rfc3339}")
+            }
+            let child = make_desired_child(obj, true)
+            child.metadata.name = "tick-${n}"
+            let created = marrow.kube.create<TestConfigMap>(obj.metadata.ns, child) catch {
+                err => fail marrow.ctrl.Error.from_api(err)
+            }
+            if created.metadata.creation_timestamp != .Some(now_rfc3339.clone()) {
+                fail marrow.ctrl.Error.permanent("child created at ${std.text.show(created.metadata.creation_timestamp)}, now ${now_rfc3339}")
+            }
+            let _ = status.set_ready(true, "Synced", "Clocks agree", now_rfc3339)
+            .RequeueAfter(std.time.seconds(60))
+        }?
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        .Cleaned
+    }
+}
+
+test "the cluster and the controller read the same clock throughout a trial" {
+    let spec = make_app_model_spec()
+    let config = Config.default()
+        .with_invariants(InvariantSuite.only(.Convergence))
+        .with_periodic_horizon(std.time.seconds(180))
+    let at_rest: Vec<Action> = []
+    let advanced: Vec<Action> = [.Reconcile, .AdvanceClockMs(90_500), .Reconcile, .InjectConflict409]
+    provide { Runtime, ClockWitness } {
+        // Quiescing sleeps through three periodic ticks.
+        run_trace<TestApp>(spec, at_rest.view_of(), config).assert_proved()
+        run_trace<TestApp>(spec, advanced.view_of(), config).assert_proved()
+        // A second trial starts over.
+        run_trace<TestApp>(spec, at_rest.view_of(), config).assert_proved()
+    }
+}
+
+test "a proof lists the operator's API calls and none of the harness's own" {
+    let spec = make_app_model_spec()
+    let apps = marrow.kube.Resource.gvr<TestApp>()
+    let children = marrow.kube.Resource.gvr<TestConfigMap>()
+    provide { Runtime, GoodReconciler } {
+        let verdict = verify_model<TestApp>(spec, Config.quick())
+        verdict.assert_proved()
+        let .Proved { api_uses, .. } = verdict else { assert false; return }
+        let seen: Vec<str> = []
+        for i in 0..api_uses.len() {
+            assert api_uses[i].succeeded <= api_uses[i].calls
+            seen.push("${api_uses[i].resource} ${api_uses[i].verb.as_str()}")
+        }
+        // The harness also deletes the App, and lists its children.
+        assert seen == [
+            "apps get", "apps patch", "apps/status update",
+            "configmaps create", "configmaps delete", "configmaps get", "configmaps patch",
+        ]
+        assert verdict.used(children, .Create)
+        assert !verdict.used(apps, .Delete)
+        assert verdict.render().contains("configmaps: create ")
+        // Each proof counts from zero.
+        assert verify_model<TestApp>(spec, Config.quick()) == verdict
+    }
+}
+
+/// Reports success without creating the child it is responsible for.
+priv layer IdleReconciler: marrow.ctrl.ReconcileHandler {
+    fn finalizer_name() -> Option<str> { .None }
+
+    fn apply_raw(obj_json: str, now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        marrow.ctrl.handle_apply_json<TestApp, TestAppStatus>(obj_json) { _obj, mut status =>
+            let _ = status.set_ready(true, "Synced", "Did nothing", now_rfc3339)
+            .Done
+        }?
+    }
+
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } {
+        .Cleaned
+    }
+}
+
+test "a proof fails when the operator never did what the model expects" {
+    let spec = make_app_model_spec()
+    let children = marrow.kube.Resource.gvr<TestConfigMap>()
+    provide { Runtime, IdleReconciler } {
+        let verdict = verify_model<TestApp>(spec, Config.quick())
+        assert !verdict.is_proved()
+        let .Unexercised { missing, .. } = verdict else { assert false; return }
+        assert missing == ["any write to the child type configmaps"]
+        assert verdict.render().contains("never did: any write to the child type configmaps")
+
+        // An operator that only reads its child type, or has none, may write nothing.
+        verify_model<TestApp>(spec.clone().with_child_read_only(), Config.quick()).assert_proved()
+        let childless = spec.clone()
+        childless.child_gvr = .None
+        verify_model<TestApp>(childless, Config.quick()).assert_proved()
+
+        let required = childless.with_required_use(children, .Create)
+        let .Unexercised { missing, .. } = verify_model<TestApp>(required, Config.quick()) else { assert false; return }
+        assert missing == ["create on configmaps"]
+    }
+    provide { Runtime, GoodReconciler } {
+        verify_model<TestApp>(spec.clone().with_required_use(children, .Create), Config.quick()).assert_proved()
+        assert verify_model<TestApp>(spec.with_required_use(children, .Watch), Config.quick()) is .Unexercised { .. }
+    }
+}

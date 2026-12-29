@@ -1,0 +1,81 @@
+namespace marrow.verify
+
+/// How often the operator used one verb on one resource during a proof.
+@derive(std.Eq, std.Show)
+pub struct ApiUse {
+    /// API group (`""` is the core group).
+    pub group: str,
+    /// Plural resource name, with its subresource if there is one (`"jobs"`, `"cronjobs/status"`).
+    pub resource: str,
+    /// RBAC verb of the calls. Server-side apply counts as `patch`, and also as `create` when the
+    /// object did not exist.
+    pub verb: marrow.schema.Verb,
+    /// Number of calls, including those that failed.
+    pub calls: u64,
+    /// Number of calls that succeeded.
+    pub succeeded: u64,
+}
+
+/// Writes a resource like kubectl does: `cronjobs.batch.example.io/status`.
+priv fn resource_label(group: str, resource: str) -> str {
+    if group.is_empty() { return resource.clone() }
+    let slash: Option<u64> = try resource.find("/")
+    match slash {
+        .Some(i) => "${resource[0..i]}.${group}${resource[i..resource.len()]}"
+        .None => "${resource}.${group}"
+    }
+}
+
+priv fn cmp_api_uses(a: ApiUse, b: ApiUse) -> Ordering {
+    let by_resource = resource_label(a.group, a.resource).cmp(resource_label(b.group, b.resource))
+    if by_resource != .Equal { return by_resource }
+    a.verb.as_str().cmp(b.verb.as_str())
+}
+
+priv fn api_use_index(uses: Vec<ApiUse>, group: str, resource: str, verb: marrow.schema.Verb) -> Option<u64> {
+    for i in 0..uses.len() {
+        if uses[i].verb == verb && uses[i].resource == resource && uses[i].group == group { return .Some(i) }
+    }
+    .None
+}
+
+/// Renders one line per resource with the verbs used on it.
+priv fn render_api_uses(uses: Vec<ApiUse>) -> str {
+    let out = "\n  API calls of the operator (succeeded/total):"
+    if uses.is_empty() { out.push(" none") }
+    let last: str = ""
+    for i in 0..uses.len() {
+        let label = resource_label(uses[i].group, uses[i].resource)
+        if i == 0 || label != last {
+            out.push("\n    ${label}:")
+            last = move label
+        }
+        out.push(" ${uses[i].verb.as_str()} ${uses[i].succeeded}/${uses[i].calls}")
+    }
+    out
+}
+
+priv fn has_used(uses: Vec<ApiUse>, gvr: marrow.core.Gvr, verb: marrow.schema.Verb) -> bool {
+    match api_use_index(uses, gvr.group, gvr.resource, verb) {
+        .Some(i) => uses[i].succeeded > 0
+        .None => false
+    }
+}
+
+/// Lists what `spec` expects the operator to do and `uses` does not contain.
+priv fn missing_uses(spec: ModelSpec, child: Option<marrow.core.Gvr>, uses: Vec<ApiUse>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..spec.required_uses.len() {
+        let want = spec.required_uses[i]
+        if !has_used(uses, want.gvr, want.verb) {
+            out.push("${want.verb.as_str()} on ${resource_label(want.gvr.group, want.gvr.resource)}")
+        }
+    }
+    if child is .Some(gvr) {
+        let writes: [marrow.schema.Verb; 4] = [.Create, .Update, .Patch, .Delete]
+        let wrote = spec.child_read_only
+        for i in 0..4 { wrote = wrote || has_used(uses, gvr, writes[i]) }
+        if !wrote { out.push("any write to the child type ${resource_label(gvr.group, gvr.resource)}") }
+    }
+    out
+}
