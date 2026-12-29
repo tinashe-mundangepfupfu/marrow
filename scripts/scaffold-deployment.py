@@ -196,15 +196,16 @@ def registration_template(mode):
     text = text.replace(f"        namespace: {namespace}\n", f'        namespace: "{RELEASE}"\n')
     text = text.replace(f"        kubernetes.io/metadata.name: {namespace}\n",
                         f'        kubernetes.io/metadata.name: "{RELEASE}"\n')
-    text = text.replace("    clientConfig:\n", "    clientConfig:\n"
-                        '      caBundle: {{ include "marrow.webhookCa" . | quote }}\n')
     text = re.sub(r"^    failurePolicy: (.+)$",
                   r'    failurePolicy: {{ default "\1" .Values.webhook.failurePolicy | quote }}',
                   text, flags=re.M)
     kind = f"{mode.capitalize()}WebhookConfiguration"
     resource = re.search(r"^  name: (.+)-\{\{", text, re.M)[1]
-    return (f'{{{{- if and .Values.webhook.enabled (include "marrow.webhookRegister" '
-            f'(list . "{kind}" "{resource}")) }}}}\n{text}{{{{- end }}}}\n')
+    this = f'(list . "{kind}" "{resource}")'
+    text = text.replace("    clientConfig:\n", "    clientConfig:\n"
+                        f'      caBundle: {{{{ include "marrow.webhookCa" {this} | quote }}}}\n')
+    return (f'{{{{- if and .Values.webhook.enabled (include "marrow.webhookRegister" {this}) }}}}\n'
+            f'{text}{{{{- end }}}}\n')
 
 
 REGISTER_HELPERS = """
@@ -233,11 +234,20 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* Without a CA the API server would trust only public ones, and every write would be rejected. */}}
+{{/*
+Without a CA the API server would trust only public ones, and every write would be rejected. Same
+arguments. When cert-manager renews its CA, it adds the new one to the registered webhooks. Helm
+refuses to overwrite that, so an upgrade keeps what is in the cluster.
+*/}}
 {{- define "marrow.webhookCa" -}}
-{{- $ca := toString .Values.webhook.caBundle -}}
+{{- $root := index . 0 -}}
+{{- $ca := toString $root.Values.webhook.caBundle -}}
 {{- if not (contains "-----BEGIN CERTIFICATE-----" (b64dec $ca)) -}}
 {{- fail "webhook.register=true needs webhook.caBundle, the CA certificate as base64 PEM" -}}
+{{- end -}}
+{{- $registered := lookup "admissionregistration.k8s.io/v1" (index . 1) "" (printf "%s-%s" (index . 2) $root.Release.Namespace) -}}
+{{- if dig "metadata" "annotations" "cert-manager.io/inject-ca-from" "" $registered -}}
+{{- $ca = dig "clientConfig" "caBundle" $ca (first $registered.webhooks) -}}
 {{- end -}}
 {{- $ca -}}
 {{- end -}}

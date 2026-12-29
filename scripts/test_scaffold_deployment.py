@@ -515,6 +515,16 @@ def check_first_registration(chart, scratch):
             FakeApi.objects[f"/apis/admissionregistration.k8s.io/v1/{kind.lower()}s/{name}"] = {
                 "apiVersion": "admissionregistration.k8s.io/v1", "kind": kind, "metadata": owned(name)}
         run(*register, env=env)
+        # cert-manager added its next CA. Helm would fail if the chart asked for another value.
+        given, live = CA_VALUE[1].split("=", 1)[1], base64.b64encode(CA + CA).decode()
+        registered = [item for path, item in FakeApi.objects.items() if "/admissionregistration" in path]
+        for injected in (False, True):
+            for item in registered:
+                item["webhooks"] = [{"clientConfig": {"caBundle": live}}]
+                if injected:
+                    item["metadata"]["annotations"]["cert-manager.io/inject-ca-from"] = f"team-a/{HOOK}"
+            found = set(re.findall(r'caBundle: "(.+)"', run(*register, env=env)))
+            assert found == {live if injected else given}, found
     finally:
         server.shutdown()
 
