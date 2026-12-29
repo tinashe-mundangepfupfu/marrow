@@ -1,0 +1,91 @@
+namespace marrow.ctrl.http
+
+impl marrow.ctrl.StatusResource for OwnedItem {
+    fn get_status_json(_obj: OwnedItem) -> str { "{}" }
+    fn with_status_json(obj: OwnedItem, _status_json: str) -> OwnedItem fails { marrow.ctrl.Error } { obj.clone() }
+}
+
+/// Counts finished reconciles.
+priv layer CountReconciles(count: std.sync.Shared<std.sync.Atomic<u64>>): marrow.ctrl.ReconcileHandler {
+    fn finalizer_name() -> Option<str> { .None }
+    fn apply_raw(_obj_json: str, _now_rfc3339: str) -> marrow.ctrl.RawApplyResult fails { marrow.ctrl.Error } {
+        let _ = count.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+        marrow.ctrl.RawApplyResult { outcome: .Done, updated_status_json: .None }
+    }
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { marrow.ctrl.Error } { .Cleaned }
+}
+
+priv fn wait_for_count(
+    count: std.sync.Shared<std.sync.Atomic<u64>>,
+    want: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    for _ in 0..1000 {
+        let now = count.with { a => a.load(std.sync.Ordering.SeqCst) }
+        if now >= want { break }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    // Shows a reconcile too many as well.
+    let _ = try std.tasks.sleep(std.time.millis(50))
+    count.with { a => a.load(std.sync.Ordering.SeqCst) }
+}
+
+/// `OwnedItem` is the primary type of one controller and referenced by the other.
+test "Controllers on a thread pool see every change of a shared type exactly once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(marrow.kube.Resource.gvr<FakeItem>(), marrow.kube.ResourceOptions.namespaced_with_status())
+            .with_resource(marrow.kube.Resource.gvr<OwnedItem>(), marrow.kube.ResourceOptions.namespaced())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        for i in 0..50 {
+            let _ = cluster.seed<FakeItem>("default", FakeItem { metadata: marrow.core.ObjectMeta.named("default", "x${i}") })?
+        }
+        let probes = marrow.ctrl.ProbeRegistry.new()
+        defer marrow.ctrl.ProbeRegistry.close(move probes)
+        let metrics = marrow.ctrl.MetricsRegistry.new()
+        defer marrow.ctrl.MetricsRegistry.close(move metrics)
+        let cache = marrow.ctrl.RawCache.new()
+        defer marrow.ctrl.RawCache.close(move cache)
+        let users = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move users)
+        let items = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move items)
+        let src = std.tasks.CancelSource.new()
+        defer src.close()
+        let tok = src.token()
+        let options = marrow.ctrl.RunOptions.new("op")
+        options.concurrency = 4u64
+        let (ok, first, second_users, second_items) = provide { marrow.kube.Api.Memory(cluster), marrow.ctrl.ApiCached(cache) } {
+            scope {
+                let operator = fork {
+                    (try marrow.ctrl.run_controllers(options, probes, metrics, cache, tok, [1u64, 2u64]) { n, slot =>
+                        if n == 1 {
+                            provide { CountReconciles(users) } {
+                                slot.run(marrow.ctrl.ControllerSpec.new<FakeItem>("users").references(
+                                    marrow.ctrl.kind<OwnedItem>(),
+                                    { obj => [marrow.core.NamespacedName.new("default", obj.metadata.name)] },
+                                ))
+                            }
+                        } else {
+                            provide { CountReconciles(items) } {
+                                slot.run(marrow.ctrl.ControllerSpec.new<OwnedItem>("items"))
+                            }
+                        }
+                    }).is_ok()
+                }
+                let begun = wait_for_count(users, 50u64)
+                for i in 0..50 {
+                    let item = OwnedItem { metadata: marrow.core.ObjectMeta.named("default", "x${i}") }
+                    let _ = (try marrow.kube.create<OwnedItem>("default", item)).is_ok()
+                }
+                let after_users = wait_for_count(users, 100u64)
+                let after_items = wait_for_count(items, 50u64)
+                src.cancel()
+                (operator.join_ok(), begun, after_users, after_items)
+            }
+        }
+        assert ok
+        assert first == 50
+        assert second_users == 100
+        assert second_items == 50
+    }
+}

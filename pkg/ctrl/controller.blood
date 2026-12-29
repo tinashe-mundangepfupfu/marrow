@@ -1,0 +1,334 @@
+namespace marrow.ctrl
+
+/// A resource type that a controller can watch. On its own it does nothing: pass it to
+/// `ControllerSpec.owns` or `ControllerSpec.references`, which say what a change of it means.
+@derive(std.Eq, std.Show)
+pub struct WatchedKind {
+    priv gvr: marrow.core.Gvr,
+    priv namespaced: bool,
+}
+
+/// Names the resource type `C` for a watch.
+pub fn kind<C: marrow.kube.Resource>() -> WatchedKind {
+    WatchedKind {
+        gvr: marrow.kube.Resource.gvr<C>(),
+        namespaced: marrow.kube.Resource.is_namespaced<C>(),
+    }
+}
+
+/// Tells which objects to reconcile when a `C` changes. Implement it for the primary type, or for
+/// any type of your own when two controllers map the same `C` differently.
+pub trait Mapper<C> {
+    /// Keys of the primary objects that `obj` concerns.
+    fn keys_for(obj: C) -> Vec<marrow.core.NamespacedName>;
+}
+
+/// A resource type together with the `Mapper` for it. Made by `mapped`.
+pub struct MappedKind {
+    priv watched: WatchedKind,
+    priv keys_of: fn(str) -> Result<Vec<marrow.core.NamespacedName>, Error>,
+}
+
+priv fn mapped_keys<C: marrow.kube.Resource + std.Json, M: Mapper<C>>(
+    json: str,
+) -> Result<Vec<marrow.core.NamespacedName>, Error> {
+    match try std.json.decode<C>(json) {
+        .Ok(obj) => .Ok(Mapper.keys_for<M>(obj))
+        .Err(err) => .Err(Error.decode("mapped object", err.format()))
+    }
+}
+
+/// Watches `C` and lets `M` say which objects each one concerns.
+pub fn mapped<C: marrow.kube.Resource + std.Json, M: Mapper<C>>() -> MappedKind {
+    MappedKind {
+        watched: kind<C>(),
+        keys_of: { json => mapped_keys<C, M>(json) },
+    }
+}
+
+/// What a change of a watched object means to a controller of `T`.
+@derive(Copy)
+priv enum WatchTarget<T> {
+    /// The object is itself a `T`.
+    Primary,
+    /// Reconcile the `T` that is its controller owner.
+    Owner,
+    /// Reconcile every `T` that names the object.
+    ReferencedBy(fn(T) -> Vec<marrow.core.NamespacedName>),
+    /// Reconcile the keys computed from the object.
+    Mapped(fn(str) -> Result<Vec<marrow.core.NamespacedName>, Error>),
+}
+
+priv struct WatchRule<T> {
+    watched: WatchedKind,
+    target: WatchTarget<T>,
+}
+
+/// Describes one controller: its primary type `T`, what else it watches, and its limits.
+///
+/// `name` labels its metrics, logs and readiness check, so it must be unique in the operator.
+pub struct ControllerSpec<T> {
+    priv name: str,
+    /// The first rule is the primary type.
+    priv rules: Vec<WatchRule<T>>,
+    priv changed: Predicate<T>,
+    priv should_resync: fn(T) -> bool,
+    priv concurrency: Option<u64>,
+    priv reconcile_timeout: Option<std.time.Duration>,
+    priv queue_config: RateLimiterConfig,
+}
+
+/// Starts the description of a controller of `T`. Without further calls it watches only `T` and
+/// reconciles an object when its `metadata.generation` changes, or its `resourceVersion` when the
+/// type has no generation.
+pub fn ControllerSpec.new<T: marrow.kube.Resource + std.Json>(name: str) -> ControllerSpec<T> {
+    ControllerSpec {
+        name: name.clone(),
+        rules: [WatchRule { watched: kind<T>(), target: .Primary }],
+        changed: Predicate.generation_changed<T>(),
+        should_resync: { _obj => true },
+        concurrency: .None,
+        reconcile_timeout: .None,
+        queue_config: RateLimiterConfig {},
+    }
+}
+
+/// Reconciles a `T` when an object of type `child` changes that has it as controller owner.
+pub fn ControllerSpec.owns<T>(move spec: ControllerSpec<T>, move child: WatchedKind) -> ControllerSpec<T> {
+    spec.rules.push(WatchRule { watched: move child, target: .Owner })
+    move spec
+}
+
+/// Reconciles a `T` when an object that it uses changes. `names` returns the objects of type
+/// `watched` that a `T` uses, for example the Secret named in its spec. The namespace is ignored
+/// for cluster-scoped types.
+pub fn ControllerSpec.references<T>(
+    move spec: ControllerSpec<T>,
+    move watched: WatchedKind,
+    names: fn(T) -> Vec<marrow.core.NamespacedName>,
+) -> ControllerSpec<T> {
+    spec.rules.push(WatchRule { watched: move watched, target: .ReferencedBy(names) })
+    move spec
+}
+
+/// Reconciles the objects that a `Mapper` names when an object of another type changes. Prefer
+/// `references` when the primary object names the other one.
+pub fn ControllerSpec.maps<T>(move spec: ControllerSpec<T>, move source: MappedKind) -> ControllerSpec<T> {
+    let MappedKind { watched, keys_of } = move source
+    spec.rules.push(WatchRule { watched: move watched, target: .Mapped(keys_of) })
+    move spec
+}
+
+/// Replaces what counts as a change of the primary type. A `T` that is being deleted or is gone is
+/// always reconciled, so no predicate can block a finalizer.
+pub fn ControllerSpec.on_change<T>(move spec: ControllerSpec<T>, move changed: Predicate<T>) -> ControllerSpec<T> {
+    spec.changed = move changed
+    move spec
+}
+
+/// Limits the periodic resync to objects for which `should_resync` returns `true`.
+pub fn ControllerSpec.resync_when<T>(
+    move spec: ControllerSpec<T>,
+    should_resync: fn(T) -> bool,
+) -> ControllerSpec<T> {
+    spec.should_resync = should_resync
+    move spec
+}
+
+/// Sets how many objects this controller reconciles at once (minimum `1`), instead of the
+/// operator's default.
+pub fn ControllerSpec.with_concurrency<T>(move spec: ControllerSpec<T>, workers: u64) -> ControllerSpec<T> {
+    spec.concurrency = .Some(std.num.max<u64>(workers, 1u64))
+    move spec
+}
+
+/// Sets how long one reconcile may take, instead of the operator's default.
+pub fn ControllerSpec.with_reconcile_timeout<T>(
+    move spec: ControllerSpec<T>,
+    timeout: std.time.Duration,
+) -> ControllerSpec<T> {
+    spec.reconcile_timeout = .Some(timeout)
+    move spec
+}
+
+/// Sets the backoff and rate limit of this controller's queue.
+pub fn ControllerSpec.with_queue_config<T>(
+    move spec: ControllerSpec<T>,
+    queue_config: RateLimiterConfig,
+) -> ControllerSpec<T> {
+    spec.queue_config = queue_config
+    move spec
+}
+
+@derive(std.Json)
+priv struct OwnedObject {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+}
+
+/// The keys of an author's function, without the namespace when `T` has none.
+priv fn primary_keys<T: marrow.kube.Resource>(
+    keys: Vec<marrow.core.NamespacedName>,
+) -> Vec<marrow.core.NamespacedName> {
+    let out: Vec<marrow.core.NamespacedName> = []
+    for i in 0..keys.len() {
+        out.push(marrow.core.NamespacedName.new(effective_ns_for<T>(keys[i].ns), keys[i].name))
+    }
+    out
+}
+
+/// Keys of the controller owners of kind `T` in an object's JSON.
+priv fn owner_keys<T: marrow.kube.Resource>(json: str) -> Vec<marrow.core.NamespacedName> fails { Error } {
+    let obj = std.json.decode<OwnedObject>(json) catch {
+        err => fail Error.decode("owned object", err.format())
+    }
+    let gvk = marrow.kube.Resource.gvk<T>()
+    let api_version = gvk.api_version()
+    let out: Vec<marrow.core.NamespacedName> = []
+    for i in 0..obj.metadata.owner_references.len() {
+        let owner = obj.metadata.owner_references[i]
+        if owner.is_controller() && owner.kind == gvk.kind && owner.api_version == api_version {
+            // A cluster-scoped owner has no namespace, whatever its child has.
+            out.push(marrow.core.NamespacedName.new(effective_ns_for<T>(obj.metadata.ns), owner.name))
+        }
+    }
+    out
+}
+
+/// The primary objects that each watched object of one rule concerns. For `references` the primary
+/// says so, for the other rules the object does.
+priv struct ConcernIndex {
+    primaries_of: Map<marrow.core.NamespacedName, Set<marrow.core.NamespacedName>>,
+    /// The reverse, kept for `references` only.
+    objects_of: Map<marrow.core.NamespacedName, Vec<marrow.core.NamespacedName>>,
+}
+
+priv fn concern_index_new() -> ConcernIndex {
+    ConcernIndex {
+        primaries_of: Map.new<marrow.core.NamespacedName, Set<marrow.core.NamespacedName>>(),
+        objects_of: Map.new<marrow.core.NamespacedName, Vec<marrow.core.NamespacedName>>(),
+    }
+}
+
+/// Records that `primary` now names exactly `objects`.
+priv fn set_references(
+    mut index: ConcernIndex,
+    primary: marrow.core.NamespacedName,
+    move objects: Vec<marrow.core.NamespacedName>,
+) {
+    if index.objects_of.remove(primary) is .Some(before) {
+        for i in 0..before.len() {
+            let emptied = false
+            let _ = index.primaries_of.modify(before[i]) { mut users =>
+                let _ = users.remove(primary)
+                emptied = users.is_empty()
+            }
+            if emptied { let _ = index.primaries_of.remove(before[i]) }
+        }
+    }
+    if objects.is_empty() { return }
+    for i in 0..objects.len() {
+        let at = index.primaries_of.ensure(objects[i].clone(), Set.new<marrow.core.NamespacedName>())
+        index.primaries_of.with_value_mut(at) { mut users =>
+            let _ = users.insert(primary.clone())
+        }
+    }
+    index.objects_of.insert(primary.clone(), move objects)
+}
+
+/// Tells a controller that an object changed that one of its rules watches. The controller reads the
+/// object from the cache when it gets there, so a burst of changes costs no copies.
+priv struct FeedEvent {
+    rule: u64,
+    key: marrow.core.NamespacedName,
+    /// Set when the object is gone: its last JSON, or `""` when only a relist showed it missing.
+    gone: Option<str>,
+}
+
+/// What a controller remembers of its watches, to compare the next change with.
+priv struct ControllerView<T> {
+    primaries: Map<marrow.core.NamespacedName, T>,
+    /// One per rule.
+    concerns: Vec<ConcernIndex>,
+}
+
+priv fn controller_view_new<T>(spec: ControllerSpec<T>) -> ControllerView<T> {
+    let concerns: Vec<ConcernIndex> = []
+    for _ in 0..spec.rules.len() { concerns.push(concern_index_new()) }
+    ControllerView { primaries: Map.new<marrow.core.NamespacedName, T>(), concerns: move concerns }
+}
+
+/// Applies a change of a primary object, whose JSON is now `current`. Returns whether to reconcile it.
+priv fn apply_primary<T: marrow.kube.Resource + std.Json + std.Clone>(
+    spec: ControllerSpec<T>,
+    mut seen: ControllerView<T>,
+    event: FeedEvent,
+    current: Option<str>,
+) -> bool fails { Error } {
+    let old = seen.primaries.remove(event.key)
+    let now: Option<T> = .None
+    if current is .Some(json) {
+        let obj = std.json.decode<T>(json) catch {
+            err => fail Error.decode("object ${event.key.to_key()}", err.format())
+        }
+        now = .Some(move obj)
+    }
+    for i in 0..spec.rules.len() {
+        let .ReferencedBy(names) = spec.rules[i].target else { continue }
+        let used: Vec<marrow.core.NamespacedName> = []
+        if now is .Some(obj) {
+            let named = names(obj)
+            for n in 0..named.len() {
+                let ns = if spec.rules[i].watched.namespaced { named[n].ns.clone() } else { "" }
+                used.push(marrow.core.NamespacedName.new(ns, named[n].name))
+            }
+        }
+        set_references(mut seen.concerns[i], event.key, move used)
+    }
+    let .Some(obj) = now else { return true }
+    let due = marrow.kube.Resource.meta(obj).is_deleting()
+    if !due {
+        due = if old is .Some(before) {
+            spec.changed.eval_update(before, obj)
+        } else {
+            spec.changed.eval_create(obj)
+        }
+    }
+    seen.primaries.insert(event.key.clone(), move obj)
+    due
+}
+
+/// Returns the keys that `event` asks a controller to reconcile. `current` is the JSON of the object,
+/// or `.None` when it is gone. An object that moves from one
+/// primary to another concerns both, so the previous answer counts as well as the new one.
+priv fn keys_to_reconcile<T: marrow.kube.Resource + std.Json + std.Clone>(
+    spec: ControllerSpec<T>,
+    mut seen: ControllerView<T>,
+    event: FeedEvent,
+    current: Option<str>,
+) -> Vec<marrow.core.NamespacedName> fails { Error } {
+    let json = current ?? (event.gone ?? "")
+    let named: Vec<marrow.core.NamespacedName> = match spec.rules[event.rule].target {
+        .Primary => {
+            return if apply_primary(spec, mut seen, event, current)? { [event.key.clone()] } else { [] }
+        }
+        .ReferencedBy(_) => {
+            return if seen.concerns[event.rule].primaries_of.lookup(event.key) is .Some(users) {
+                users.items_view().to_vec()
+            } else {
+                []
+            }
+        }
+        .Owner => if json.is_empty() { [] } else { owner_keys<T>(json)? }
+        .Mapped(keys_of) => if json.is_empty() { [] } else { primary_keys<T>(keys_of(json).clone()?) }
+    }
+    let due = seen.concerns[event.rule].primaries_of.remove(event.key) ?? Set.new<marrow.core.NamespacedName>()
+    let concerned = Set.new<marrow.core.NamespacedName>()
+    for i in 0..named.len() {
+        let _ = due.insert(named[i].clone())
+        let _ = concerned.insert(named[i].clone())
+    }
+    if current is .Some(_) && !concerned.is_empty() {
+        seen.concerns[event.rule].primaries_of.insert(event.key.clone(), move concerned)
+    }
+    due.items_view().to_vec()
+}

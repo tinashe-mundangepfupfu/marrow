@@ -272,6 +272,17 @@ priv fn raw_cache_try_list(
     }
 }
 
+/// Keys of the cached objects of `gvr` in `ns` (empty for all namespaces), sorted.
+priv fn raw_cache_keys(c: RawCache, gvr: marrow.core.Gvr, ns: str) -> Vec<marrow.core.NamespacedName> {
+    c.state.with_mutex { mut st =>
+        if st.by_gvr.get_view(gvr) is .Some(bucket) {
+            sorted_keys_for_ns(bucket.items.keys_view(), ns)
+        } else {
+            []
+        }
+    }
+}
+
 priv fn raw_cache_inc_miss(c: RawCache) {
     c.state.with_mutex { mut st =>
         st.misses += 1

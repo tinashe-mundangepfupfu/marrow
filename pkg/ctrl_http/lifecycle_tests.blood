@@ -192,7 +192,7 @@ priv fn observe_operator(
         OperatorRuntime.new(config.clone().with_server(.Some("http://test")))?
     }
     defer OperatorRuntime.close(move runtime)
-    let mgr_cfg = provide { std.sys.Env.Test } { build_manager_config(config, "default") }
+    let options = provide { std.sys.Env.Test } { run_options(config, "default") }
     let probes = runtime.probes.share()
     defer marrow.ctrl.ProbeRegistry.close(move probes)
     let metrics = runtime.metrics()
@@ -209,7 +209,6 @@ priv fn observe_operator(
         ChildReads(down_from_ns, plan.child_delay_ns),
         RecordReconciles(first, objects),
         CountErrors(errors),
-        std.sys.Stdio.Null,
     } {
         scope {
             let sampler = fork {
@@ -235,9 +234,11 @@ priv fn observe_operator(
                 s.cancel()
                 (move ready_seen, move leader_seen, move age_seen)
             }
-            result = try run_controller<FakeItem, OwnedItem>(
-                mgr_cfg, runtime, true, fake_item_is_active, probes, metrics, tok,
-            )
+            result = try marrow.ctrl.run_controllers(
+                options, probes, metrics, runtime.raw_cache, tok, [true],
+            ) { _only, slot =>
+                slot.run(marrow.ctrl.ControllerSpec.new<FakeItem>("op").owns(marrow.ctrl.kind<OwnedItem>()))
+            }
             stopped_ns = std.sys.Clock.now()
             let (r, l, a) = sampler.join_ok()
             ready = move r
@@ -438,5 +439,26 @@ test "Shutdown during an API outage does not wait for the reconnect backoff" {
         assert seen.first_reconcile_ns == 0
         assert seen.stopped_ns >= 15u64 * SECOND
         assert seen.stopped_ns < 16u64 * SECOND
+    }
+}
+
+test "A runtime runs only once, because two runs would share one lease identity" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let cluster = make_operator_cluster()?
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let config = OperatorConfig.new("op").with_server(.Some("http://test")).with_probe_addr("127.0.0.1:0")
+        let runtime = OperatorRuntime.new(config)?
+        defer OperatorRuntime.close(move runtime)
+        provide { marrow.kube.Api.Memory(cluster) } {
+            // The first run ends at once, because its only controller gives up.
+            let first = try run_manager(runtime, [true]) { _only, slot =>
+                slot.abandon(marrow.ctrl.Error.reconcile("cannot start"))
+            }
+            assert first is .Err(.Reconcile { .. })
+            let second = try run_manager(runtime, [true]) { _only, slot =>
+                slot.abandon(marrow.ctrl.Error.reconcile("cannot start"))
+            }
+            assert second is .Err(.InvalidConfig { .. })
+        }
     }
 }

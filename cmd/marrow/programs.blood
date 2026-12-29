@@ -36,15 +36,19 @@ impl cli.Command for ManagerArgs {
     }
 }
 
-/// Suspended objects wait for a change, so the optional periodic resync skips them.
-priv fn should_resync(obj: @KIND@) -> bool { !obj.spec.suspend }
+/// Reconciles a @TITLE@ when it@CHILDREN@ changes. Suspended objects wait for a change, so
+/// the optional periodic resync skips them.
+priv fn @PLURAL@() -> marrow.ctrl.ControllerSpec<@KIND@> {
+    marrow.ctrl.ControllerSpec.new<@KIND@>(NAME)
+@OWNS@        .resync_when({ obj => !obj.spec.suspend })
+}
 
-priv fn run_controller(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
+priv fn run_controllers(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
     marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
     provide { marrow.ctrl.EventRecorder.Live(NAME), @RECONCILER@ } {
-        try marrow.ctrl.http.@RUN@(rt, should_resync)
+        try marrow.ctrl.http.run_manager(rt, [NAME]) { _name, slot => slot.run(@PLURAL@()) }
     }
 }
 
@@ -61,10 +65,10 @@ priv fn run_operator(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.
             let cache = rt.raw_cache()
             defer marrow.ctrl.RawCache.close(move cache)
             provide { marrow.ctrl.ApiCached(cache) } {
-                run_controller(rt)
+                run_controllers(rt)
             }
         } else {
-            run_controller(rt)
+            run_controllers(rt)
         }
     }
 }
@@ -265,9 +269,9 @@ priv fn fill(template: str, values: Vec<(str, str)>) -> str {
 }
 
 priv fn render_manager_main(m: ManagerSpec) -> str {
-    let run = match m.child_type {
-        .Some(child) => "run_runtime_with_child<${m.kind_type}, ${child}>"
-        .None => "run_runtime<${m.kind_type}>"
+    let (owns, children) = match m.child_type {
+        .Some(child) => ("        .owns(marrow.ctrl.kind<${child}>())\n", " or one of its Jobs")
+        .None => ("", "")
     }
     fill(MANAGER_TEMPLATE, [
         ("NAMESPACE", m.code_ns.clone()),
@@ -275,7 +279,9 @@ priv fn render_manager_main(m: ManagerSpec) -> str {
         ("KIND", m.kind_type.clone()),
         ("TITLE", m.kind.clone()),
         ("RECONCILER", m.reconciler.clone()),
-        ("RUN", run),
+        ("PLURAL", "${std.text.ascii_lower_str(m.kind)}s"),
+        ("OWNS", owns),
+        ("CHILDREN", children),
         ("CRD", m.crd.clone()),
         ("RBAC", m.rbac.clone()),
         ("VERSION", m.version.clone()),

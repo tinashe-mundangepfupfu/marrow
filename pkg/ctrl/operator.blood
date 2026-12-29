@@ -1,0 +1,518 @@
+namespace marrow.ctrl
+
+/// One year, so the period in nanoseconds cannot overflow.
+priv const MAX_RESYNC_SECS: u64 = 31_536_000u64
+
+/// Longest wait for a change before a controller looks at its resync time again.
+priv const IDLE_WAIT_NS: u64 = 3_600_000_000_000u64
+
+/// How `run_controllers` runs an operator.
+@derive(std.Eq, std.Show)
+pub struct RunOptions {
+    /// Name, leader election and grace period. There is one lease, whatever the number of controllers.
+    pub manager: ManagerConfig = ManagerConfig.new("manager"),
+    /// Namespaces to watch. Empty watches all of them.
+    pub namespaces: Vec<str> = [],
+    /// Objects that a controller reconciles at once, unless its spec says otherwise.
+    pub concurrency: u64 = 1u64,
+    /// Longest time one reconcile may take, unless its spec says otherwise.
+    pub reconcile_timeout: std.time.Duration = std.time.seconds(30),
+    /// Seconds between two rounds that reconcile every stored object (`0` for none).
+    pub resync_secs: u64 = 0u64,
+}
+
+/// Options for an operator called `name` that watches all namespaces without leader election.
+pub fn RunOptions.new(name: str) -> RunOptions {
+    RunOptions { manager: ManagerConfig.new(name) }
+}
+
+/// Trims `namespaces` and drops duplicates. An empty result stands for all namespaces.
+priv fn watched_namespaces(namespaces: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..namespaces.len() {
+        let ns = namespaces[i].trim()
+        if !ns.is_empty() && !out.contains(ns) { out.push(move ns) }
+    }
+    out
+}
+
+/// What the runner needs of a `ControllerSpec` without knowing its primary type.
+priv struct ControllerPlan {
+    name: str,
+    kinds: Vec<WatchedKind>,
+}
+
+/// State shared by the runner and the tasks of its controllers.
+priv struct OperatorRun {
+    options: RunOptions,
+    metrics: MetricsRegistry,
+    /// Every watched object, whether or not reconcilers read through it.
+    cache: RawCache,
+    /// By controller. `.None` until the controller has handed in its spec.
+    plans: std.sync.Mutex<Vec<Option<ControllerPlan>>>,
+    hub: std.sync.Mutex<WatchHub>,
+    /// By controller.
+    feeds: Vec<std.sync.Channel<FeedEvent>>,
+    /// The first error that ends the operator.
+    failure: std.sync.Mutex<Option<Error>>,
+    /// Controllers whose task has returned. The lease is released only after the last one.
+    ended: std.sync.Atomic<u64>,
+    /// Set before `gate` opens when the controllers may work.
+    leading: std.sync.Atomic<bool>,
+    /// Opens when controllers may start work, or when they never will.
+    gate: std.tasks.CancelSource,
+    /// Asks the whole operator to stop: a signal, or a failure.
+    stop: std.tasks.CancelSource,
+    /// Asks controllers to finish the reconciles they have begun.
+    drain: std.tasks.CancelSource,
+    /// Interrupts reconciles that are still running.
+    kill: std.tasks.CancelSource,
+}
+
+priv fn operator_run_new(
+    options: RunOptions,
+    metrics: MetricsRegistry,
+    cache: RawCache,
+    controllers: u64,
+) -> OperatorRun {
+    let plans: Vec<Option<ControllerPlan>> = []
+    let feeds = Vec.new_linear<std.sync.Channel<FeedEvent>>()
+    for _ in 0..controllers {
+        plans.push(.None)
+        feeds.push_linear(std.sync.Channel.new<FeedEvent>(0))
+    }
+    OperatorRun {
+        options: options.clone(),
+        metrics: metrics.share(),
+        cache: cache.share(),
+        plans: std.sync.Mutex.new<Vec<Option<ControllerPlan>>>(move plans),
+        hub: std.sync.Mutex.new<WatchHub>(watch_hub_new()),
+        feeds: move feeds,
+        failure: std.sync.Mutex.new<Option<Error>>(.None),
+        ended: std.sync.Atomic.new<u64>(0),
+        leading: std.sync.Atomic.new<bool>(false),
+        gate: std.tasks.CancelSource.new(),
+        stop: std.tasks.CancelSource.new(),
+        drain: std.tasks.CancelSource.new(),
+        kill: std.tasks.CancelSource.new(),
+    }
+}
+
+/// Releases `run` and returns the error that ended it.
+priv fn operator_run_close(move run: OperatorRun) -> Option<Error> {
+    let OperatorRun {
+        options: _, metrics, cache, plans, hub, feeds, failure, ended: _, leading: _, gate, stop, drain, kill,
+    } = move run
+    MetricsRegistry.close(move metrics)
+    RawCache.close(move cache)
+    let _ = std.sync.Mutex.into_inner(move plans)
+    let _ = std.sync.Mutex.into_inner(move hub)
+    feeds.drain_with { move feed => std.sync.Channel.release(move feed) }
+    gate.close()
+    stop.close()
+    drain.close()
+    kill.close()
+    std.sync.Mutex.into_inner(move failure)
+}
+
+/// Keeps the first error and stops the operator.
+priv fn fail_operator(run: OperatorRun, err: Error) {
+    run.failure.with { mut slot =>
+        if slot is .None { slot = .Some(err.clone()) }
+    }
+    run.stop.cancel()
+}
+
+/// Proof that a controller has run, which only `ControllerSlot.run` and `ControllerSlot.abandon`
+/// give out. The body of `run_controllers` must return exactly one, so a controller can be neither
+/// forgotten nor run twice.
+pub linear struct ControllerDone {
+    priv index: u64,
+}
+
+/// The place of one controller in a running operator.
+@derive(Copy)
+pub struct ControllerSlot {
+    priv index: u64,
+    priv run: view OperatorRun,
+}
+
+/// Runs the controller that `spec` describes until the operator stops, with the `ReconcileHandler`
+/// in scope as its reconciler. Work starts once every cache of the operator has synced and the lease
+/// is held.
+pub fn ControllerSlot.run<
+    T: marrow.kube.Resource + StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    slot: ControllerSlot,
+    spec: ControllerSpec<T>,
+) -> ControllerDone needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    run_slot(slot.run, slot.index, spec)
+    ControllerDone { index: slot.index }
+}
+
+/// Ends the operator with `err`, for a controller that cannot start.
+pub fn ControllerSlot.abandon(slot: ControllerSlot, err: Error) -> ControllerDone {
+    fail_operator(slot.run, err)
+    ControllerDone { index: slot.index }
+}
+
+priv fn run_slot<
+    T: marrow.kube.Resource + StatusResource + std.Json + std.Clone + std.Storable + std.Portable,
+>(
+    run: OperatorRun,
+    index: u64,
+    spec: ControllerSpec<T>,
+) needs { marrow.kube.Api, ReconcileHandler, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    submit_plan(run, index, ControllerPlan {
+        name: spec.name.clone(),
+        kinds: [spec.rules[i].watched.clone() for i in 0..spec.rules.len()],
+    })
+
+    let gate = run.gate.token()
+    while !gate.wait_timeout(CANCEL_POLL_NS) {}
+    if !run.leading.load(std.sync.Ordering.SeqCst) { return }
+
+    let config = ControllerConfig.new(spec.name)
+        .with_concurrency(spec.concurrency ?? run.options.concurrency)
+        .with_reconcile_timeout(spec.reconcile_timeout ?? run.options.reconcile_timeout)
+        .with_queue_config(spec.queue_config)
+    let ctrl = Controller.new<T>(config).with_metrics(run.metrics)
+    defer Controller.close(move ctrl)
+
+    let done_src = std.tasks.CancelSource.new()
+    defer done_src.close()
+    let done = done_src.token()
+    let kill = run.kill.token()
+    let drain = run.drain.token()
+    scope {
+        let work_tok = std.tasks.scope_token()
+        scope {
+            let killer = fork {
+                if cancelled_before(kill, done) { work_tok.cancel() }
+            }
+            let workers = fork {
+                ctrl.run_workers(drain)
+                if !run.drain.is_cancelled() {
+                    fail_operator(run, Error.reconcile("the workers of controller ${ctrl.cfg.name} stopped"))
+                }
+                // Ends `follow_watches`.
+                std.sync.Channel.close(run.feeds[index])
+            }
+            run.hub.with { mut hub => hub_subscribe(mut hub, run.feeds, run.cache, index) }
+            // On this fiber, because the functions in a spec cannot move to another task.
+            follow_watches(run, index, spec, ctrl)
+            workers.join_ok()
+            done_src.cancel()
+            killer.join_ok()
+        }
+    }
+}
+
+priv fn submit_plan(run: OperatorRun, index: u64, plan: ControllerPlan) {
+    run.plans.with { mut plans => plans[index] = .Some(plan.clone()) }
+}
+
+/// Turns the changes that one controller's watches report into keys on its queue, and queues all
+/// eligible objects again every resync period, until the controller's feed closes.
+priv fn follow_watches<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
+    run: OperatorRun,
+    index: u64,
+    spec: ControllerSpec<T>,
+    ctrl: Controller<T>,
+) needs { std.sys.Clock, std.Log } {
+    let seen = controller_view_new(spec)
+    let resync_ns = std.num.min<u64>(run.options.resync_secs, MAX_RESYNC_SECS) * 1_000_000_000u64
+    let resynced_ns = std.sys.Clock.now()
+    while true {
+        let wait_ns = IDLE_WAIT_NS
+        if resync_ns > 0 {
+            let since = std.sys.Clock.now() - resynced_ns
+            if since >= resync_ns {
+                queue_all(spec, seen, ctrl)
+                resynced_ns = std.sys.Clock.now()
+                since = 0
+            }
+            wait_ns = std.num.min<u64>(wait_ns, resync_ns - since)
+        }
+        match run.feeds[index].recv_timeout(wait_ns) {
+            .Ok(event) => queue_change(run.cache, spec, mut seen, event, ctrl)
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return
+        }
+    }
+}
+
+priv fn queue_change<T: marrow.kube.Resource + std.Json + std.Clone>(
+    cache: RawCache,
+    spec: ControllerSpec<T>,
+    mut seen: ControllerView<T>,
+    event: FeedEvent,
+    ctrl: Controller<T>,
+) needs { std.Log } {
+    let gvr = spec.rules[event.rule].watched.gvr.clone()
+    let current: Option<str> = if event.gone is .Some(_) { .None } else { cache.get(gvr, event.key.ns, event.key.name) }
+    match try keys_to_reconcile(spec, mut seen, event, current) {
+        .Ok(keys) => {
+            for i in 0..keys.len() { ctrl.enqueue(keys[i]) }
+        }
+        .Err(err) => {
+            std.Log.error("cannot decode a watched object", [
+                std.log.Field.Str("controller", spec.name),
+                std.log.Field.Str("resource", gvr.resource),
+                std.log.Field.Str("key", event.key.to_key()),
+                std.log.Field.Str("error", std.text.show(err)),
+            ])
+            // The reconcile fails on it as well, which counts it and retries it. A reconciler that
+            // lists other undecodable objects fails too, so it never takes one for missing.
+            if event.rule == 0 { ctrl.enqueue(event.key) }
+        }
+    }
+}
+
+priv fn queue_all<T: marrow.kube.Resource + std.Json + std.Clone>(
+    spec: ControllerSpec<T>,
+    seen: ControllerView<T>,
+    ctrl: Controller<T>,
+) {
+    let should_resync = spec.should_resync
+    let keys = seen.primaries.keys_view()
+    let objects = seen.primaries.values_view()
+    for i in 0..keys.len {
+        if should_resync(objects[i]) { ctrl.enqueue(keys[i]) }
+    }
+}
+
+/// The current scope can only be told to have been cancelled by a wait that ends early.
+priv fn paused_or_cancelled(ns: u64) -> bool needs { std.tasks.Tasks } {
+    (try std.tasks.sleep(std.time.nanos(ns))) is .Err(_)
+}
+
+/// Waits without waking when the scope is cancelled.
+priv fn pause_anyway(ns: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ns)
+    std.sync.WaitFlag.close(move flag)
+}
+
+/// The workload of `run_managed`: lets the controllers work until `cancel` fires, and returns only
+/// when none of them runs. `run_managed` cancels this scope when the grace period is over or the
+/// lease is lost. The controllers live in tasks outside it, so that is passed on to them here.
+priv fn lead_controllers(
+    run: OperatorRun,
+    controllers: u64,
+    cancel: std.tasks.CancelToken,
+) needs { std.tasks.Tasks, std.Log } {
+    let name = run.options.manager.name.clone()
+    let elected = run.options.manager.leader_election.is_some()
+    if elected {
+        run.metrics.set_leader(name, true)
+        std.Log.info("leading", [std.log.Field.Str("operator", name)])
+    }
+    run.leading.store(true, std.sync.Ordering.SeqCst)
+    run.gate.cancel()
+    let killed = false
+    while run.ended.load(std.sync.Ordering.SeqCst) < controllers {
+        if cancel.is_cancelled() { run.drain.cancel() }
+        if killed {
+            pause_anyway(CANCEL_POLL_NS)
+        } else if paused_or_cancelled(CANCEL_POLL_NS) {
+            run.drain.cancel()
+            run.kill.cancel()
+            killed = true
+        }
+    }
+    if elected { run.metrics.set_leader(name, false) }
+}
+
+/// Waits until every controller has handed in its spec. Returns `false` when the operator stops first.
+priv fn wait_for_plans(run: OperatorRun, stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    while !stop.is_cancelled() {
+        let missing = run.plans.with { mut plans =>
+            let n = 0u64
+            for i in 0..plans.len() {
+                if plans[i] is .None { n += 1 }
+            }
+            n
+        }
+        if missing == 0 { return true }
+        let _ = stop.wait_timeout(CANCEL_POLL_NS)
+    }
+    false
+}
+
+priv fn ready_check(name: str) -> str { "controller/${name}" }
+
+/// Checks the plans, builds the shared watches, and registers one readiness check per controller.
+priv fn prepare_watches(run: OperatorRun, probes: ProbeRegistry) -> Vec<str> fails { Error } {
+    let namespaces = watched_namespaces(run.options.namespaces)
+    let names: Vec<str> = []
+    let plans = run.plans.with { mut p => p.clone() }
+    for i in 0..plans.len() {
+        let .Some(plan) = plans[i] else { continue }
+        if plan.name.is_empty() || names.contains(plan.name) {
+            fail Error.invalid_config(
+                "controllers",
+                "controller name '${plan.name}' is empty or used twice",
+                "give every ControllerSpec its own name",
+            )
+        }
+        names.push(plan.name.clone())
+        run.hub.with { mut hub => hub_add_controller(mut hub, i, plan.kinds, namespaces) }
+    }
+    for i in 0..names.len() { probes.register_readiness(ready_check(names[i]), false) }
+    // From here on the checks of the single controllers say what is missing.
+    probes.set_ready("controllers", true)
+    names
+}
+
+/// Reports each controller as ready once its own caches have synced. Returns `true` when all are.
+priv fn report_synced(run: OperatorRun, probes: ProbeRegistry, names: Vec<str>) -> bool {
+    let all = true
+    for i in 0..names.len() {
+        let synced = run.hub.with { mut hub => hub_synced(hub, i) }
+        if synced {
+            probes.set_ready(ready_check(names[i]), true)
+        } else {
+            all = false
+        }
+    }
+    all
+}
+
+/// Runs every shared watch until `cancel` fires.
+priv fn run_sources(
+    run: OperatorRun,
+    cancel: std.tasks.CancelToken,
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } {
+    let sources = run.hub.with { mut hub => hub.sources.clone() }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for s in 0..sources.len() {
+            let task = fork {
+                let res = try run_source(run.hub, run.feeds, s, sources[s], run.cache, run.metrics, cancel)
+                if res is .Err(err) {
+                    std.Log.error("watch stopped", [
+                        std.log.Field.Str("resource", sources[s].gvr.resource),
+                        std.log.Field.Str("namespace", sources[s].ns),
+                        std.log.Field.Str("error", std.text.show(err)),
+                    ])
+                    fail_operator(run, err)
+                }
+            }
+            tasks.push_linear(move task)
+        }
+        cancel.wait()
+        // Cancels this scope, which wakes a watch that sleeps in a reconnect backoff.
+        tasks.drain_with { move task => task.cancel() }
+    }
+}
+
+/// Runs one controller per entry of `controllers` in this process, under one lease.
+///
+/// `body` is called once for each entry, all at the same time in tasks of their own. It provides the
+/// reconciler and calls `ControllerSlot.run`. Watches of the same resource are shared. The lease is
+/// sought only when every cache has synced, because a replica that cannot read the API must not
+/// lead, and it is given up only when no controller works any more.
+///
+/// Watched objects are kept in `cache`, where `ApiCached` can serve them. Returns after `cancel` fires and all work has
+/// ended. Fails when the lease is lost, or as soon as any controller or watch ends for good.
+pub fn run_controllers<K: std.Portable + std.Shareable>(
+    options: RunOptions,
+    probes: ProbeRegistry,
+    metrics: MetricsRegistry,
+    cache: RawCache,
+    cancel: std.tasks.CancelToken,
+    controllers: [K],
+    body: (K, ControllerSlot) -> ControllerDone,
+) needs { marrow.kube.Api, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    if controllers.len == 0 {
+        fail Error.invalid_config("controllers", "there is no controller to run", "pass at least one entry")
+    }
+    // Otherwise a mistake here would show only after the first sync.
+    if options.manager.leader_election is .Some(lease) {
+        lease.validate()?
+        metrics.set_leader(options.manager.name, false)
+    }
+    probes.register_readiness("controllers", false)
+    defer probes.set_ready("controllers", false)
+    let run = operator_run_new(options, metrics, cache, controllers.len)
+    let res = try run_tasks(run, probes, cancel, controllers, body)
+    let failure = operator_run_close(move run)
+    if failure is .Some(err) { fail err }
+    if res? is .LeaseLost {
+        let .Some(lease) = options.manager.leader_election else { return }
+        std.Log.error("leadership lost, stopping", [
+            std.log.Field.Str("lease", lease.name),
+            std.log.Field.Str("holder", lease.holder_identity),
+        ])
+        // Exit rather than wait again: a restart is the only way to be sure no old state is left.
+        fail Error.LeaseLost {
+            name: lease.name.clone(),
+            holder: lease.holder_identity.clone(),
+            detail: "another candidate took it, or it could not be renewed in time",
+        }
+    }
+}
+
+priv fn run_tasks<K: std.Portable + std.Shareable>(
+    run: OperatorRun,
+    probes: ProbeRegistry,
+    cancel: std.tasks.CancelToken,
+    controllers: [K],
+    body: (K, ControllerSlot) -> ControllerDone,
+) -> ManagerOutcome needs { marrow.kube.Api, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    let stop = run.stop.token()
+    let finished = std.tasks.CancelSource.new()
+    defer finished.close()
+    let finished_tok = finished.token()
+    let led: Result<ManagerOutcome, Error> = .Ok(.Stopped)
+    scope {
+        let stopper = fork {
+            if cancelled_before(cancel, finished_tok) { run.stop.cancel() }
+        }
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..controllers.len {
+            let task = fork {
+                let ControllerDone { index: _ } = body(controllers[i], ControllerSlot { index: i, run: run })
+                let _ = run.ended.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+            tasks.push_linear(move task)
+        }
+        if wait_for_plans(run, stop) {
+            led = try watch_and_lead(run, probes, stop, finished_tok, finished, controllers.len)
+        }
+        // Lets the controllers go that never got to work.
+        run.gate.cancel()
+        tasks.drain_with { move task => task.join_ok() }
+        finished.cancel()
+        stopper.join_ok()
+    }
+    led?
+}
+
+priv fn watch_and_lead(
+    run: OperatorRun,
+    probes: ProbeRegistry,
+    stop: std.tasks.CancelToken,
+    finished_tok: std.tasks.CancelToken,
+    finished: std.tasks.CancelSource,
+    controllers: u64,
+) -> ManagerOutcome needs { marrow.kube.Api, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    let names = prepare_watches(run, probes)?
+    let led: Result<ManagerOutcome, Error> = .Ok(.Stopped)
+    scope {
+        // The watches outlive the controllers, so reconciles that drain still read current data.
+        let sources = fork { run_sources(run, finished_tok) }
+        while !report_synced(run, probes, names) && !stop.wait_timeout(CANCEL_POLL_NS) {}
+        if !stop.is_cancelled() {
+            std.Log.info("caches synced", [std.log.Field.Str("operator", run.options.manager.name)])
+            led = try run_managed(run.options.manager, probes, stop) { workload =>
+                lead_controllers(run, controllers, workload)
+            }
+        }
+        for i in 0..names.len() { probes.set_ready(ready_check(names[i]), false) }
+        finished.cancel()
+        sources.join_ok()
+    }
+    led?
+}

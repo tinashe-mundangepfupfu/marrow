@@ -342,7 +342,7 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(err2.is_empty())
         assert_true(out2.contains("batch.example.io/v1 CronJob"))
         let manager = must_read_text("/ws/cmd/manager/main.blood")
-        assert_true(manager.contains("run_runtime<demo_op.reconciler.CronJob>(rt, should_resync)"))
+        assert_true(manager.contains("marrow.ctrl.ControllerSpec.new<demo_op.reconciler.CronJob>(NAME)"))
         assert_true(!manager.contains("@"))
         let readme = must_read_text("/ws/README.md")
         assert_true(readme.contains("blood pkg lock"))
@@ -895,7 +895,7 @@ test "create_replaces_generated_project_files_but_never_edited_ones" {
         assert_true(must_read_text("/ws/marrow.json") == before)
         assert_true(!(std.sys.Fs.exists("/ws/pkg/reconciler/cron_job_types.blood")?))
         must_run(with_args(api_args(), ["--force"]))
-        assert_true(must_read_text("/ws/cmd/manager/main.blood").contains("run_runtime<"))
+        assert_true(must_read_text("/ws/cmd/manager/main.blood").contains("run_manager(rt, [NAME])"))
 
         // A webhook does not change the manager, so an edited manager is no obstacle. The README
         // belongs to the user once it differs.
