@@ -453,7 +453,9 @@ def request_budget():
     # Bytes sent behind a request are not covered by its answer: the connection ends after it.
     with Server() as server:
         with connect(server) as sock:
-            sock.sendall(request_bytes(review("first")) + request_bytes(review("second", padding=200_000))[:150_000])
+            # The first one alone is over the free 32 KiB, so the outcome does not depend on timing.
+            sock.sendall(request_bytes(review("first", padding=40_000)) +
+                         request_bytes(review("second", padding=200_000))[:150_000])
             assert read_response(sock)[0] == 200
             assert closed_after(sock, 5) < 3
     # Reviews that are not hostile wait for each other instead of being closed.
