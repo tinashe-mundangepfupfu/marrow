@@ -187,22 +187,6 @@ test "modify removes cleared fields and map keys" {
     }
 }
 
-test "modify replaces a changed list whole" {
-    let cluster = job_cluster()?
-    defer cluster.close()
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Api.Memory(cluster) } {
-        let _ = std.sys.Clock.now()
-        let _ = modify<PartialJob>("default", "j") { job =>
-            let next = job.clone()
-            next.spec.containers[0].image = "b"
-            next
-        }?
-        let raw = raw_job()?
-        assert raw.contains("\"containers\":[{\"name\":\"main\",\"image\":\"b\"}]")
-        assert raw.contains("\"backoffLimit\"")
-    }
-}
-
 test "modify refuses to change what identifies the object" {
     let cluster = job_cluster()?
     defer cluster.close()
@@ -296,7 +280,7 @@ test "a merge patch between two encodings holds only what differs" {
     ]
     for i in 0..cases.len {
         let (before, after, want) = cases[i]
-        let got = merge_patch_between(parse_json_val(before)?, parse_json_val(after)?)
+        let got = merge_patch_between(.Null, parse_json_val(before)?, parse_json_val(after)?, "")?
         assert (if got is .Some(patch) { encode_json_val(patch) } else { "" }) == want
     }
 }

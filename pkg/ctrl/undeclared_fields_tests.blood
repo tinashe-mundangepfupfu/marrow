@@ -1,5 +1,57 @@
 namespace marrow.ctrl
 
+@derive(std.Eq, std.Show, std.Json)
+struct RackShelf { name: str = "", size: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Json)
+struct RackSpec { shelves: Vec<RackShelf> = [] }
+
+/// Declares less than the stored object has.
+@derive(std.Eq, std.Show, std.Json)
+struct Rack {
+    @std.Json(flatten)
+    type_meta: marrow.core.TypeMeta,
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+    spec: RackSpec = RackSpec {},
+}
+
+impl marrow.kube.Resource for Rack {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("example.io", "v1", "Rack") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("example.io", "v1", "racks") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: Rack) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+test "modify keeps undeclared list item fields that the cache does not have" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.kube.Resource.gvr<Rack>()
+        let cluster = marrow.kube.MemoryCluster.new()
+            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced())
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let _ = cluster.seed_json(gvr, "default", "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Rack\",\"metadata\":{\"name\":\"r\"},\"spec\":{\"shelves\":[{\"name\":\"top\",\"size\":1,\"paint\":\"red\"}]}}")?
+        let raw_cache = RawCache.new()
+        defer RawCache.close(move raw_cache)
+        let inf = Informer.new<Rack>(ReflectorConfig.new().with_ns("default"), Store.new<Rack>())
+            .with_raw_cache(raw_cache.share())
+        defer Informer.close(move inf)
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let _ = inf.sync_once()?
+            provide { ApiCached(raw_cache) } {
+                let cached = marrow.kube.Api.get(gvr, "default", "r")?
+                assert !cached.contains("paint")
+                let _ = marrow.kube.modify<Rack>("default", "r") { rack =>
+                    let next = rack.clone()
+                    next.spec.shelves[0].size = 2
+                    next
+                }?
+            }
+            let stored = marrow.kube.Api.get(gvr, "default", "r")?
+            assert stored.contains("\"shelves\":[{\"name\":\"top\",\"size\":2,\"paint\":\"red\"}]")
+        }
+    }
+}
+
 test "taking, renewing and releasing a lease keeps its coordination fields" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()

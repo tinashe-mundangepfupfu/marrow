@@ -1,0 +1,340 @@
+namespace marrow.kube
+
+// How `modify<T>` turns an edited `T` into a merge patch.
+//
+// Three versions of every value are at hand: `raw` as stored, `known` as `T` read it, and `next` as
+// the caller left it. What is in `raw` but not in `known` is undeclared. A merge patch keeps it in
+// objects by leaving it out, but replaces a list whole, so list items are rebuilt from `raw`.
+
+/// Fails when `change` touched a field that says which object, or which version of it, was read.
+priv fn check_same_object(before: JsonVal, after: JsonVal) fails { Error } {
+    for field in ["apiVersion", "kind"] {
+        if json_obj_get_cloned(before, field) != json_obj_get_cloned(after, field) {
+            fail Error.InvalidRequest {
+                message: "modify cannot change $field",
+                hint: "change the object it passes in and leave $field as it is",
+            }
+        }
+    }
+    let before_meta = member_or_null(before, "metadata")
+    let after_meta = member_or_null(after, "metadata")
+    for field in ["name", "namespace", "uid", "resourceVersion"] {
+        if json_obj_get_cloned(before_meta, field) != json_obj_get_cloned(after_meta, field) {
+            fail Error.InvalidRequest {
+                message: "modify cannot change metadata.$field",
+                hint: "change the object it passes in and leave metadata.$field as it is",
+            }
+        }
+    }
+}
+
+/// An edit that differs from what was read, both as JSON.
+priv struct Edit {
+    known: JsonVal,
+    next: JsonVal,
+    version: str,
+}
+
+/// `.None` when nothing changed. Both sides went through `T`, so neither a field unknown to `T` nor
+/// a default that `T` filled in counts as a change.
+priv fn edit_between<T: Resource + std.Json>(before: T, after: T) -> Option<Edit> fails { Error } {
+    let known = parse_json_val(std.json.encode(before))?
+    let next = parse_json_val(std.json.encode(after))?
+    check_same_object(known, next)?
+    if known == next { return .None }
+    let version = Resource.meta(before).resource_version.clone()
+    if version.is_empty() {
+        fail Error.InvalidRequest {
+            message: "the object that was read has no metadata.resourceVersion",
+            hint: "modify needs it to detect concurrent changes",
+        }
+    }
+    .Some(Edit { known: move known, next: move next, version: move version })
+}
+
+/// The patch for `edit`. `raw` is the stored object, or `null` when no list items change.
+///
+/// The patch carries the `resourceVersion` that was read. The API server answers it with a conflict
+/// once the object has another version, which includes a new object under the same name.
+priv fn patch_of_edit(edit: Edit, raw: JsonVal) -> str fails { Error } {
+    let patch = merge_patch_between(raw, edit.known, edit.next, "")? ?? JsonVal.Obj([])
+    let meta = json_obj_get_cloned(patch, "metadata") ?? JsonVal.Obj([])
+    json_obj_set(mut meta, "resourceVersion", JsonVal.Str(edit.version.clone()))
+    json_obj_set(mut patch, "metadata", move meta)
+    encode_json_val(patch)
+}
+
+/// Options for reading one object as it is stored. `get` may be answered from a cache of typed
+/// objects, which has lost the undeclared fields. A LIST with a selector always reaches the server.
+priv fn stored_object_query(name: str) -> ListOptions {
+    ListOptions.new().with_field_selector("metadata.name=${name}")
+}
+
+/// The only object in `list`, which must still have the version that was edited.
+priv fn stored_object(list: RawList, name: str, version: str) -> JsonVal fails { Error } {
+    let items = items_of(member_or_null(parse_json_val(list.raw_json)?, "items"))
+    if items.is_empty() {
+        fail Error.Status(marrow.core.StatusError.not_found(name, "the object was deleted after it was read"))
+    }
+    let meta = member_or_null(items[0], "metadata")
+    if member_or_null(meta, "resourceVersion") != JsonVal.Str(version.clone()) {
+        fail Error.Status(marrow.core.StatusError.conflict(name, "the object changed after it was read"))
+    }
+    items[0].clone()
+}
+
+/// The merge patch from `known` to `next`, `.None` when they are equal. A member that becomes `null`
+/// is removed, since a merge patch cannot store `null`.
+priv fn merge_patch_between(raw: JsonVal, known: JsonVal, next: JsonVal, path: str) -> Option<JsonVal> fails { Error } {
+    if known == next { return .None }
+    if known is .Obj(known_entries) && next is .Obj(next_entries) {
+        let changes: Vec<JsonEntry> = []
+        for i in 0..known_entries.len() {
+            let key = known_entries[i].key
+            if obj_entries_find(next_entries, key).is_none() {
+                changes.push(JsonEntry { key: key.clone(), value: .Null })
+            }
+        }
+        for i in 0..next_entries.len() {
+            let key = next_entries[i].key
+            let change = merge_patch_between(
+                member_or_null(raw, key),
+                member_or_null(known, key),
+                next_entries[i].value,
+                child_path(path, key),
+            )?
+            if change is .Some(value) {
+                changes.push(JsonEntry { key: key.clone(), value: value.clone() })
+            }
+        }
+        return if changes.is_empty() { .None } else { .Some(.Obj(move changes)) }
+    }
+    .Some(keep_undeclared(raw, known, next, path)?)
+}
+
+/// Whether the patch replaces a list whose items may hold undeclared fields.
+priv fn changes_items(known: JsonVal, next: JsonVal) -> bool {
+    if known == next { return false }
+    if known is .Obj(known_entries) && next is .Obj(_) {
+        for i in 0..known_entries.len() {
+            if changes_items(known_entries[i].value, member_or_null(next, known_entries[i].key)) { return true }
+        }
+        return false
+    }
+    if known is .Arr(items) && next is .Arr(_) {
+        for i in 0..items.len() {
+            if items[i] is .Obj(_) || items[i] is .Arr(_) { return true }
+        }
+    }
+    false
+}
+
+/// `next` with everything undeclared in `raw` put back, and without members that are `null` or that
+/// only a default of the type filled in.
+priv fn keep_undeclared(raw: JsonVal, known: JsonVal, next: JsonVal, path: str) -> JsonVal fails { Error } {
+    match next {
+        .Obj(next_entries) => {
+            let out: Vec<JsonEntry> = []
+            if raw is .Obj(raw_entries) {
+                for i in 0..raw_entries.len() {
+                    let key = raw_entries[i].key
+                    let next_value = member_or_null(next, key)
+                    let known_value = member_or_null(known, key)
+                    if known_value == next_value {
+                        out.push(raw_entries[i].clone())
+                    } else if !(next_value is .Null) {
+                        let value = keep_undeclared(raw_entries[i].value, known_value, next_value, child_path(path, key))?
+                        out.push(JsonEntry { key: key.clone(), value: move value })
+                    }
+                }
+            }
+            for i in 0..next_entries.len() {
+                let key = next_entries[i].key
+                let value = next_entries[i].value
+                if value is .Null || value == member_or_null(known, key) || !(member_or_null(raw, key) is .Null) {
+                    continue
+                }
+                let kept = keep_undeclared(.Null, .Null, value, child_path(path, key))?
+                obj_entries_set(mut out, key, move kept)
+            }
+            .Obj(move out)
+        }
+        .Arr(next_items) => keep_undeclared_items(raw, known, next_items, path)?
+        _ => next.clone()
+    }
+}
+
+priv fn keep_undeclared_items(raw: JsonVal, known: JsonVal, next: Vec<JsonVal>, path: str) -> JsonVal fails { Error } {
+    let stored = items_of(raw)
+    // A default of the type can hold items where nothing is stored.
+    let seen = if stored.is_empty() { [] } else { items_of(known) }
+    if stored.len() != seen.len() {
+        fail unclear_items(path, "", "${stored.len()} items are stored but the type reads ${seen.len()}")
+    }
+    let origins = pair_items(seen, next)
+    check_nothing_lost(stored, seen, origins, path)?
+    let out: Vec<JsonVal> = []
+    for i in 0..next.len() {
+        let item_path = "${path}[${i}]"
+        out.push(if origins[i] is .Some(from) {
+            keep_undeclared(stored[from], seen[from], next[i], item_path)?
+        } else {
+            keep_undeclared(.Null, .Null, next[i], item_path)?
+        })
+    }
+    .Arr(move out)
+}
+
+/// For each item of `next`, the index of the item of `seen` it comes from.
+///
+/// Items that all have a name of their own are paired by name only. Otherwise equal items belong
+/// together, and an item that differs is the edited one at the same place, unless the list changed
+/// its length or another candidate is as much alike.
+priv fn pair_items(seen: Vec<JsonVal>, next: Vec<JsonVal>) -> Vec<Option<u64>> {
+    let origins: Vec<Option<u64>> = Vec.filled<Option<u64>>(next.len(), .None)
+    let seen_names = unique_names(seen)
+    let next_names = unique_names(next)
+    if seen_names is .Some(by_name) && next_names is .Some(_) {
+        for i in 0..next.len() {
+            if member_or_null(next[i], "name") is .Str(name) { origins[i] = by_name.lookup(name) }
+        }
+        return origins
+    }
+
+    let taken: Vec<bool> = Vec.filled<bool>(seen.len(), false)
+    for i in 0..next.len() {
+        if i < seen.len() && seen[i] == next[i] {
+            origins[i] = .Some(i)
+            taken[i] = true
+        }
+    }
+    for i in 0..next.len() {
+        if origins[i].is_some() { continue }
+        for from in 0..seen.len() {
+            if !taken[from] && seen[from] == next[i] {
+                origins[i] = .Some(from)
+                taken[from] = true
+                break
+            }
+        }
+    }
+    if seen.len() != next.len() { return origins }
+
+    let edited: Vec<u64> = []
+    for i in 0..next.len() {
+        if origins[i].is_none() && !taken[i] { edited.push(i) }
+    }
+    let open_next: Vec<u64> = []
+    let open_seen: Vec<u64> = []
+    for i in 0..next.len() {
+        if origins[i].is_none() { open_next.push(i) }
+        if !taken[i] { open_seen.push(i) }
+    }
+    for e in 0..edited.len() {
+        let i = edited[e]
+        let own = shared_members(seen[i], next[i])
+        let clear = true
+        for o in 0..open_seen.len() {
+            if open_seen[o] != i && shared_members(seen[open_seen[o]], next[i]) >= own { clear = false }
+        }
+        for o in 0..open_next.len() {
+            if open_next[o] != i && shared_members(seen[i], next[open_next[o]]) >= own { clear = false }
+        }
+        if clear { origins[i] = .Some(i) }
+    }
+    origins
+}
+
+/// Fails when an undeclared field would go missing and that is not plainly what the caller asked for.
+priv fn check_nothing_lost(stored: Vec<JsonVal>, seen: Vec<JsonVal>, origins: Vec<Option<u64>>, path: str) fails { Error } {
+    let kept: Vec<bool> = Vec.filled<bool>(seen.len(), false)
+    let has_new = false
+    for i in 0..origins.len() {
+        if origins[i] is .Some(from) { kept[from] = true } else { has_new = true }
+    }
+    for i in 0..seen.len() {
+        if kept[i] { continue }
+        if has_new {
+            // An added item could be this one after an edit.
+            if undeclared_field(stored[i], seen[i]) is .Some(field) {
+                fail unclear_items(path, field, "a new item may be a changed old one")
+            }
+            continue
+        }
+        for other in 0..seen.len() {
+            // Two items look the same to the type, and one of them was removed.
+            if !kept[other] || seen[other] != seen[i] || stored[other] == stored[i] { continue }
+            for twin in [i, other] {
+                if undeclared_field(stored[twin], seen[twin]) is .Some(field) {
+                    fail unclear_items(path, field, "the type cannot tell which of two items was removed")
+                }
+            }
+        }
+    }
+}
+
+priv fn unclear_items(path: str, field: str, why: str) -> Error {
+    let what = if field.is_empty() { "undeclared fields" } else { "the undeclared field ${field}" }
+    Error.InvalidRequest {
+        message: "changing ${path} could lose ${what}: ${why}",
+        hint: "declare the field in your type, or add and remove items in separate calls",
+    }
+}
+
+/// The path of one field in `raw` that is missing from `known`.
+priv fn undeclared_field(raw: JsonVal, known: JsonVal) -> Option<str> {
+    if raw is .Obj(entries) {
+        for i in 0..entries.len() {
+            let key = entries[i].key
+            if entries[i].value is .Null { continue }
+            let known_value = member_or_null(known, key)
+            if known_value is .Null { return .Some(key.clone()) }
+            if undeclared_field(entries[i].value, known_value) is .Some(below) {
+                return .Some(if below.starts_with("[") { "${key}${below}" } else { "${key}.${below}" })
+            }
+        }
+    } else if raw is .Arr(items) {
+        let seen = items_of(known)
+        for i in 0..items.len() {
+            if i >= seen.len() { return .Some("[${i}]") }
+            if undeclared_field(items[i], seen[i]) is .Some(below) {
+                return .Some(if below.starts_with("[") { "[${i}]${below}" } else { "[${i}].${below}" })
+            }
+        }
+    }
+    .None
+}
+
+/// The index of each item by its `name`, `.None` unless every item has one that no other has.
+priv fn unique_names(items: Vec<JsonVal>) -> Option<Map<str, u64>> {
+    let by_name: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..items.len() {
+        let .Str(name) = member_or_null(items[i], "name") else { return .None }
+        if name.is_empty() || by_name.contains(name) { return .None }
+        by_name.insert(name.clone(), i)
+    }
+    .Some(move by_name)
+}
+
+/// How many members two objects have in common, value included.
+priv fn shared_members(a: JsonVal, b: JsonVal) -> u64 {
+    let count: u64 = 0
+    if a is .Obj(entries) {
+        for i in 0..entries.len() {
+            if !(entries[i].value is .Null) && member_or_null(b, entries[i].key) == entries[i].value { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn items_of(v: JsonVal) -> Vec<JsonVal> {
+    if v is .Arr(items) { items.clone() } else { [] }
+}
+
+priv fn member_or_null(v: JsonVal, key: str) -> JsonVal {
+    json_obj_get_cloned(v, key) ?? JsonVal.Null
+}
+
+priv fn child_path(path: str, key: str) -> str {
+    if path.is_empty() { key.clone() } else { "${path}.${key}" }
+}

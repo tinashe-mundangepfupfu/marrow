@@ -266,40 +266,6 @@ priv fn apply_merge_patch(target: JsonVal, patch: JsonVal) -> JsonVal {
     }
 }
 
-/// The RFC 7396 merge patch that turns `old_v` into `new_v`, `.None` when they are equal. Anything
-/// but an object is replaced whole, lists included. A member that becomes `null` is removed, since a
-/// merge patch cannot store `null`.
-priv fn merge_patch_between(old_v: JsonVal, new_v: JsonVal) -> Option<JsonVal> {
-    if old_v is .Obj(old_entries) && new_v is .Obj(new_entries) {
-        let changes: Vec<JsonEntry> = []
-        for i in 0..old_entries.len() {
-            if find_near(new_entries, old_entries[i].key, i).is_none() {
-                changes.push(JsonEntry { key: old_entries[i].key.clone(), value: .Null })
-            }
-        }
-        for i in 0..new_entries.len() {
-            let entry = new_entries[i]
-            let change = if find_near(old_entries, entry.key, i) is .Some(at) {
-                merge_patch_between(old_entries[at].value, entry.value)
-            } else {
-                Option.Some(entry.value.clone())
-            }
-            if change is .Some(value) {
-                changes.push(JsonEntry { key: entry.key.clone(), value: value.clone() })
-            }
-        }
-        return if changes.is_empty() { .None } else { .Some(.Obj(move changes)) }
-    }
-    if old_v == new_v { .None } else { .Some(new_v.clone()) }
-}
-
-/// `obj_entries_find` that looks at `hint` first: two encodings of one type have mostly the same
-/// order.
-priv fn find_near(entries: Vec<JsonEntry>, key: str, hint: u64) -> Option<u64> {
-    if hint < entries.len() && entries[hint].key == key { return .Some(hint) }
-    obj_entries_find(entries, key)
-}
-
 priv fn decode_json_pointer_token(tok: str) -> str {
     let out: str = ""
     let i: u64 = 0
