@@ -5,6 +5,7 @@ Usage: test_webhook.py BINARY MODE [TEST...]    MODE: plain, asan, ubsan, or tsa
 Certificates and keys are generated in a temporary directory for every run.
 """
 import base64
+import ctypes
 import http.client
 import json
 import os
@@ -71,13 +72,22 @@ class Server:
         self.log_file = open(self.log_path, "wb")
         self.process = subprocess.Popen(
             [BINARY, "--cert-path", self.dir + "/tls.crt", "--key-path", self.dir + "/tls.key",
-             "--bind-addr", HOST + ":0"], stdout=self.log_file, stderr=self.log_file, preexec_fn=preexec)
-        self.port = int(wait_for(self._port, 15, "the listening log line"))
+             "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0"], stdout=self.log_file, stderr=self.log_file, preexec_fn=preexec)
+        self.port, self.health_port = map(int, wait_for(self._ports, 15, "the listening log line"))
 
-    def _port(self):
+    def _ports(self):
         assert self.process.poll() is None, "server exited: " + self.log()
-        found = re.search(r"webhook server listening port=(\d+)", self.log())
-        return found and found.group(1)
+        found = re.search(r"webhook server listening port=(\d+) health_port=(\d+)", self.log())
+        return found and found.groups()
+
+    def health(self, timeout=2, request=b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"):
+        """Status of the health port, or None when it does not answer in time."""
+        try:
+            with socket.create_connection((HOST, self.health_port), timeout=timeout) as sock:
+                sock.sendall(request)
+                return read_response(sock)[0]
+        except (OSError, http.client.HTTPException):
+            return None
 
     def log(self):
         with open(self.log_path, encoding="utf-8", errors="replace") as f:
@@ -171,14 +181,14 @@ def read_response(sock):
     return response.status, response.read()
 
 
-def post(server, body, target=VALIDATE, context=None):
-    with connect(server, context) as sock:
+def post(server, body, target=VALIDATE, context=None, timeout=30):
+    with connect(server, context, timeout) as sock:
         sock.sendall(request_bytes(body, target))
         return read_response(sock)
 
 
-def check_review(server, uid, context=None):
-    status, body = post(server, review(uid), context=context)
+def check_review(server, uid, context=None, timeout=30):
+    status, body = post(server, review(uid), context=context, timeout=timeout)
     assert status == 200, (status, body[:300])
     answer = json.loads(body)["response"]
     assert answer["uid"] == uid and answer["allowed"] is True, answer
@@ -243,15 +253,19 @@ def startup_refusals():
         directory = tempfile.mkdtemp(dir=TMP)
         install(directory, cert, key)
         done = subprocess.run([BINARY, "--cert-path", directory + "/tls.crt", "--key-path", directory + "/tls.key",
-                               "--bind-addr", HOST + ":0"], capture_output=True, text=True, timeout=20)
+                               "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0"], capture_output=True, text=True, timeout=20)
         output = done.stdout + done.stderr
         assert done.returncode == 1, (name, done.returncode, output)
         assert expected in output and directory in output, (name, output)
         assert not FINDING.search(output), (name, output)
     with Server() as server:
         done = subprocess.run([BINARY, "--cert-path", server.dir + "/tls.crt", "--key-path", server.dir + "/tls.key",
-                               "--bind-addr", f"{HOST}:{server.port}"], capture_output=True, text=True, timeout=20)
+                               "--bind-addr", f"{HOST}:{server.port}", "--health-addr", HOST + ":0"], capture_output=True, text=True, timeout=20)
         assert done.returncode == 1 and "Address already in use" in done.stderr, done.stderr
+        done = subprocess.run([BINARY, "--cert-path", server.dir + "/tls.crt", "--key-path", server.dir + "/tls.key",
+                               "--bind-addr", HOST + ":0", "--health-addr", f"{HOST}:{server.health_port}"],
+                              capture_output=True, text=True, timeout=20)
+        assert done.returncode == 1 and f"health address {HOST}:{server.health_port}" in done.stderr, done.stderr
 
 
 def protocol():
@@ -311,7 +325,7 @@ def admission():
     with Server() as server:
         with connect(server) as sock:
             sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            assert read_response(sock) == (200, b"ok\n")
+            assert read_response(sock)[0] == 404
         status, body = post(server, review("bad", schedule="not a schedule"))
         denied = json.loads(body)["response"]
         assert status == 200 and denied["allowed"] is False and denied["uid"] == "bad", denied
@@ -319,6 +333,71 @@ def admission():
         answer = json.loads(body)["response"]
         assert status == 200 and answer["allowed"] and answer["patchType"] == "JSONPatch", answer
         assert "busybox" in base64.b64decode(answer["patch"]).decode()
+
+
+class Frozen:
+    """Stops one thread of the server, while the others run on."""
+    SEIZE, INTERRUPT, DETACH = 0x4206, 0x4207, 17
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+
+    def __init__(self, thread):
+        self.thread = thread
+
+    def call(self, request):
+        if self.libc.ptrace(request, self.thread, None, None) != 0:
+            raise OSError(ctypes.get_errno(), "ptrace")
+
+    def __enter__(self):
+        self.call(self.SEIZE)
+        self.call(self.INTERRUPT)
+        os.waitpid(self.thread, 0x40000000)  # __WALL, for threads
+
+    def __exit__(self, *_):
+        self.call(self.DETACH)
+
+
+def threads(server):
+    """Thread ids and names."""
+    base = f"/proc/{server.process.pid}/task/"
+    found = {}
+    for thread in os.listdir(base):
+        with open(f"{base}{thread}/comm") as f:
+            found[int(thread)] = f.read().strip()
+    return found
+
+
+def health_port():
+    with Server() as server:
+        wait_for(lambda: server.health() == 200, 2, "200 once both halves have reported")
+        assert server.health(request=b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n") == 404
+        assert server.health(request=request_bytes(review("x"))) in (404, 413)
+        acceptor = [thread for thread, name in threads(server).items() if name == "whtls-accept"]
+        with Frozen(acceptor[0]):
+            started = time.monotonic()
+            wait_for(lambda: server.health() == 503, 14, "503 after the acceptor stopped")
+            assert time.monotonic() - started > 8
+        wait_for(lambda: server.health() == 200, 3, "200 after the acceptor went on")
+
+        # The handler loop has no name of its own: it is the thread without which reviews stop.
+        def answers():
+            try:
+                check_review(server, "x", timeout=1.5)
+                return True
+            except (OSError, ssl.SSLError):
+                return False
+        for thread, name in threads(server).items():
+            if name.startswith("whtls"):
+                continue
+            with Frozen(thread):
+                if answers() or server.health() is None:
+                    continue
+                wait_for(lambda: server.health() == 503, 14, "503 after the handler loop stopped")
+                break
+        else:
+            raise AssertionError("no thread runs the handlers")
+        wait_for(lambda: server.health() == 200, 3, "200 after the handler loop went on")
+        check_review(server, "after")
 
 
 def bodies():
@@ -530,7 +609,7 @@ def idle_clients_make_room():
     with Server() as server:
         served = [connect(server) for _ in range(512)]
         for sock in served:
-            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         for i in range(30):
             check_review(server, f"after-{i}")
         for sock in served:
@@ -859,7 +938,7 @@ def main():
     for name in ("a", "b"):
         make_pair(name)
     make_pair("ec", key=("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"))
-    tests = [startup_refusals, protocol, admission, bodies, clients_that_reuse_connections, backpressure, hung_up_upstream, request_budget,
+    tests = [startup_refusals, protocol, admission, health_port, bodies, clients_that_reuse_connections, backpressure, hung_up_upstream, request_budget,
              idle_clients_make_room, handshake_failures_are_logged, expiry_is_logged, key_update_flood,
              private_key_is_wiped, rotation, stalled_clients, load,
              low_descriptor_limit, drain, first_connections, concurrent_reloads]

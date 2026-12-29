@@ -160,6 +160,7 @@ typedef struct server {
     size_t charged;          /* sum over the slots; guarded by mu */
     uint64_t counts[COUNTS]; /* guarded by mu */
     char last_failure[96];   /* latest failed handshake; guarded by mu */
+    atomic_int_least64_t acceptor_seen; /* now_ms() when the acceptor last did its work */
     atomic_bool killed;      /* same meaning as kill_ev, for loops that never have to wait */
     int listen_fd;
     /* eventfds that are written once and never read, so every poller sees them from then on. */
@@ -957,25 +958,30 @@ static void *accept_main(void *arg) {
     /* On failure threads get the default, larger stack: wasteful but correct. */
     bool have_attr = pthread_attr_init(&attr) == 0;
     if (have_attr) (void)pthread_attr_setstacksize(&attr, STACK_BYTES);
+    (void)pthread_setname_np(pthread_self(), "whtls-accept");
+    bool failing = false;
     for (;;) {
         struct pollfd p[2] = {{.fd = s->stop_ev, .events = POLLIN}, {.fd = s->listen_fd, .events = POLLIN}};
         int n = poll(p, 2, REAP_MS);
         reap(s);
+        /* Not while accepting fails, see below: a listener that cannot accept is as good as gone. */
+        if (!failing) atomic_store(&s->acceptor_seen, now_ms());
         if (n > 0 && p[0].revents != 0) break;
         if (n == 0) continue;
-        bool pause = n < 0 && errno != EINTR;
+        failing = n < 0 && errno != EINTR;
         if (n > 0) {
             struct sockaddr_in peer = {0};
             socklen_t len = sizeof peer;
             int fd = accept4(s->listen_fd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (fd >= 0) {
+                failing = false;
                 start_connection(s, have_attr ? &attr : NULL, fd, ntohl(peer.sin_addr.s_addr));
                 continue;
             }
-            pause = !transient(errno) && errno != ECONNABORTED;
+            failing = !transient(errno) && errno != ECONNABORTED;
         }
         /* Out of descriptors or memory: the listener stays readable, so back off, do not spin. */
-        if (pause) {
+        if (failing) {
             struct pollfd stop = {.fd = s->stop_ev, .events = POLLIN};
             (void)poll(&stop, 1, ACCEPT_PAUSE_MS);
         }
@@ -1102,6 +1108,7 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
     }
     s->ctx = ctx;
     atomic_init(&s->killed, false);
+    atomic_init(&s->acceptor_seen, now_ms());
     s->upstream_port = (uint16_t)upstream_port;
     s->handshake_ms = handshake_ms;
     s->first_byte_ms = first_byte_ms;
@@ -1173,6 +1180,11 @@ uint32_t marrow_whtls_reload(uint64_t handle, const uint8_t *cert, size_t cert_l
     pthread_mutex_unlock(&s->mu);
     SSL_CTX_free(old);
     return 1;
+}
+
+/* Milliseconds since the acceptor last went through its loop, at most about REAP_MS while it works. */
+int64_t marrow_whtls_acceptor_age(uint64_t handle) {
+    return handle != 0 ? now_ms() - atomic_load(&from_handle(handle)->acceptor_seen) : INT64_MAX;
 }
 
 /* Copies the running totals in the order of enum count, and the latest handshake failure. */
