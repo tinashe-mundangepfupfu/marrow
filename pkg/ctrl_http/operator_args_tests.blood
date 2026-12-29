@@ -31,23 +31,20 @@ test "OperatorArgs parses operator overrides and derives the leader lease" {
         .with_leader_elect("batch", "example-leader", "")
 }
 
-test "The lease namespace can be set apart from the watched one, and the fallback is reported" {
-    let cases: Vec<(Vec<str>, str, bool)> = [
-        (["--leader-elect", "--ns", "batch"], "batch", false),
-        (["--leader-elect", "--ns", "batch", "--leader-elect-namespace", "ops"], "ops", false),
-        (["--leader-elect", "--leader-elect-namespace", "ops"], "ops", false),
-        (["--leader-elect"], "default", true),
+test "The lease is kept in the watched namespace, or the operator's own one, unless a flag sets it" {
+    let cases: Vec<(Vec<str>, str)> = [
+        (["--leader-elect", "--ns", "batch"], "batch"),
+        (["--leader-elect", "--ns", "batch", "--leader-elect-namespace", "ops"], "ops"),
+        (["--leader-elect", "--leader-elect-namespace", "ops"], "ops"),
+        (["--leader-elect"], "own"),
     ]
     for i in 0..cases.len() {
-        let (argv, lease_ns, warns) = cases[i].clone()
+        let (argv, lease_ns) = cases[i].clone()
         let config = cli.parse_versioned<OperatorArgs>("example", "1.0", argv)?.config("example")
-        let .Some(lease) = provide { std.sys.Env.Test } { build_manager_config(config) }.leader_election else {
+        let .Some(lease) = provide { std.sys.Env.Test } { build_manager_config(config, "own") }.leader_election else {
             assert false
             return
         }
         assert lease.ns == lease_ns
-        assert lease_ns_warning(config).is_some() == warns
     }
-    assert lease_ns_warning(OperatorConfig.new("example")) is .None
-    assert (lease_ns_warning(OperatorConfig.new("example").with_leader_elect("", "", "")) ?? "").contains("--leader-elect-namespace")
 }

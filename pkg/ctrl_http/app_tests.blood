@@ -18,7 +18,7 @@ test "OperatorConfig defaults and fluent builders preserve every field accuratel
     assert def.enable_cache
     assert def.include_process_metrics
     assert !def.leader_elect
-    assert def.lease_ns == "default"
+    assert def.lease_ns == ""
     assert def.lease_name == ""
     assert def.holder_id == ""
 
@@ -126,7 +126,7 @@ test "build_manager_config and OperatorRuntime initialize and release cleanly" {
             .with_leader_elect("", "", "")
             .with_server(.Some("http://10.0.0.9:8001"))
 
-        let mgr_cfg = build_manager_config(op_cfg)
+        let mgr_cfg = build_manager_config(op_cfg, "own")
         assert mgr_cfg.name == "marrow-cronjob"
         let .Some(lease) = mgr_cfg.leader_election else {
             assert false

@@ -145,7 +145,7 @@ priv struct Scenario {
 priv fn change_objects() needs { marrow.kube.Api } fails { marrow.kube.Error } {
     let app = marrow.kube.get<FakeItem>("default", "app")?
     app.suspended = true
-    let _ = marrow.kube.update<FakeItem>(app)?
+    let _ = marrow.kube.replace<FakeItem>(app)?
     let _ = marrow.kube.create<FakeItem>("default", FakeItem {
         metadata: marrow.core.ObjectMeta.named("default", "new"),
         suspended: false,
@@ -192,7 +192,7 @@ priv fn observe_operator(
         OperatorRuntime.new(config.clone().with_server(.Some("http://test")))?
     }
     defer OperatorRuntime.close(move runtime)
-    let mgr_cfg = provide { std.sys.Env.Test } { build_manager_config(config) }
+    let mgr_cfg = provide { std.sys.Env.Test } { build_manager_config(config, "default") }
     let probes = runtime.probes.share()
     defer marrow.ctrl.ProbeRegistry.close(move probes)
     let metrics = runtime.metrics()
@@ -226,7 +226,7 @@ priv fn observe_operator(
                         let found = try marrow.kube.get<marrow.ctrl.Lease>("default", "op-leader")
                         if move found is .Ok(lease) {
                             lease.spec.holder_identity = .Some("rival")
-                            let _ = (try marrow.kube.update<marrow.ctrl.Lease>(lease)).is_ok()
+                            let _ = (try marrow.kube.replace<marrow.ctrl.Lease>(lease)).is_ok()
                         }
                     }
                     let _ = try std.tasks.sleep(std.time.seconds(1))

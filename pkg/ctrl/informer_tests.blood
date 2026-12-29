@@ -247,7 +247,7 @@ test "Informer paginated sync, live watch, bookmark RV, 410 Gone relist, and own
             // Mutate w1 spec -> generation increments -> GenerationChanged predicate enqueues!
             let updated_w1 = marrow.kube.get<TestWidget>("default", "w1")?
             updated_w1.spec.replicas = 5
-            let _ = marrow.kube.update<TestWidget>(updated_w1)?
+            let _ = marrow.kube.replace<TestWidget>(updated_w1)?
             assert inf.watch_step(mut wh)?
             assert queue.len() == 1
             let .Some(tw) = queue.try_pop() else { assert false; return }
