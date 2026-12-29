@@ -11,6 +11,7 @@ pub struct PolicyRule {
     /// apiGroups is the name of the APIGroup that contains the resources. If multiple API groups
     /// are specified, any action requested against one of the enumerated resources in any API group
     /// will be allowed. "" represents the core API group and "*" represents all API groups.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub api_groups: Option<Vec<str>> = .None,
@@ -19,20 +20,24 @@ pub struct PolicyRule {
     /// this field is only applicable for ClusterRoles referenced from a ClusterRoleBinding. Rules
     /// can either apply to API resources (such as "pods" or "secrets") or non-resource URL paths
     /// (such as "/api"), but not both.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty, rename: "nonResourceURLs")
     pub non_resource_urls: Option<Vec<str>> = .None,
     /// resourceNames is an optional white list of names that the rule applies to. An empty set
     /// means that everything is allowed.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub resource_names: Option<Vec<str>> = .None,
     /// resources is a list of resources this rule applies to. '*' represents all resources.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub resources: Option<Vec<str>> = .None,
     /// verbs is a list of Verbs that apply to ALL the ResourceKinds contained in this rule. '*'
     /// represents all verbs.
+    ///
     /// List type: atomic.
     @std.Json(default)
     pub verbs: Vec<str>,
@@ -49,6 +54,7 @@ pub struct Role {
     /// Name, namespace, labels and the other standard metadata.
     pub metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
     /// rules holds all the PolicyRules for this Role
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub rules: Option<Vec<PolicyRule>> = .None,
@@ -87,6 +93,7 @@ pub struct RoleBinding {
     @std.Json(default)
     pub role_ref: RoleRef,
     /// subjects holds references to the objects the role applies to.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub subjects: Option<Vec<Subject>> = .None,

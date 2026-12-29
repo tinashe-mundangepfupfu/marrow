@@ -102,10 +102,12 @@ pub struct WidgetSpec {
     pub r#type: str,
     /// two
     /// lines
+    ///
     /// List type: set.
     @std.Json(omit_empty, rename: "clusterIPs")
     pub cluster_ips: Option<Vec<str>> = .None,
     /// ports
+    ///
     /// List type: map (keys: port, protocol).
     /// Patch strategy: merge (key: port).
     @std.Json(omit_empty)
@@ -128,6 +130,7 @@ pub struct Port {
     @std.Json(omit_empty)
     pub big: Option<i64> = .None,
     /// on
+    ///
     /// API server default: true.
     @std.Json(omit_empty)
     pub on: Option<bool> = .None,

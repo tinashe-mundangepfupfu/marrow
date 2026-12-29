@@ -91,6 +91,7 @@ pub struct CronJobSpec {
 @std.Json(rename_all: "camelCase")
 pub struct CronJobStatus {
     /// A list of pointers to currently running jobs.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub active: Option<Vec<ObjectReference>> = .None,
@@ -176,6 +177,7 @@ pub struct JobSchedulingConfiguration {
     /// name and refer to the same ResourceClaim or ResourceClaimTemplate. At most 4 claims may be
     /// set, matching the limit on the resulting PodGroup. This list is immutable after creation:
     /// entries may neither be added, removed, nor modified.
+    ///
     /// List type: map (keys: name).
     /// Patch strategy: merge (key: name).
     @std.Json(omit_empty)
@@ -371,6 +373,7 @@ pub struct JobStatus {
     /// "FailureTarget" conditions cannot be disabled.
     ///
     /// More info: https://kubernetes.io/docs/concepts/workloads/controllers/jobs-run-to-completion/
+    ///
     /// List type: atomic.
     /// Patch strategy: merge (key: type).
     @std.Json(omit_empty)
@@ -447,6 +450,7 @@ pub struct PodFailurePolicy {
     /// matches a Pod failure, the remaining of the rules are ignored. When no rule matches the Pod
     /// failure, the default handling applies - the counter of pod failures is incremented and it is
     /// checked against the backoffLimit. At most 20 elements are allowed.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub rules: Option<Vec<PodFailurePolicyRule>> = .None,
@@ -484,6 +488,7 @@ pub struct PodFailurePolicyOnExitCodesRequirement {
     /// operator. The list of values must be ordered and must not contain duplicates. Value '0'
     /// cannot be used for the In operator. At least one element is required. At most 255 elements
     /// are allowed.
+    ///
     /// List type: set.
     @std.Json(default)
     pub values: Vec<i32>,
@@ -539,6 +544,7 @@ pub struct PodFailurePolicyRule {
     /// onPodConditions represents the requirement on the pod conditions. The requirement is
     /// represented as a list of pod condition patterns. The requirement is satisfied if at least
     /// one pattern matches an actual pod condition. At most 20 elements are allowed.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub on_pod_conditions: Option<Vec<PodFailurePolicyOnPodConditionsPattern>> = .None,
@@ -555,6 +561,7 @@ pub struct SuccessPolicy {
     /// state for such a Job has the "Complete" condition. Additionally, these rules are evaluated
     /// in order; Once the Job meets one of the rules, other rules are ignored. At most 20 elements
     /// are allowed.
+    ///
     /// List type: atomic.
     @std.Json(default)
     pub rules: Vec<SuccessPolicyRule>,
@@ -592,10 +599,12 @@ pub struct SuccessPolicyRule {
 @std.Json(rename_all: "camelCase")
 pub struct UncountedTerminatedPods {
     /// failed holds UIDs of failed Pods.
+    ///
     /// List type: set.
     @std.Json(omit_empty)
     pub failed: Option<Vec<str>> = .None,
     /// succeeded holds UIDs of succeeded Pods.
+    ///
     /// List type: set.
     @std.Json(omit_empty)
     pub succeeded: Option<Vec<str>> = .None,

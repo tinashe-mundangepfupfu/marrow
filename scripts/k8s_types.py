@@ -186,8 +186,8 @@ def field(name, prop, required):
         attributes.append(f'rename: "{name}"')
     kind = blood_type(prop)
     lines = comment(prop.get("description", "") or f"The API definition does not describe `{name}`.", "    ")
-    for fact in facts(prop):
-        lines += comment(fact, "    ")
+    extra = "\n".join(facts(prop))
+    lines += ["    ///", *comment(extra, "    ")] if extra else []
     lines.append(f"    @std.Json({', '.join(attributes)})")
     lines.append(f"    pub {ident(name)}: {kind}," if required else f"    pub {ident(name)}: Option<{kind}> = .None,")
     return lines

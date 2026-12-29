@@ -43,6 +43,7 @@ pub struct Condition {
 @std.Json(rename_all: "camelCase")
 pub struct LabelSelector {
     /// matchExpressions is a list of label selector requirements. The requirements are ANDed.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub match_expressions: Option<Vec<LabelSelectorRequirement>> = .None,
@@ -68,6 +69,7 @@ pub struct LabelSelectorRequirement {
     /// values is an array of string values. If the operator is In or NotIn, the values array must
     /// be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty.
     /// This array is replaced during a strategic merge patch.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub values: Option<Vec<str>> = .None,

@@ -120,6 +120,7 @@ pub struct HPAScalingRules {
     /// set, use the default values: - For scale up: allow doubling the number of pods, or an
     /// absolute change of 4 pods in a 15s window. - For scale down: allow all pods to be removed in
     /// a 15s window.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub policies: Option<Vec<HPAScalingPolicy>> = .None,
@@ -248,6 +249,7 @@ pub struct HorizontalPodAutoscalerSpec {
     /// vice-versa. See the individual metric source types for more information about how each type
     /// of metric must respond. If not set, the default metric will be set to 80% average CPU
     /// utilization.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub metrics: Option<Vec<MetricSpec>> = .None,
@@ -269,11 +271,13 @@ pub struct HorizontalPodAutoscalerSpec {
 pub struct HorizontalPodAutoscalerStatus {
     /// conditions is the set of conditions required for this autoscaler to scale its target, and
     /// indicates whether or not those conditions are met.
+    ///
     /// List type: map (keys: type).
     /// Patch strategy: merge (key: type).
     @std.Json(omit_empty)
     pub conditions: Option<Vec<HorizontalPodAutoscalerCondition>> = .None,
     /// currentMetrics is the last read state of the metrics used by this autoscaler.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub current_metrics: Option<Vec<MetricStatus>> = .None,

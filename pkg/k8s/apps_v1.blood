@@ -100,6 +100,7 @@ pub struct DaemonSetStatus {
     @std.Json(omit_empty)
     pub collision_count: Option<i32> = .None,
     /// conditions lists the latest available observations of a DaemonSet's current state.
+    ///
     /// List type: map (keys: type).
     /// Patch strategy: merge (key: type).
     @std.Json(omit_empty)
@@ -224,6 +225,7 @@ pub struct DeploymentSchedulingConfiguration {
     /// Spec.ResourceClaims that matches the PodGroup's claim exactly. The claim must have the same
     /// name and refer to the same ResourceClaim or ResourceClaimTemplate. At most 4 claims may be
     /// set, matching the limit on the resulting PodGroup.
+    ///
     /// List type: map (keys: name).
     /// Patch strategy: merge (key: name).
     @std.Json(omit_empty)
@@ -284,6 +286,7 @@ pub struct DeploymentSpec {
     @std.Json(default)
     pub selector: LabelSelector,
     /// strategy to use to replace existing Deployment pods with new ones.
+    ///
     /// Patch strategy: retainKeys.
     @std.Json(omit_empty)
     pub strategy: Option<DeploymentStrategy> = .None,
@@ -307,6 +310,7 @@ pub struct DeploymentStatus {
     @std.Json(omit_empty)
     pub collision_count: Option<i32> = .None,
     /// conditions lists the latest available observations of a deployment's current state.
+    ///
     /// List type: map (keys: type).
     /// Patch strategy: merge (key: type).
     @std.Json(omit_empty)
@@ -600,6 +604,7 @@ pub struct StatefulSetSpec {
     /// the identity of a pod. Every claim in this list must have at least one matching (by name)
     /// volumeMount in one container in the template. A claim in this list takes precedence over any
     /// volumes in the template, with the same name.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub volume_claim_templates: Option<Vec<PersistentVolumeClaim>> = .None,
@@ -619,6 +624,7 @@ pub struct StatefulSetStatus {
     @std.Json(omit_empty)
     pub collision_count: Option<i32> = .None,
     /// conditions lists the latest available observations of a StatefulSet's current state.
+    ///
     /// List type: map (keys: type).
     /// Patch strategy: merge (key: type).
     @std.Json(omit_empty)

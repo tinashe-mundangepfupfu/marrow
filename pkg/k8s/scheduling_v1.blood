@@ -70,6 +70,7 @@ pub struct WorkloadPodGroupResourceClaim {
 pub struct WorkloadPodGroupSchedulingConstraints {
     /// topology specifies desired topological placements for all pods within the pod group. If
     /// unset, no topology placement is requested.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub topology: Option<Vec<WorkloadTopologyConstraint>> = .None,

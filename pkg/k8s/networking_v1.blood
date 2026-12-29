@@ -41,6 +41,7 @@ pub struct HTTPIngressPath {
 @std.Json(rename_all: "camelCase")
 pub struct HTTPIngressRuleValue {
     /// paths is a collection of paths that map requests to backends.
+    ///
     /// List type: atomic.
     @std.Json(default)
     pub paths: Vec<HTTPIngressPath>,
@@ -59,6 +60,7 @@ pub struct IPBlock {
     /// except is a slice of CIDRs that should not be included within an IPBlock Valid examples are
     /// "192.168.1.0/24" or "2001:db8::/64" Except values will be rejected if they are outside the
     /// cidr range
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub except: Option<Vec<str>> = .None,
@@ -126,6 +128,7 @@ pub struct IngressLoadBalancerIngress {
     @std.Json(omit_empty)
     pub ip: Option<str> = .None,
     /// ports provides information about the ports exposed by this LoadBalancer.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub ports: Option<Vec<IngressPortStatus>> = .None,
@@ -136,6 +139,7 @@ pub struct IngressLoadBalancerIngress {
 @std.Json(rename_all: "camelCase")
 pub struct IngressLoadBalancerStatus {
     /// ingress is a list containing ingress points for the load-balancer.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub ingress: Option<Vec<IngressLoadBalancerIngress>> = .None,
@@ -229,6 +233,7 @@ pub struct IngressSpec {
     pub ingress_class_name: Option<str> = .None,
     /// rules is a list of host rules used to configure the Ingress. If unspecified, or no rule
     /// matches, all traffic is sent to the default backend.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub rules: Option<Vec<IngressRule>> = .None,
@@ -236,6 +241,7 @@ pub struct IngressSpec {
     /// 443. If multiple members of this list specify different hosts, they will be multiplexed on
     /// the same port according to the hostname specified through the SNI TLS extension, if the
     /// ingress controller fulfilling the ingress supports SNI.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub tls: Option<Vec<IngressTLS>> = .None,
@@ -257,6 +263,7 @@ pub struct IngressTLS {
     /// hosts is a list of hosts included in the TLS certificate. The values in this list must match
     /// the name/s used in the tlsSecret. Defaults to the wildcard host setting for the loadbalancer
     /// controller fulfilling this Ingress, if left unspecified.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub hosts: Option<Vec<str>> = .None,
@@ -307,6 +314,7 @@ pub struct NetworkPolicyEgressRule {
     /// combined using a logical OR. If this field is empty or missing, this rule matches all ports
     /// (traffic not restricted by port). If this field is present and contains at least one item,
     /// then this rule allows traffic only if the traffic matches at least one port in the list.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub ports: Option<Vec<NetworkPolicyPort>> = .None,
@@ -315,6 +323,7 @@ pub struct NetworkPolicyEgressRule {
     /// rule matches all destinations (traffic not restricted by destination). If this field is
     /// present and contains at least one item, this rule allows traffic only if the traffic matches
     /// at least one item in the to list.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub to: Option<Vec<NetworkPolicyPeer>> = .None,
@@ -330,6 +339,7 @@ pub struct NetworkPolicyIngressRule {
     /// missing, this rule matches all sources (traffic not restricted by source). If this field is
     /// present and contains at least one item, this rule allows traffic only if the traffic matches
     /// at least one item in the from list.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub r#from: Option<Vec<NetworkPolicyPeer>> = .None,
@@ -338,6 +348,7 @@ pub struct NetworkPolicyIngressRule {
     /// this rule matches all ports (traffic not restricted by port). If this field is present and
     /// contains at least one item, then this rule allows traffic only if the traffic matches at
     /// least one port in the list.
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub ports: Option<Vec<NetworkPolicyPort>> = .None,
@@ -401,6 +412,7 @@ pub struct NetworkPolicySpec {
     /// NetworkPolicy objects whose podSelector matches the pod. If this field is empty then this
     /// NetworkPolicy limits all outgoing traffic (and serves solely to ensure that the pods it
     /// selects are isolated by default). This field is beta-level in 1.8
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub egress: Option<Vec<NetworkPolicyEgressRule>> = .None,
@@ -410,6 +422,7 @@ pub struct NetworkPolicySpec {
     /// least one ingress rule across all of the NetworkPolicy objects whose podSelector matches the
     /// pod. If this field is empty then this NetworkPolicy does not allow any traffic (and serves
     /// solely to ensure that the pods it selects are isolated by default)
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub ingress: Option<Vec<NetworkPolicyIngressRule>> = .None,
@@ -429,6 +442,7 @@ pub struct NetworkPolicySpec {
     /// policy that specifies that no egress is allowed, you must specify a policyTypes value that
     /// include "Egress" (since such a policy would not include an egress section and would
     /// otherwise default to just [ "Ingress" ]). This field is beta-level in 1.8
+    ///
     /// List type: atomic.
     @std.Json(omit_empty)
     pub policy_types: Option<Vec<str>> = .None,
