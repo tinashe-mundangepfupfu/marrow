@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Scaffold Kustomize and Helm for a wired namespaced Marrow manager.
+"""Scaffold Kustomize and Helm for the manager of a namespaced Marrow project.
 
 Copy the Marrow packages to vendor/, then run `blood pkg lock` and `marrow gen manifests` first:
-the manifests come from the project's own Blood code.
+the manifests come from the project's own Blood code. A webhook server is not included.
 """
 import argparse
 import json
@@ -17,6 +17,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cli", default="marrow", help="trusted Marrow CLI executable")
 parser.add_argument("--dir", type=Path, required=True, help="directory containing marrow.json")
 parser.add_argument("--image", required=True, help="your manager image with an explicit tag")
+parser.add_argument("--leader-elect", action="store_true",
+                    help="run two replicas that elect a leader through a Lease")
 args = parser.parse_args()
 project = args.dir.resolve()
 target = project / "deploy"
@@ -26,8 +28,8 @@ cfg = json.loads((project / "marrow.json").read_text())
 name = cfg["name"]
 if not re.fullmatch(r"[a-z](?:[a-z0-9-]{0,54}[a-z0-9])?", name):
     parser.error("use a lowercase DNS label starting with a letter, at most 56 characters")
-if not cfg["apis"] or any(api["scope"] != "Namespaced" for api in cfg["apis"]) or cfg.get("webhooks"):
-    parser.error("requires namespaced APIs without admission webhooks")
+if not cfg["apis"] or any(api["scope"] != "Namespaced" for api in cfg["apis"]):
+    parser.error("requires namespaced APIs")
 crds = sorted({f'{api["plural"]}.{api["group"]}.yaml' for api in cfg["apis"]})
 if not all(re.fullmatch(r"[a-z0-9][a-z0-9.-]+\.yaml", f) for f in crds):
     parser.error("invalid CRD name")
@@ -55,8 +57,22 @@ if "kind: Role\n" not in role or f"  name: {name}\n" not in role:
 namespace = f"{name}-system"
 
 
+def replace(text, original, replacement):
+    if text.count(original) != 1:
+        parser.error(f"unexpected Deployment format, expected exactly one {original!r}")
+    return text.replace(original, replacement)
+
+
 def adapt(path):
-    return path.read_text().replace("marrow-cronjob", name)
+    text = path.read_text().replace("marrow-cronjob", name)
+    # A base that already elects a leader needs no change.
+    if path.name == "deployment.yaml" and args.leader_elect and "- --leader-elect\n" not in text:
+        text = replace(text, "  replicas: 1\n", "  replicas: 2\n")
+        text = replace(text, "    type: Recreate\n", "    type: RollingUpdate\n    rollingUpdate:\n"
+                       "      maxUnavailable: 0\n      maxSurge: 1\n")
+        text = replace(text, "            - 0.0.0.0:8081\n",
+                       "            - 0.0.0.0:8081\n            - --leader-elect\n")
+    return text
 
 
 with tempfile.TemporaryDirectory(dir=project) as tmp:
@@ -69,7 +85,10 @@ with tempfile.TemporaryDirectory(dir=project) as tmp:
     for filename in crds:
         for directory in (config, chart / "crds"):
             shutil.copyfile(source / "crd" / filename, directory / filename)
-    for filename in ("account.yaml", "binding.yaml", "service.yaml", "deployment.yaml"):
+    # The role is the project's own. Everything else follows the base, whatever it contains.
+    for filename in sorted(f.name for f in base.glob("*.yaml")):
+        if filename in ("kustomization.yaml", "role.yaml"):
+            continue
         spec = adapt(base / filename)
         if filename == "deployment.yaml":
             spec = re.sub(r"^          image: .+$", f"          image: {args.image}", spec, flags=re.M)
@@ -92,4 +111,6 @@ with tempfile.TemporaryDirectory(dir=project) as tmp:
     (chart / "values.yaml").write_text(re.sub(
         r"^  repository: .+$", f'  repository: "{repository}"', values, flags=re.M))
     out.rename(target)
+if cfg.get("webhooks"):
+    print("The webhook server is not included. See docs/WEBHOOKS.md in the Marrow checkout.")
 print(f"Review {target}/config and {target}/chart before installation.")
