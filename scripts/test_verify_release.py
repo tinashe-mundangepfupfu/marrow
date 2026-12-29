@@ -1,4 +1,5 @@
 """Offline regression tests for the release preflight."""
+import re
 import runpy
 import sys
 import unittest
@@ -69,7 +70,7 @@ class ReleaseGate(unittest.TestCase):
         self.associations = [{"number": 2}]
         self.assertRaisesRegex(SystemExit, "another PR", self.verify)
 
-    def test_missing_platform(self):
+    def test_missing_check(self):
         self.associations = []
         self.checks.pop()
         self.assertRaisesRegex(SystemExit, "do not match", self.verify)
@@ -81,9 +82,22 @@ class ReleaseGate(unittest.TestCase):
             with self.subTest(field=field), patch.dict(self.checks[0], {field: value}):
                 self.assertRaisesRegex(SystemExit, "do not match", self.verify)
 
-    def test_ubuntu_alone_is_sufficient(self):
-        self.assertEqual(gate["JOBS"], {"Build, Test, Lint & Audit (ubuntu-24.04)"})
-        self.verify()
+    def test_every_ci_job_is_required(self):
+        text = Path(__file__).parents[1].joinpath(".github/workflows/ci.yml").read_text()
+        scenarios = re.search(r"^        scenario: \[(.+)\]$", text, re.M).group(1).split(", ")
+        names = set()
+        for name in re.findall(r"^    name: (.+)$", text, re.M):
+            names |= {name.replace("${{ matrix.scenario }}", scenario) for scenario in scenarios}
+        # A job without a name would escape the check above.
+        jobs = re.findall(r"^  [a-z-]+:\n(?=    )", text[text.index("\njobs:"):], re.M)
+        self.assertEqual(len(names), len(jobs) + len(scenarios) - 1)
+        self.assertEqual(gate["JOBS"], names)
+
+    def test_each_job_must_succeed(self):
+        for job in self.jobs:
+            for conclusion in ("failure", "skipped", "cancelled", None):
+                with self.subTest(job=job["name"], conclusion=conclusion), patch.dict(job, conclusion=conclusion):
+                    self.assertRaisesRegex(SystemExit, "missing successful jobs", self.verify)
 
     def test_signed_matching_merge(self):
         self.verify()
@@ -91,10 +105,6 @@ class ReleaseGate(unittest.TestCase):
     def test_rewritten_head(self):
         self.pr["head"]["sha"] = MERGE
         self.assertRaisesRegex(SystemExit, "reviewed head changed", self.verify)
-
-    def test_skipped_job(self):
-        self.jobs[0]["conclusion"] = "skipped"
-        self.assertRaisesRegex(SystemExit, "missing successful jobs", self.verify)
 
     def test_unverified_merge(self):
         self.merge["verification"]["verified"] = False

@@ -1,24 +1,22 @@
 name: Release
 
+# Only a new, protected version tag on the tip of main starts a release.
 on:
-  workflow_dispatch:
   push:
     tags: ['v*']
 
 permissions: {}
 
-# Recovery is deliberately limited to the original signed v0.3.0 tag.
 env:
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.3.0' || github.ref_name }}
-  SOURCE_SHA: ${{ github.event_name == 'workflow_dispatch' && 'ce06ff6bd1a3a7dc939944262074582bef7ef541' || github.sha }}
+  RELEASE_TAG: ${{ github.ref_name }}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && 'v0.3.0' || github.ref_name }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   verify:
-    if: github.repository == 'tinashe-mundangepfupfu/marrow' && github.ref_protected && ((github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    if: github.repository == 'tinashe-mundangepfupfu/marrow' && github.ref_protected && github.ref_type == 'tag' && github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -27,7 +25,7 @@ jobs:
       statuses: read
       pull-requests: read
     steps:
-      - name: Validate the release tag and current workflow revision
+      - name: Validate the release tag and revision
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -37,16 +35,13 @@ jobs:
           test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           tag=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq '.object | select(.type=="tag") | .sha')
           [[ "$tag" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            test "$tag" = febed8af3d728112846b86b8c3562ec1b00f1352
-          fi
           gh api "$repo/git/tags/$tag" | jq -e '
-            .tag == env.RELEASE_TAG and .object.type == "commit" and .object.sha == env.SOURCE_SHA'
+            .tag == env.RELEASE_TAG and .object.type == "commit" and .object.sha == env.GITHUB_SHA'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Require a verified merge and passing PR and main CI including kind
+      - name: Require a verified merge and passing PR and main CI
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -60,7 +55,7 @@ jobs:
   publish:
     needs: verify
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     permissions:
       contents: write
       packages: write
@@ -70,35 +65,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          fetch-depth: 0
       - name: Install pinned release tools
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cp scripts/{release,e2e-kind}.sh "$RUNNER_TEMP/"
-          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
-          git switch --detach "$SOURCE_SHA"
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           sudo apt-get update
-          sudo apt-get install -y clang libcurl4-openssl-dev
-          tools=$(mktemp -d "$RUNNER_TEMP/tools.XXXXXXXX")
-          cd "$tools"
-          fetch() {
-            curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL "$1" -o "$2"
-            printf '%s  %s\n' "$3" "$2" | sha256sum --check
-          }
-          fetch https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz \
-            blood.tar.gz 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
-          tar -xzf blood.tar.gz
-          fetch https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz \
-            helm.tar.gz 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
-          tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
-          fetch https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 \
-            cosign 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
-          fetch https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
-            kind aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
-          chmod +x cosign kind
-          echo "$tools" >> "$GITHUB_PATH"
+          sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev
+          scripts/ci-tools.sh blood helm kind cosign
       - name: Fetch locked dependencies
         env:
           GIT_ALLOW_PROTOCOL: https
@@ -116,7 +89,7 @@ jobs:
           git diff --exit-code HEAD -- config charts
           docker buildx create --use --bootstrap --driver docker-container \
             --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
-      - name: Publish signed image and chart and stage release assets
+      - name: Push the image by digest, test it, then publish versions and draft a pre-release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash "$RUNNER_TEMP/release.sh"
+        run: scripts/release.sh

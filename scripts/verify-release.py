@@ -6,7 +6,15 @@ import re
 import subprocess
 
 REPO = "tinashe-mundangepfupfu/marrow"
-JOBS = {"Build, Test, Lint & Audit (ubuntu-24.04)"}
+# Every job of ci.yml. test_verify_release.py fails when one is missing here.
+JOBS = {
+    "Build, Test, Lint & Audit (ubuntu-24.04)",
+    "Kind end-to-end (installer)",
+    "Kind end-to-end (helm)",
+    "Kind end-to-end (webhook)",
+    "Webhook TLS and sanitizers",
+    "Scaffold end-to-end",
+}
 
 
 def api(path):
