@@ -120,10 +120,10 @@ test "AC-208 fine-grained capability services ReadApi, WriteApi, StatusApi, Watc
         let listed = read_list<TestWidget>("default", ListOptions.new())?
         assert listed.len() == 1
 
-        // Update status via status_update.
+        // Update status via status_replace.
         let mut_copy = fetched.clone()
         mut_copy.status = .Some(WidgetStatus { ready_replicas: 2, phase: "Degraded" })
-        let st_updated = status_update<TestWidget>(mut_copy)?
+        let st_updated = status_replace<TestWidget>(mut_copy)?
         assert st_updated.status == .Some(WidgetStatus { ready_replicas: 2, phase: "Degraded" })
         assert st_updated.metadata.generation == 1
 
@@ -134,7 +134,7 @@ test "AC-208 fine-grained capability services ReadApi, WriteApi, StatusApi, Watc
 
         let up_obj = patched.clone()
         up_obj.spec.image = "nginx:1.26"
-        let updated = write_update<TestWidget>(up_obj)?
+        let updated = write_replace<TestWidget>(up_obj)?
         assert updated.spec.image == "nginx:1.26"
         assert updated.metadata.generation == 3
 

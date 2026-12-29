@@ -260,7 +260,7 @@ test "AC-604: Forbid policy skips concurrent runs while active Job exists and re
                 job0.status.completion_time = .Some("1970-01-01T00:06:00Z")
                 job0.status.conditions.push(JobCondition { cond_type: "Complete", status: "True" })
                 assert job0.phase() == .Succeeded
-                let _ = marrow.kube.update<Job>(job0)?
+                let _ = marrow.kube.replace<Job>(job0)?
 
                 std.sys.Clock.TestControl.advance(std.time.seconds(300))
                 let _ = marrow.ctrl.reconcile_one<CronJob>(key)?

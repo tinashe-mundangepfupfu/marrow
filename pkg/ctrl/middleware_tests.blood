@@ -203,14 +203,14 @@ test "ApiRetry respects max_attempts, skips non-retryable 404/422, and optionall
             ApiMetrics(reg_no_retry),
             ApiRetry(RetryConfig.new(4)),
         } {
-            let _ = marrow.kube.update<TestWidget>(del_w)?
+            let _ = marrow.kube.replace<TestWidget>(del_w)?
             marrow.kube.delete<TestWidget>("default", "item", marrow.kube.DeleteOptions.new())?
             let deleting = marrow.kube.get<TestWidget>("default", "item")?
 
             // Adding a new finalizer while deleting produces 422 Invalid -> must NOT retry
             let bad = deleting.clone()
             let _ = bad.metadata.add_finalizer("marrow.io/illegal")
-            let r_inv = try marrow.kube.update<TestWidget>(bad)
+            let r_inv = try marrow.kube.replace<TestWidget>(bad)
             let .Err(e_inv) = r_inv else { assert false; return }
             assert e_inv.is_invalid()
 
