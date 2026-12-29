@@ -843,7 +843,13 @@ test "a_second_api_joins_the_manager_the_role_and_the_webhook_server" {
         // A manager that lost an API still builds, so doctor has to notice.
         must_write_text("/ws/cmd/manager/main.blood", manager.replace("http_route_controller", "cron_job_controller"))
         let (_, out, _) = run_with_args(["doctor", "--dir", "/ws"])
-        assert_true(out.contains("missing http_route_controller() in cmd/manager/main.blood, zone_controller() in cmd/manager/main.blood"))
+        assert_true(out.contains("missing http_route_controller() in cmd/manager/main.blood, zone_controller() in cmd/manager/main.blood, Part.Zone in"))
+        must_run(with_args(init_args(), ["--force"]))
+        let (_, fixed, _) = run_with_args(["doctor", "--dir", "/ws"])
+        assert_true(fixed.contains("[PASS] apis:"))
+        must_write_text("/ws/cmd/manager/main.blood", must_read_text("/ws/cmd/manager/main.blood").replace("Part.HTTPRoute, ", ""))
+        let (_, unlisted, _) = run_with_args(["doctor", "--dir", "/ws"])
+        assert_true(unlisted.contains("missing Part.HTTPRoute in cmd/manager/main.blood"))
     }
 }
 

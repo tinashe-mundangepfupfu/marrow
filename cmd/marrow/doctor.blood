@@ -483,6 +483,11 @@ priv fn check_apis(mut report: DoctorReport, dir: str) needs { std.sys.Fs } {
             let text: Option<str> = try std.sys.Fs.read_text(join_path(dir, file))
             if !(text ?? "").contains(code) { missing.push("${code} in ${file}") }
         }
+        // The compiler checks that every listed Part has a controller, not that every Part is listed.
+        let part = "Part.${cfg.apis[i].kind}"
+        let manager: Option<str> = try std.sys.Fs.read_text(join_path(dir, "cmd/manager/main.blood"))
+        let source = manager ?? ""
+        if !source.contains("${part},") && !source.contains("${part}]") { missing.push("${part} in cmd/manager/main.blood") }
     }
     if missing.is_empty() {
         doctor_add_check(mut report, .Pass, "apis", "every API in marrow.json has a controller, a CRD and rights (${cfg.apis.len()})", "")
