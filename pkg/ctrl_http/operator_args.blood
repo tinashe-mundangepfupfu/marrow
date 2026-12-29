@@ -30,7 +30,7 @@ pub struct OperatorArgs {
     pub no_cache: bool = false,
     /// Enable coordination.k8s.io/v1 Lease leader election.
     pub leader_elect: bool = false,
-    /// Namespace of the leader-election Lease (empty uses --ns, or 'default' when that is empty too).
+    /// Namespace of the leader-election Lease (empty uses --ns, or the pod's own namespace).
     pub leader_elect_namespace: str = "",
 }
 
