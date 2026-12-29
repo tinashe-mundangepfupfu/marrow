@@ -1,4 +1,5 @@
 """Offline regression tests for the release preflight."""
+import re
 import runpy
 import sys
 import unittest
@@ -16,6 +17,9 @@ class ReleaseGate(unittest.TestCase):
                    "merged": True, "merge_commit_sha": MERGE}
         self.merge = {"tree": {"sha": "reviewed"}, "verification": {"verified": True}}
         self.tip = MERGE
+        self.ref = {"type": "tag", "sha": "e" * 40}
+        self.tag = {"tag": "v9.8.7", "object": {"type": "commit", "sha": MERGE, "url": "fixture"},
+                    "verification": {"verified": False, "reason": "unsigned"}}
         self.associations = [{"number": 1}]
         self.jobs = [{"name": n, "conclusion": "success", "html_url": f"job/{i}"}
                      for i, n in enumerate(sorted(gate["JOBS"]))]
@@ -42,11 +46,15 @@ class ReleaseGate(unittest.TestCase):
             }]}
         if path.startswith("actions/runs/5/"):
             return {"jobs": self.jobs}
+        if path == "git/ref/tags/v9.8.7":
+            return {"object": self.ref}
+        if path == f"git/tags/{'e' * 40}":
+            return self.tag
         self.fail(path)
 
-    def verify(self):
+    def verify(self, *options):
         with patch.dict(gate["main"].__globals__, api=self.api, pr_checks=self.lookup), patch.object(
-            sys, "argv", ["verify-release.py", "1", HEAD]
+            sys, "argv", ["verify-release.py", *options, "1", HEAD]
         ), patch("builtins.print"):
             gate["main"]()
 
@@ -69,7 +77,7 @@ class ReleaseGate(unittest.TestCase):
         self.associations = [{"number": 2}]
         self.assertRaisesRegex(SystemExit, "another PR", self.verify)
 
-    def test_missing_platform(self):
+    def test_missing_check(self):
         self.associations = []
         self.checks.pop()
         self.assertRaisesRegex(SystemExit, "do not match", self.verify)
@@ -81,20 +89,50 @@ class ReleaseGate(unittest.TestCase):
             with self.subTest(field=field), patch.dict(self.checks[0], {field: value}):
                 self.assertRaisesRegex(SystemExit, "do not match", self.verify)
 
-    def test_ubuntu_alone_is_sufficient(self):
-        self.assertEqual(gate["JOBS"], {"Build, Test, Lint & Audit (ubuntu-24.04)"})
-        self.verify()
+    def test_every_ci_job_is_required(self):
+        text = Path(__file__).parents[1].joinpath(".github/workflows/ci.yml").read_text()
+        scenarios = re.search(r"^        scenario: \[(.+)\]$", text, re.M).group(1).split(", ")
+        names = set()
+        for name in re.findall(r"^    name: (.+)$", text, re.M):
+            names |= {name.replace("${{ matrix.scenario }}", scenario) for scenario in scenarios}
+        # A job without a name would escape the check above.
+        jobs = re.findall(r"^  [a-z-]+:\n(?=    )", text[text.index("\njobs:"):], re.M)
+        self.assertEqual(len(names), len(jobs) + len(scenarios) - 1)
+        self.assertEqual(gate["JOBS"], names)
+
+    def test_each_job_must_succeed(self):
+        for job in self.jobs:
+            for conclusion in ("failure", "skipped", "cancelled", None):
+                with self.subTest(job=job["name"], conclusion=conclusion), patch.dict(job, conclusion=conclusion):
+                    self.assertRaisesRegex(SystemExit, "missing successful jobs", self.verify)
 
     def test_signed_matching_merge(self):
         self.verify()
 
+    def verify_tag(self):
+        self.verify("--tag", "v9.8.7")
+
+    def test_annotated_unsigned_tag(self):
+        self.verify_tag()
+
+    def test_lightweight_tag(self):
+        self.ref = {"type": "commit", "sha": MERGE}
+        self.assertRaisesRegex(SystemExit, "lightweight", self.verify_tag)
+
+    def test_tag_elsewhere(self):
+        for change in ({"sha": HEAD}, {"type": "tag"}):
+            with self.subTest(change=change), patch.dict(self.tag["object"], change):
+                self.assertRaisesRegex(SystemExit, "not on the verified merge", self.verify_tag)
+        self.tag["tag"] = "v9.8.6"
+        self.assertRaisesRegex(SystemExit, "another name", self.verify_tag)
+
+    def test_tag_on_an_unverified_merge(self):
+        self.merge["verification"]["verified"] = False
+        self.assertRaisesRegex(SystemExit, "unverified", self.verify_tag)
+
     def test_rewritten_head(self):
         self.pr["head"]["sha"] = MERGE
         self.assertRaisesRegex(SystemExit, "reviewed head changed", self.verify)
-
-    def test_skipped_job(self):
-        self.jobs[0]["conclusion"] = "skipped"
-        self.assertRaisesRegex(SystemExit, "missing successful jobs", self.verify)
 
     def test_unverified_merge(self):
         self.merge["verification"]["verified"] = False

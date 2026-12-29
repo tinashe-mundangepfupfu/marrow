@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: marrow-cronjob-webhook
+spec:
+  selector:
+    app.kubernetes.io/name: marrow-cronjob-webhook
+  ports:
+    - name: https
+      port: 443
+      targetPort: https

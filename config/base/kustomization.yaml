@@ -5,4 +5,5 @@ resources:
   - role.yaml
   - binding.yaml
   - deployment.yaml
+  - disruption-budget.yaml
   - service.yaml

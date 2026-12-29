@@ -1,6 +1,6 @@
 # Marrow CronJob manager
 
-This chart runs one pre-alpha controller for `batch.example.io/v1` CronJobs. It watches only the release namespace. The Deployment, Service, ServiceAccount, Role and RoleBinding all use the name `marrow-cronjob`. Install one instance per namespace and avoid running another controller for those same resources.
+This chart runs a pre-alpha controller for `batch.example.io/v1` CronJobs: two replicas, of which one leads. It watches only the release namespace. The Deployment, Service, ServiceAccount, Role, RoleBinding and PodDisruptionBudget all use the name `marrow-cronjob`. Install one instance per namespace and avoid running another controller for those same resources.
 
 The manager connects to the API server over HTTPS using libcurl and the Pod's mounted service account token and CA. Its internal Service exposes `/healthz`, `/readyz` and `/metrics` on port 8081. Restrict who can create or modify these custom CronJobs because they specify executable Job workloads.
 
@@ -25,12 +25,20 @@ With a published image, omit the build and load steps and select a registry imag
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `replicaCount` | 2 | Whole number from 1. With 1 there is no PodDisruptionBudget. Leader election stays on |
 | `image.repository` | GHCR repository above | Image path without a tag or digest |
 | `image.tag` | Chart appVersion | Use `--set-string` to preserve the tag verbatim |
 | `image.digest` | Empty | A `sha256:` digest overrides the tag |
 | `image.pullPolicy` | `IfNotPresent` | Use `Never` to require a preloaded image |
-| `resources.requests` | 50m CPU, 32Mi memory | Requested capacity |
-| `resources.limits` | 500m CPU, 128Mi memory | Container limits |
+| `resources.requests` | 50m CPU, 64Mi memory | Requested capacity |
+| `resources.limits` | 500m CPU, 512Mi memory | Container limits. See [measured memory](../../docs/DEPLOYMENT.md#memory) |
+| `webhook.enabled` | `false` | Admission webhooks in their own Deployment. See [WEBHOOKS.md](../../docs/WEBHOOKS.md) |
+| `webhook.replicaCount` | 2 | Webhook replicas |
+| `webhook.certSecretName` | `marrow-cronjob-webhook-tls` | `kubernetes.io/tls` Secret with the serving certificate |
+| `webhook.caBundle` | Empty | CA certificate as base64 PEM. Set this or the next one |
+| `webhook.injectCaFrom` | Empty | `<namespace>/<name>` of a cert-manager Certificate |
+| `webhook.failurePolicy` | `Fail` | `Ignore` accepts writes unchecked while no webhook replica answers |
+| `webhook.allowFrom` | Empty | NetworkPolicy peers that may connect. Empty allows any |
 
 Keep overrides in a separate values file and pass it with `-f` on each upgrade. The repository regenerates `values.yaml` and the resource templates from `config/base` using `scripts/manifests.sh`.
 

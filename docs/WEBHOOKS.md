@@ -4,53 +4,27 @@
 
 ## Deploy it
 
-The certificate must be valid for `<service>.<namespace>.svc`. Put it in a `kubernetes.io/tls` Secret, then apply this with your own image:
+The certificate must be valid for `<service>.<namespace>.svc`. Put it in a `kubernetes.io/tls` Secret in the namespace of the manager. The webhooks need Kubernetes 1.30 or newer and are off by default. With the Helm chart:
 
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: marrow-cronjob-webhook, namespace: marrow-system}
-spec:
-  replicas: 2
-  selector: {matchLabels: {app: marrow-cronjob-webhook}}
-  template:
-    metadata: {labels: {app: marrow-cronjob-webhook}}
-    spec:
-      automountServiceAccountToken: false
-      securityContext: {runAsNonRoot: true, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
-      containers:
-        - name: webhook
-          image: marrow-cronjob:dev
-          command: ["/webhook", "--cert-path=/tls/tls.crt", "--key-path=/tls/tls.key"]
-          ports: [{containerPort: 9443}]
-          readinessProbe: {httpGet: {path: /healthz, port: 9443, scheme: HTTPS}}
-          lifecycle: {preStop: {sleep: {seconds: 5}}}
-          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 512Mi}}
-          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
-          volumeMounts: [{name: tls, mountPath: /tls, readOnly: true}]
-      volumes: [{name: tls, secret: {secretName: marrow-cronjob-webhook-tls, defaultMode: 0440}}]
----
-apiVersion: v1
-kind: Service
-metadata: {name: marrow-cronjob-webhook, namespace: marrow-system}
-spec:
-  selector: {app: marrow-cronjob-webhook}
-  ports: [{port: 443, targetPort: 9443}]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: marrow-cronjob-webhook, namespace: marrow-system}
-spec:
-  podSelector: {matchLabels: {app: marrow-cronjob-webhook}}
-  policyTypes: [Ingress]
-  ingress:
-    - from: [{ipBlock: {cidr: 10.0.0.0/16}}] # your control plane and node addresses
-      ports: [{port: 9443}]
+```sh
+kubectl -n marrow-system create secret tls marrow-cronjob-webhook-tls --cert=tls.crt --key=tls.key
+helm upgrade --install marrow-cronjob ./charts/marrow-cronjob --namespace marrow-system \
+  --set webhook.enabled=true --set-string webhook.caBundle="$(base64 < ca.crt | tr -d '\n')" \
+  --set 'webhook.allowFrom[0].ipBlock.cidr=10.0.0.0/16'   # your control plane and node addresses
 ```
 
-The `preStop` sleep keeps a stopping pod serving until the API server has seen that it left the Service.
+With cert-manager, let a `Certificate` write the Secret and set `webhook.injectCaFrom=<namespace>/<certificate>` instead of `webhook.caBundle`.
 
-Register the paths `/mutate-batch-v1-cronjob` and `/validate-batch-v1-cronjob` in a `MutatingWebhookConfiguration` and a `ValidatingWebhookConfiguration`. Set `clientConfig.caBundle` to the base64 CA certificate. With cert-manager, let a `Certificate` write the Secret and annotate both configurations with `cert-manager.io/inject-ca-from: <namespace>/<certificate>` instead. Use `failurePolicy: Fail` only with at least two replicas.
+Without Helm, `kubectl apply -k config/webhook` adds the same objects to an installation in `marrow-system`. It expects a cert-manager `Certificate` named `marrow-cronjob-webhook`; otherwise set `clientConfig.caBundle` yourself.
+
+For your own operator, copy `deployment.yaml`, `service.yaml`, `disruption-budget.yaml` and `network-policy.yaml` from [config/webhook](../config/webhook). Replace the image, and replace `marrow-cronjob-webhook` with the Service name in the webhook configurations that `marrow gen manifests` wrote. Those configurations need your `caBundle` too.
+
+What you get:
+
+- Two replicas with a PodDisruptionBudget. Each stopping pod keeps serving for 5 seconds, until the API server has seen that it left the Service.
+- A NetworkPolicy that allows HTTPS in and nothing out. Any source may connect until you set `webhook.allowFrom`.
+- `failurePolicy: Fail`: while no replica answers, creating and updating CronJobs in that namespace fails. `webhook.failurePolicy=Ignore` lets them through unchecked.
+- Only the namespace of the manager is affected. Objects that are being deleted are not sent to the webhook, so a webhook outage cannot block their finalizers.
 
 ## Certificates
 

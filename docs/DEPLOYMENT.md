@@ -1,6 +1,6 @@
 # Deploy the Marrow CronJob operator
 
-This pre-alpha example manages `batch.example.io/v1` CronJobs. It creates native Jobs, so grant permission to edit these custom resources only to people trusted to run workloads. Use a dedicated namespace and one controller per namespace. The operator reads its mounted service account token and CA at startup and uses libcurl over HTTPS. Restart the pod if credentials expire. Restrict access to the internal metrics Service on 8081.
+This pre-alpha example manages `batch.example.io/v1` CronJobs. It creates native Jobs, so grant permission to edit these custom resources only to people trusted to run workloads. Use a dedicated namespace and one installation per namespace. The operator uses libcurl over HTTPS and follows rotated service account tokens. Restrict access to the internal metrics Service on 8081.
 
 ## Try it locally
 
@@ -11,7 +11,7 @@ blood pkg fetch
 make test-e2e IMG=marrow-cronjob:dev
 ```
 
-This loads the locally built image in two disposable clusters using isolated kubeconfigs. It applies the installer twice in one cluster. In the other it installs and upgrades the packaged Helm chart. Each run checks probes, metrics, access boundaries, validation and a real Job at the next UTC minute, then tests uninstall and removes its cluster. Allow several minutes. No registry login is needed.
+This loads the locally built image into three disposable clusters, one after another, using isolated kubeconfigs. `scripts/e2e-kind.sh installer|helm|webhook` runs one of them. The first two check probes, metrics, access, real Jobs, leader handover, an API server outage, a rolling update, a broken version and uninstall. The third checks the admission webhooks. Allow about 25 minutes. No registry login is needed.
 
 ## Keep a development cluster
 
@@ -35,11 +35,45 @@ make undeploy
 
 Remove custom resources while their manager can still process finalizers. Undeploy preserves the CRD, custom resources and namespace. Only when the entire local cluster is disposable, remove it with `kind delete cluster --name marrow-dev`. Deleting the CRD directly would destroy these resources across all namespaces.
 
-## Failures and leader election
+## Failures
 
 Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `marrow_reconcile_total{result="error"}` counts them. A cleared quota, permission or conflict needs no restart.
 
-The manifests run one replica without leader election. To enable it, add `--leader-elect` and grant `get`, `create` and `update` on `leases` in `coordination.k8s.io`. A candidate waits for one full lease duration, 15 seconds by default, after it last saw the lease change. Standby replicas report not ready, so do not wait for a rollout of more than one replica.
+One reconcile may take 30 seconds (`--reconcile-timeout-secs`) and two run at the same time (`--concurrency`).
+
+## Replicas and leader election
+
+The manifests run two replicas with `--leader-elect`. One leads and does the work. The other has its data loaded and stands by.
+
+- **Ready** means that a replica has loaded its data and can take over. It does not mean that it leads. Readiness stays true through a later API outage. Look at `marrow_leader` to find the leader.
+- **Handover.** A leader that is stopped finishes its work, for at most 25 seconds, and releases the lease. The next one takes over within a few seconds. After a crash it takes about 15 seconds, the lease duration.
+- **API outage.** A leader that cannot renew its lease for 10 seconds ends its process, and Kubernetes restarts the container. The standby keeps running. Expect one restart of the leader for each longer outage.
+- **Rolling update.** New replicas start before old ones stop. A version that cannot read the API never becomes ready, so its rollout stalls while the old replicas keep working.
+- **One replica** works too, with `replicaCount=1` in the chart. It still uses the lease, and the chart then leaves out the PodDisruptionBudget, which would block node drains. With Kustomize, remove the budget yourself.
+
+Scrape each pod, not the Service, which answers for a random replica.
+
+| Metric | Meaning |
+|---|---|
+| `marrow_leader` | 1 on the leader, 0 on a standby. Alert when no pod, or more than one, reports 1 |
+| `marrow_informer_last_contact_age_seconds` | Time since the API server last answered. Alert above 180 |
+| `marrow_reconcile_total` | Finished reconciles by result. An active CronJob ends with `requeue_after`, not `ok` |
+
+## Memory
+
+Every replica holds all CronJobs and Jobs of its namespace, the standby included. The request is 64Mi and the limit 512Mi. Measured peaks with `scripts/load/run.py scale`, which uses small objects and a fake API server:
+
+| CronJobs / Jobs | Linux ARM64 | macOS ARM64 |
+|---|--:|--:|
+| 500 / 1,000 | 28 MB | 22 MB |
+| 2,000 / 4,000 | 44 MB | 49 MB |
+| 5,000 / 10,000 | 83 MB | 122 MB |
+
+Larger objects need more. Nothing above 5,000 CronJobs has been tested.
+
+## Webhooks
+
+Admission webhooks are optional and off by default. They run as a separate Deployment. See [WEBHOOKS.md](WEBHOOKS.md).
 
 ## Iterate and distribute
 
@@ -52,19 +86,17 @@ The manifests run one replica without leader election. To enable it, add `--lead
 
 ## Release and GitOps
 
-The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main and passing CI. Follow [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. The CI job needs package write permission, a signing OIDC token and release write permission only for publication.
+The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main, signed by GitHub, and passing CI. The tag itself may be unsigned. Follow the [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. The CI job needs package write permission, a signing OIDC token and release write permission only for publication.
 
-The workflow publishes Linux AMD64 images with provenance and SBOM, pushes an OCI Helm chart, signs both digests with Cosign and stages a draft release. ARM64 is only for local builds. The release job pulls the signed chart and AMD64 image back from GHCR and tests them in kind before drafting. Before announcing it, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
+The workflow pushes a Linux AMD64 image with provenance and SBOM by digest only, signs it, pulls it back and runs all kind scenarios with it. Only when they pass does it tag the image version, push and sign the OCI Helm chart and stage a draft marked as a pre-release. When the tests fail, the registry holds an untagged image and no new version. A failed run can be repeated from the Actions page as long as main has not moved and no draft exists. Delete an unpublished draft before you repeat it. ARM64 is only for local builds. Before announcing it, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/heads/main \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.4.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
 sha256sum -c SHA256SUMS
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.3.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
+  --version 0.4.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
 ```
 
 Choose one deployment owner. [Flux](../config/gitops/flux.yaml) uses an OCIRepository and HelmRelease. [Argo CD](../config/gitops/argocd.yaml) requires the GHCR chart repository configured for Helm OCI, an existing CRD installed separately with `make install`, and a manual sync. Both examples pin the chart version. Review CRD changes separately on upgrade.
-
-The v0.3.0 recovery run uses the protected main workflow identity above and checks out the original tagged source at `ce06ff6`. Normal tag pushes use `refs/tags/vX.Y.Z` in the identity. Manual dispatch is reserved for v0.3.0 recovery.

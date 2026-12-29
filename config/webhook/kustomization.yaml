@@ -1,0 +1,11 @@
+# Optional admission webhooks. Needs a TLS Secret first, see docs/WEBHOOKS.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: marrow-system
+resources:
+  - deployment.yaml
+  - service.yaml
+  - disruption-budget.yaml
+  - network-policy.yaml
+  - mutating.yaml
+  - validating.yaml

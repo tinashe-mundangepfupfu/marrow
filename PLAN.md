@@ -106,7 +106,7 @@ Blood intentionally omits `dyn` trait objects and associated types. Marrow turns
 - **HashDoS protection:** Labels, annotations, and webhook request maps use `std.SecureMap` (not unseeded `Map`).
 - **TLS / Crypto caveat:** Blood `v0.0.23` marks `pkg/tls` and `pkg/http/tls` as unaudited pre-alpha. Marrow abstracts network I/O behind `service marrow.kube.Transport`:
   - Phase 2 ships `Transport.BloodHttp` (pure Blood, works out of the box with `kind`, local clusters, and `kubectl proxy`).
-  - Phase 6 adds an optional `Transport.FfiTls` layer (via Blood's `extern service` / C FFI to OpenSSL or rustls) for hardened production clusters until Blood's native TLS is audited.
+  - Phase 6 adds an optional `Transport.FfiTls` layer (system libcurl through C FFI) until Blood's native TLS is audited. Admission webhooks use OpenSSL the same way.
 
 ---
 
@@ -177,7 +177,7 @@ Blood intentionally omits `dyn` trait objects and associated types. Marrow turns
 **Goal:** Unified validation, defaulting, and conversion webhooks sharing the exact same Blood types and `marrow.schema` rules.
 - Implement `AdmissionReview` (`admission.k8s.io/v1`) and `ConversionReview` (`apiextensions.k8s.io/v1`) handlers over `pkg/http`.
 - Typed `Validator<T>`, `Defaulter<T>` (automatically computes RFC 6902 JSON Patch via `pkg/diff`!), and `Converter<From, To>` interfaces.
-- Automatic cert reload watcher (`pkg/watch`) for cert-manager mounted TLS certs.
+- HTTPS server in its own Linux binary (`pkg/webhook_tls`, OpenSSL 3), which re-reads mounted certificates every 10 seconds.
 - Deterministic loopback webhook tests via `http.Call.Loopback` (no sockets required).
 - **Milestone / Exit Gate:** Loopback tests validate rejection, JSON Patch mutation diffs, and multi-version CRD conversion.
 
@@ -196,7 +196,7 @@ Blood intentionally omits `dyn` trait objects and associated types. Marrow turns
     - Bounded `marrow.verify` checks for concurrency policy (`Allow`/`Forbid`/`Replace`), history limits, and finalizer cleanup.
     - Live deployment & e2e verification on `kind` (comparing binary size & idle RSS against the Go Kubebuilder equivalent!).
 - **Production Hardening Track:**
-  - Optional `Transport.FfiTls` layer (OpenSSL/rustls via `extern service`) as an audited TLS backend option until Blood's native TLS is production-audited.
+  - Optional `Transport.FfiTls` layer (system libcurl) as the TLS backend until Blood's native TLS is audited.
   - Benchmark suite (`blood bench` + `blood profile --alloc`) tracking reconcile latency and heap allocations.
 
 ---

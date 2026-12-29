@@ -1,4 +1,4 @@
-"""Render dist/install.yaml, or emit a safe namespaced removal manifest."""
+"""Render dist/install.yaml and dist/webhook.yaml, or emit a safe namespaced removal manifest."""
 import argparse
 import json
 import os
@@ -37,12 +37,18 @@ with tempfile.TemporaryDirectory() as tmp:
             "newName": repo,
             ("newTag" if tag else "digest"): tag or digest,
         }]
-    (root / "kustomization.yaml").write_text(json.dumps(overlay))
-    result = subprocess.check_output(["kubectl", "kustomize", tmp])
+
+    def render():
+        (root / "kustomization.yaml").write_text(json.dumps(overlay))
+        return subprocess.check_output(["kubectl", "kustomize", tmp])
+
     if args.uninstall:
-        sys.stdout.buffer.write(result)
-    else:
+        sys.stdout.buffer.write(render())
+        sys.exit()
+    for name, target in (("install", "config/default"), ("webhook", "config/webhook")):
+        overlay["resources"] = [target]
+        result = render()
         if image and f"image: {image}\n".encode() not in result:
             raise SystemExit("Kustomize did not apply IMG")
         Path("dist").mkdir(exist_ok=True)
-        Path("dist/install.yaml").write_bytes(result)
+        Path(f"dist/{name}.yaml").write_bytes(result)
