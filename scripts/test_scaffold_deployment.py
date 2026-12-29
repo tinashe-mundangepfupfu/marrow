@@ -538,6 +538,9 @@ def check_webhook_readme(project):
     for required in (f"rollout status deployment/{HOOK} ", "apply -k deploy/registration\n",
                      "--webhook-certs secret\n", "--webhook-certs cert-manager\n"):
         assert required in readme, required
+    urls = re.findall(r"https://\S+/cert-manager\.yaml", readme)
+    pinned = re.findall(r"https://\S+/cert-manager\.yaml", (ROOT / "scripts/ci-tools.sh").read_text())
+    assert len(urls) == 1 and urls == pinned, (urls, pinned)
     for block in re.findall(r"^```sh\n(.*?)^```$", readme, re.M | re.S):
         if "deploy/registration\n" in block:
             assert block.index(f"rollout status deployment/{HOOK}") < block.index("apply -k deploy/registration")

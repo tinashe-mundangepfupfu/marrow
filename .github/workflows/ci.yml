@@ -277,8 +277,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev
-      - name: Install Blood, kind and Helm (SHA-256 verified)
-        run: scripts/ci-tools.sh blood kind helm
+      - name: Install Blood, kind, Helm and the cert-manager manifests (SHA-256 verified)
+        run: scripts/ci-tools.sh blood kind helm cert-manager
       - name: Fetch locked dependencies
         env:
           GIT_ALLOW_PROTOCOL: https
