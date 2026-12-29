@@ -390,11 +390,13 @@ pub fn crd_spec() -> marrow.schema.CrdSpec {
 }
 
 /// Builds the least-privilege `ClusterRoleSpec` derived directly from `crd_spec()` and `Job.gvr()`.
+/// Events and leases are used by the manager itself, for event recording and leader election.
 pub fn rbac_spec() -> marrow.schema.ClusterRoleSpec {
     let crd = crd_spec()
     let cj_gvr = crd.gvr("v1")
     let job_gvr = marrow.kube.Resource.gvr<Job>()
     let events_gvr = marrow.core.Gvr.core("v1", "events")
+    let leases_gvr = marrow.core.Gvr.new("coordination.k8s.io", "v1", "leases")
 
     marrow.schema.ClusterRoleSpec.new("cronjob-operator-manager")
         .rule(marrow.schema.PolicyRule.for_crd(crd, marrow.schema.Verb.read_write()))
@@ -402,6 +404,7 @@ pub fn rbac_spec() -> marrow.schema.ClusterRoleSpec {
         .rule(marrow.schema.PolicyRule.for_finalizers(cj_gvr))
         .rule(marrow.schema.PolicyRule.for_gvr(job_gvr, marrow.schema.Verb.read_write()))
         .rule(marrow.schema.PolicyRule.for_gvr(events_gvr, [.Create, .Patch]))
+        .rule(marrow.schema.PolicyRule.for_gvr(leases_gvr, [.Get, .Create, .Update]))
 }
 
 /// Builds the `MutatingWebhookConfiguration` spec for `CronJob` defaulting.
