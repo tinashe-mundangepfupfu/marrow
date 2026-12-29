@@ -17,8 +17,6 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cli", default="marrow", help="trusted Marrow CLI executable")
 parser.add_argument("--dir", type=Path, required=True, help="directory containing marrow.json")
 parser.add_argument("--image", required=True, help="your manager image with an explicit tag")
-parser.add_argument("--leader-elect", action="store_true",
-                    help="run two replicas that elect a leader through a Lease")
 parser.add_argument("--webhook-certs", choices=("cert-manager", "secret"),
                     help="where the webhook certificate comes from: cert-manager in the cluster, or a "
                     "Secret that you create. Required if the project has webhooks")
@@ -80,15 +78,7 @@ def replace(text, original, replacement):
 
 
 def adapt(path):
-    text = path.read_text().replace("marrow-cronjob", name)
-    # A base that already elects a leader needs no change.
-    if path.name == "deployment.yaml" and args.leader_elect and "- --leader-elect\n" not in text:
-        text = replace(text, "  replicas: 1\n", "  replicas: 2\n")
-        text = replace(text, "    type: Recreate\n", "    type: RollingUpdate\n    rollingUpdate:\n"
-                       "      maxUnavailable: 0\n      maxSurge: 1\n")
-        text = replace(text, "            - 0.0.0.0:8081\n",
-                       "            - 0.0.0.0:8081\n            - --leader-elect\n")
-    return text
+    return path.read_text().replace("marrow-cronjob", name)
 
 
 def split_once(text, marker):

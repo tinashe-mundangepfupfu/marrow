@@ -9,12 +9,12 @@ Run it in a project whose `vendor/` and `package.lock` exist, with `MARROW` set 
 ```sh
 marrow gen manifests --dir "$PROJECT"
 python3 "$MARROW/scripts/scaffold-deployment.py" --dir "$PROJECT" \
-  --image registry.acme.test/widget:dev --leader-elect
+  --image registry.acme.test/widget:dev
 kubectl kustomize "$PROJECT/deploy/config"
 helm lint "$PROJECT/deploy/chart"
 ```
 
-`--leader-elect` runs two replicas, of which one reconciles while the other stands by with its data loaded.
+The operator runs two replicas, of which one reconciles while the other stands by with its data loaded.
 
 The generated permissions are one Role in the operator's own namespace, which unites the rights of every API. `get` and `update` on leases apply only to the lease `<name>-leader`. RBAC cannot limit `create` by name, so the operator may create other leases in that namespace. If any API is cluster-scoped, `marrow gen manifests` writes a ClusterRole without lease rights to `config/rbac/role.yaml` and the lease rules as a Role to `config/rbac/leader-role.yaml`.
 

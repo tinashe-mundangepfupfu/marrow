@@ -621,8 +621,6 @@ def check_deployment(cli, project):
             assert f"kind: {document}\n" in rendered, document
     assert "already exists" in fails(*cmd)
 
-    shutil.rmtree(project / "deploy")
-    run(*cmd, "--leader-elect")
     for rendered in render_deployment(project):
         assert rendered.count("- --leader-elect\n") == 1
         for required in ("  replicas: 2\n", "maxUnavailable: 0", "maxSurge: 1"):

@@ -241,7 +241,7 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
     }
     let certs = if has_webhooks { " --webhook-certs secret" } else { "" }
     out.push("```sh\n")
-    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --leader-elect${certs}\n")
+    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev${certs}\n")
     out.push("```\n\n")
     out.push("Create a cluster and install the operator. The operator watches the namespace `${ns}`.\n\n")
     out.push("```sh\n")
@@ -314,7 +314,7 @@ priv fn push_webhook_cert_manager(mut out: str, name: str, kubectl: str) {
     out.push("\n## Webhooks with cert-manager\n\n")
     out.push("cert-manager must run in the cluster before the first `kubectl` command. It creates and renews the certificate.\n\n")
     out.push("```sh\n")
-    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --leader-elect --webhook-certs cert-manager\n")
+    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --webhook-certs cert-manager\n")
     out.push("kubectl --context kind-${name} apply -k deploy/config\n")
     out.push("${kubectl} wait --for=condition=Ready certificate/${name}-webhook --timeout=120s\n")
     out.push("${kubectl} get secret ${name}-webhook-tls -o jsonpath='{.data.ca\\.crt}' | base64 -d | openssl x509 -out deploy/registration/ca.crt\n")
