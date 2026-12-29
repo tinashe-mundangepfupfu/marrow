@@ -5,6 +5,20 @@ pub fn LabelSelector.matching(labels: marrow.core.StringMap) -> LabelSelector {
     LabelSelector { match_labels: .Some(labels.clone()) }
 }
 
+/// Changes the value in `slot` in place, starting from an empty one when there is none. A pattern
+/// cannot change what it matches, so without this an author has to take the value out and put it back.
+/// `change` cannot fail, because the taken value would be lost. Compute what can fail before.
+///
+/// `edit(mut deployment.spec.template.spec) { mut pod => pod.host_network = .Some(false) }`
+pub fn edit<T: std.Default + std.Storable>(mut slot: Option<T>, change: (mut T) -> ()) {
+    let value = match move std.Option.take(mut slot) {
+        .Some(present) => present
+        .None => std.Default.default<T>()
+    }
+    change(mut value)
+    slot = .Some(move value)
+}
+
 /// Shows which keys a Secret has but never their values, so that logging one does not leak them.
 impl std.Show for Secret {
     fn show(x: Secret, mut s: str) {
