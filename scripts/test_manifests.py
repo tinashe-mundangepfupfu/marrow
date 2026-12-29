@@ -42,7 +42,8 @@ class Manager(unittest.TestCase):
             pod = docs["Deployment", "marrow-cronjob"]
             for required in ("replicas: 2\n", "- --leader-elect\n", "maxUnavailable: 0\n",
                              "maxSurge: 1\n", "terminationGracePeriodSeconds: 30\n",
-                             "whenUnsatisfiable: ScheduleAnyway\n", "memory: 512Mi\n", "memory: 64Mi\n"):
+                             "whenUnsatisfiable: ScheduleAnyway\n", "pod-template-hash",
+                             "memory: 512Mi\n", "memory: 64Mi\n"):
                 self.assertIn(required, pod)
             self.assertIn("minAvailable: 1\n", docs["PodDisruptionBudget", "marrow-cronjob"])
             role = docs["Role", "marrow-cronjob"]

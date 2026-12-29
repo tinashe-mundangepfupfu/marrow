@@ -28,6 +28,8 @@ spec:
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: marrow-cronjob-webhook
+          # Count only this revision, or a rolling update puts both new pods on one node.
+          matchLabelKeys: ["pod-template-hash"]
       securityContext:
         runAsNonRoot: true
         fsGroup: 65532
