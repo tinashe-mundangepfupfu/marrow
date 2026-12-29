@@ -413,6 +413,8 @@ pub fn mutating_webhook_spec(
 ) -> marrow.webhook.MutatingConfigSpec {
     let ep = marrow.webhook.Endpoint.new("mcronjob.batch.example.io", "/mutate-batch-v1-cronjob", service)
         .rule(marrow.webhook.Rule.new(["batch.example.io"], ["v1"], ["cronjobs"], [.Create, .Update]))
+        .only_namespace(service.ns)
+        .skip_deleting()
     marrow.webhook.MutatingConfigSpec.new("cronjob-mutating-webhook-configuration")
         .webhook(move ep)
 }
@@ -423,6 +425,8 @@ pub fn validating_webhook_spec(
 ) -> marrow.webhook.ValidatingConfigSpec {
     let ep = marrow.webhook.Endpoint.new("vcronjob.batch.example.io", "/validate-batch-v1-cronjob", service)
         .rule(marrow.webhook.Rule.new(["batch.example.io"], ["v1"], ["cronjobs"], [.Create, .Update]))
+        .only_namespace(service.ns)
+        .skip_deleting()
     marrow.webhook.ValidatingConfigSpec.new("cronjob-validating-webhook-configuration")
         .webhook(move ep)
 }

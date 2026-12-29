@@ -5,6 +5,7 @@ namespace marrow.webhook
 struct Partial {
     metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
     size: i64 = 0,
+    @std.Json(omit_empty)
     note: Option<str> = .None,
     parts: Vec<Part> = [],
 }
@@ -33,6 +34,7 @@ test "defaulting keeps fields the type does not know" {
     assert patch.contains("/size")
     for unknown in ["managedFields", "generateName", "extra"] { assert !patch.contains(unknown) }
     // A field the type knows can still be cleared.
+    assert patch.contains("\"remove\"")
     assert patch.contains("/note")
 }
 

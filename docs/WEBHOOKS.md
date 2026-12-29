@@ -17,7 +17,7 @@ With cert-manager, let a `Certificate` write the Secret and set `webhook.injectC
 
 Without Helm, `kubectl apply -k config/webhook` adds the same objects to an installation in `marrow-system`. It expects a cert-manager `Certificate` named `marrow-cronjob-webhook`; otherwise set `clientConfig.caBundle` yourself.
 
-For your own operator, copy `deployment.yaml`, `service.yaml`, `disruption-budget.yaml` and `network-policy.yaml` from [config/webhook](../config/webhook). Replace the image, and replace `marrow-cronjob-webhook` with the Service name in the webhook configurations that `marrow gen manifests` wrote. Those configurations need your `caBundle` too.
+For your own operator, copy `deployment.yaml`, `service.yaml`, `disruption-budget.yaml` and `network-policy.yaml` from [config/webhook](../config/webhook). Replace the image, and replace `marrow-cronjob-webhook` with the Service name in the webhook configurations that `marrow gen manifests` wrote. Those configurations need your `caBundle` too. They cover only the namespace `<project>-system`, which the generated operator watches. If yours watches every namespace, remove `.only_namespace(...)` from the generated `*_webhook.blood` file and generate them again.
 
 What you get:
 

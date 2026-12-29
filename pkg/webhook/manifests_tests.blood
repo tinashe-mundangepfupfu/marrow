@@ -52,6 +52,8 @@ test "FR-505 ValidatingConfigSpec and MutatingConfigSpec emit deterministic admi
         marrow.core.NamespacedName.new("marrow-system", "webhook-service"),
     )
         .failure_policy(.Ignore)
+        .only_namespace("marrow-system")
+        .skip_deleting()
         .side_effects(.NoneOnDryRun)
         .rule(Rule.new(["batch.marrow.io"], ["v1"], ["cronjobs"], [.Create]))
 
@@ -63,6 +65,20 @@ test "FR-505 ValidatingConfigSpec and MutatingConfigSpec emit deterministic admi
     let .Some(mroot) = mdoc.root_id() else { assert false; return }
     let .Some(mkind) = mdoc.get(mroot, "kind") else { assert false; return }
     assert mdoc.as_str(mkind) == .Some("MutatingWebhookConfiguration")
+
+    // A webhook outage must affect neither other namespaces nor objects that are being deleted.
+    let .Some(mhooks) = mdoc.get(mroot, "webhooks") else { assert false; return }
+    let .Some(m0) = mdoc.at(mhooks, 0) else { assert false; return }
+    let .Some(selector) = mdoc.get(m0, "namespaceSelector") else { assert false; return }
+    let .Some(labels) = mdoc.get(selector, "matchLabels") else { assert false; return }
+    let .Some(only) = mdoc.get(labels, "kubernetes.io/metadata.name") else { assert false; return }
+    assert mdoc.as_str(only) == .Some("marrow-system")
+    let .Some(conditions) = mdoc.get(m0, "matchConditions") else { assert false; return }
+    let .Some(c0) = mdoc.at(conditions, 0) else { assert false; return }
+    let .Some(expression) = mdoc.get(c0, "expression") else { assert false; return }
+    assert mdoc.as_str(expression) == .Some("object == null || !has(object.metadata.deletionTimestamp)")
+    assert doc.get(w0, "namespaceSelector") is .None
+    assert doc.get(w0, "matchConditions") is .None
 
     // Validation catches invalid configs cleanly
     let bad_empty = ValidatingConfigSpec.new("empty-webhooks")

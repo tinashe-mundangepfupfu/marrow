@@ -315,6 +315,15 @@ priv fn push_webhook_path_const(mut out: str, wh: WebhookEntry, verb: str) {
     out.push("pub const ${camel_to_snake(wh.kind)}_${verb}_path: str = \"${path}\"\n\n")
 }
 
+/// Finishes the endpoint. The operator watches one namespace, so its webhooks must not affect others.
+priv fn push_webhook_scope_lines(mut out: str, ns: str) {
+    out.push("        .rule(move rule)\n")
+    out.push("        // Remove this if the operator watches every namespace.\n")
+    out.push("        .only_namespace(\"${ns}\")\n")
+    out.push("        // An object being deleted must lose its finalizer even when the webhook is down.\n")
+    out.push("        .skip_deleting()\n")
+}
+
 priv fn render_webhook_blood(slug: str, project_name: str, wh: WebhookEntry) -> str {
     let kind = wh.kind
     let snake = camel_to_snake(kind)
@@ -337,7 +346,7 @@ priv fn render_webhook_blood(slug: str, project_name: str, wh: WebhookEntry) -> 
         out.push("    let svc = marrow.core.NamespacedName.new(\"${svc_ns}\", \"${svc_name}\")\n")
         out.push("    let rule = marrow.webhook.Rule.new([\"${wh.group}\"], [\"${wh.version}\"], [\"${wh.plural}\"], [.Create, .Update])\n")
         out.push("    let ep = marrow.webhook.Endpoint.new(\"v${lower_kind}.${wh.group}\", ${snake}_validate_path, svc)\n")
-        out.push("        .rule(move rule)\n")
+        push_webhook_scope_lines(mut out, svc_ns)
         out.push("    marrow.webhook.ValidatingConfigSpec.new(\"${project_name}-validating-webhook-configuration\")\n")
         push_label_lines(mut out)
         out.push("        .webhook(move ep)\n")
@@ -362,7 +371,7 @@ priv fn render_webhook_blood(slug: str, project_name: str, wh: WebhookEntry) -> 
         out.push("    let svc = marrow.core.NamespacedName.new(\"${svc_ns}\", \"${svc_name}\")\n")
         out.push("    let rule = marrow.webhook.Rule.new([\"${wh.group}\"], [\"${wh.version}\"], [\"${wh.plural}\"], [.Create, .Update])\n")
         out.push("    let ep = marrow.webhook.Endpoint.new(\"m${lower_kind}.${wh.group}\", ${snake}_mutate_path, svc)\n")
-        out.push("        .rule(move rule)\n")
+        push_webhook_scope_lines(mut out, svc_ns)
         out.push("    marrow.webhook.MutatingConfigSpec.new(\"${project_name}-mutating-webhook-configuration\")\n")
         push_label_lines(mut out)
         out.push("        .webhook(move ep)\n")

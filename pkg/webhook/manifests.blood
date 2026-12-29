@@ -88,6 +88,10 @@ pub struct Endpoint {
     pub side_effects: SideEffects = .None,
     /// Supported `AdmissionReview` versions (defaults to `["v1"]`).
     pub admission_review_versions: Vec<str> = ["v1"],
+    /// Only objects in this namespace are sent to the webhook. `.None` means every namespace.
+    pub only_namespace: Option<str> = .None,
+    /// Objects that are being deleted are not sent to the webhook.
+    pub skip_deleting: bool = false,
 }
 
 /// Constructs an `Endpoint` targeting `service` (`marrow.core.NamespacedName`) at `path` on port
@@ -122,6 +126,20 @@ pub fn Endpoint.failure_policy(move ep: Endpoint, policy: FailurePolicy) -> Endp
 /// Sets `side_effects` on `ep`.
 pub fn Endpoint.side_effects(move ep: Endpoint, effects: SideEffects) -> Endpoint {
     ep.side_effects = effects
+    ep
+}
+
+/// Sends only objects in namespace `ns` to `ep`, so that an outage of the webhook does not block
+/// writes elsewhere. Has no effect on cluster-scoped resources.
+pub fn Endpoint.only_namespace(move ep: Endpoint, ns: str) -> Endpoint {
+    ep.only_namespace = .Some(ns.clone())
+    ep
+}
+
+/// Stops sending objects that are being deleted to `ep`, so that an outage of the webhook cannot
+/// block the removal of their finalizers. Needs Kubernetes 1.30 or newer.
+pub fn Endpoint.skip_deleting(move ep: Endpoint) -> Endpoint {
+    ep.skip_deleting = true
     ep
 }
 
@@ -261,6 +279,11 @@ priv fn validate_webhook_config(
         }
         marrow.core.validate_dns1123_label(ep.service_name) catch {
             err => fail Error.invalid_config("${prefix}.service_name", err.reason, err.hint)
+        }
+        if ep.only_namespace is .Some(ns) {
+            marrow.core.validate_dns1123_label(ns) catch {
+                err => fail Error.invalid_config("${prefix}.only_namespace", err.reason, err.hint)
+            }
         }
         if ep.service_port == 0u16 {
             fail Error.invalid_config(
@@ -437,6 +460,17 @@ priv fn emit_webhook_config_yaml(
         write_kv_str(mut out, 8, "path", ep.path)
         write_kv_u64(mut out, 8, "port", ep.service_port.to_u64())
         write_kv_str(mut out, 4, "failurePolicy", ep.failure_policy.as_str())
+        if ep.skip_deleting {
+            write_key_line(mut out, 4, "matchConditions")
+            out.push_str("      - name: not-deleting\n")
+            // `object` is null for DELETE requests.
+            write_kv_str(mut out, 8, "expression", "object == null || !has(object.metadata.deletionTimestamp)")
+        }
+        if ep.only_namespace is .Some(ns) {
+            write_key_line(mut out, 4, "namespaceSelector")
+            write_key_line(mut out, 6, "matchLabels")
+            write_kv_str(mut out, 8, "kubernetes.io/metadata.name", ns)
+        }
         write_key_line(mut out, 4, "rules")
         for j in 0..ep.rules.len() {
             let r = ep.rules[j]
