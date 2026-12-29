@@ -1,0 +1,154 @@
+namespace marrow.verify
+
+/// A right that a role grants and the operator never used during a proof.
+@derive(std.Eq, std.Show)
+pub struct UnusedRight {
+    /// API groups of the rule that grants it.
+    pub api_groups: Vec<str>,
+    /// Plural resource name, with its subresource if there is one.
+    pub resource: str,
+    /// RBAC verb that was never used.
+    pub verb: marrow.schema.Verb,
+}
+
+/// Formats `r` like `delete on jobs.batch`.
+pub fn UnusedRight.render(r: UnusedRight) -> str {
+    let labels: Vec<str> = []
+    for i in 0..r.api_groups.len() { labels.push(resource_label(r.api_groups[i], r.resource)) }
+    "${r.verb.as_str()} on ${std.text.join(labels, " or ")}"
+}
+
+priv fn render_unused(rights: Vec<UnusedRight>) -> str {
+    let out: str = ""
+    for i in 0..rights.len() { out.push("\n  warning: the role allows ${rights[i].render()}, which was never used") }
+    out
+}
+
+/// The declared role, the parts of it that were used, and the calls it refused.
+priv struct RoleGate {
+    /// Without a declared role every call is allowed.
+    enforced: bool,
+    rules: Vec<marrow.schema.PolicyRule>,
+    /// Entries `rule/resource/verb`, by index.
+    used: Vec<str>,
+    /// Rights the operator lacks whatever its reconciler does.
+    denied_at_start: Vec<str>,
+    /// Rights that were missing in the current trial.
+    denied: Vec<str>,
+}
+
+priv fn open_role_gate() -> RoleGate {
+    RoleGate { enforced: false, rules: [], used: [], denied_at_start: [], denied: [] }
+}
+
+priv fn rule_covers_resource(rule_resource: str, resource: str) -> bool {
+    if rule_resource == "*" || rule_resource == resource { return true }
+    if !rule_resource.starts_with("*/") { return false }
+    let slash: Option<u64> = try resource.find("/")
+    match slash {
+        .Some(i) => resource[i..resource.len()] == rule_resource[1..rule_resource.len()]
+        .None => false
+    }
+}
+
+/// Decides like the RBAC authorizer of Kubernetes and marks every right that allows the call. With
+/// `name` absent, rules limited by `resourceNames` count as if they named the object.
+priv fn role_allows(
+    mut gate: RoleGate,
+    group: str,
+    resource: str,
+    verb: marrow.schema.Verb,
+    name: Option<str>,
+) -> bool {
+    let allowed = false
+    for ri in 0..gate.rules.len() {
+        let rule = gate.rules[ri]
+        if !rule.api_groups.contains(group) && !rule.api_groups.contains("*") { continue }
+        if name is .Some(n) {
+            if !rule.resource_names.is_empty() && !rule.resource_names.contains(n) { continue }
+        }
+        for si in 0..rule.resources.len() {
+            if !rule_covers_resource(rule.resources[si], resource) { continue }
+            for vi in 0..rule.verbs.len() {
+                if rule.verbs[vi] != verb && rule.verbs[vi] != .All { continue }
+                allowed = true
+                let key = "${ri}/${si}/${vi}"
+                if !gate.used.contains(key) { gate.used.push(move key) }
+            }
+        }
+    }
+    allowed
+}
+
+/// Builds the gate for `rules`. The rights that the manager needs around the reconciler never show up
+/// in a proof, so they are marked as used here: informers list and watch, events are recorded, one
+/// lease is held, and `/finalizers` guards owner references with `blockOwnerDeletion`.
+priv fn new_role_gate(
+    rules: Vec<marrow.schema.PolicyRule>,
+    primary: marrow.core.Gvr,
+    child: Option<marrow.core.Gvr>,
+) -> RoleGate {
+    let gate = RoleGate { enforced: true, rules: rules.clone(), used: [], denied_at_start: [], denied: [] }
+    let informer: [marrow.schema.Verb; 2] = [.List, .Watch]
+    for i in 0..2 {
+        // Without these the operator never sees an object. A child informer is optional.
+        if !role_allows(mut gate, primary.group, primary.resource, informer[i], .Some("")) {
+            gate.denied_at_start.push("${informer[i].as_str()} on ${resource_label(primary.group, primary.resource)}")
+        }
+        if child is .Some(c) { let _ = role_allows(mut gate, c.group, c.resource, informer[i], .None) }
+    }
+    let _ = role_allows(mut gate, primary.group, "${primary.resource}/finalizers", .Update, .None)
+    let event_groups: [str; 2] = ["", "events.k8s.io"]
+    for i in 0..2 {
+        let _ = role_allows(mut gate, event_groups[i], "events", .Create, .None)
+        let _ = role_allows(mut gate, event_groups[i], "events", .Patch, .None)
+    }
+    let lease: [marrow.schema.Verb; 3] = [.Get, .Create, .Update]
+    for i in 0..3 { let _ = role_allows(mut gate, "coordination.k8s.io", "leases", lease[i], .None) }
+    gate.denied = gate.denied_at_start.clone()
+    gate
+}
+
+/// Returns the right that is missing for this call, if any, and remembers it for the current trial.
+priv fn role_refusal(
+    mut gate: RoleGate,
+    group: str,
+    resource: str,
+    verb: marrow.schema.Verb,
+    name: str,
+) -> Option<str> {
+    if !gate.enforced || role_allows(mut gate, group, resource, verb, .Some(name.clone())) { return .None }
+    let right = "${verb.as_str()} on ${resource_label(group, resource)}"
+    if role_allows(mut gate, group, resource, verb, .None) {
+        right.push(if name.is_empty() { " (resourceNames cannot allow it)" } else { " (resourceNames does not list '${name}')" })
+    }
+    if !gate.denied.contains(right) { gate.denied.push(right.clone()) }
+    .Some(move right)
+}
+
+priv fn unused_role_rights(gate: RoleGate) -> Vec<UnusedRight> {
+    let out: Vec<UnusedRight> = []
+    for ri in 0..gate.rules.len() {
+        let rule = gate.rules[ri]
+        for si in 0..rule.resources.len() {
+            for vi in 0..rule.verbs.len() {
+                if gate.used.contains("${ri}/${si}/${vi}") { continue }
+                out.push(UnusedRight {
+                    api_groups: rule.api_groups.clone(),
+                    resource: rule.resources[si].clone(),
+                    verb: rule.verbs[vi],
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Returns the name in a `metadata.name=` field selector, which RBAC treats as the requested name.
+priv fn selected_name(field_selector: str) -> str {
+    let prefix = "metadata.name="
+    if !field_selector.starts_with(prefix) || field_selector.contains(",") { return "" }
+    // `=` and `==` mean the same.
+    let start = if field_selector.starts_with("metadata.name==") { prefix.len() + 1 } else { prefix.len() }
+    field_selector[start..field_selector.len()].clone()
+}
