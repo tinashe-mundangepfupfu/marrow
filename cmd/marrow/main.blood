@@ -151,7 +151,7 @@ priv fn handle_create_api(opts: CreateApiOptions) -> u8 needs { std.sys.Fs, std.
     for i in 0..files.len() {
         write_line("  wrote ${files[i]}")
     }
-    write_line("Next: vendor the Marrow packages and run 'blood pkg lock' (see README.md), then 'marrow gen manifests' and 'marrow verify'")
+    write_line("Next: follow README.md, which lists the commands up to a running operator on kind")
     0
 }
 
@@ -174,7 +174,7 @@ priv fn handle_create_webhook(opts: CreateWebhookOptions) -> u8 needs { std.sys.
     for i in 0..files.len() {
         write_line("  wrote ${files[i]}")
     }
-    write_line("Next: run 'marrow gen manifests'")
+    write_line("Next: copy webhook_http and webhook_tls into vendor/ as README.md shows, run 'blood pkg lock', then 'marrow gen manifests'")
     0
 }
 

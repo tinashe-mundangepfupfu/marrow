@@ -1,0 +1,262 @@
+namespace marrow.cli
+
+priv const README_FILE: str = "README.md"
+priv const VENDORED: [str; 9] = ["core", "schema", "kube", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls", "ctrl_http"]
+priv const WEBHOOK_VENDORED: [str; 2] = ["webhook_http", "webhook_tls"]
+
+priv fn vendored_packages(cfg: ProjectConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..VENDORED.len {
+        out.push(VENDORED[i].clone())
+    }
+    if !cfg.webhooks.is_empty() {
+        for i in 0..WEBHOOK_VENDORED.len {
+            out.push(WEBHOOK_VENDORED[i].clone())
+        }
+    }
+    out
+}
+
+/// The grants match Marrow's own workspace.blood: `blood pkg lock` refuses the vendored HTTP
+/// packages without them.
+priv fn render_workspace_blood(cfg: ProjectConfig) -> str {
+    let members: Vec<str> = ["\"pkg/reconciler\"", "\"cmd/manager\"", "\"cmd/manifests\""]
+    if !cfg.webhooks.is_empty() {
+        members.push("\"cmd/webhook\"")
+    }
+    let vendored = vendored_packages(cfg)
+    for i in 0..vendored.len() {
+        members.push("\"vendor/${vendored[i]}\"")
+    }
+    let out: str = ""
+    out.push("Workspace {\n")
+    out.push("    members: [${std.text.join(members, ", ")}]\n")
+    out.push("    toolchain: \"${cfg.toolchain}\"\n")
+    out.push("    grants: [\n")
+    out.push("        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n")
+    out.push("        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n")
+    out.push("    ]\n")
+    out.push("}\n")
+    out
+}
+
+priv fn manager_spec(cfg: ProjectConfig, api: ApiEntry) -> ManagerSpec {
+    let slug = ident_slug(cfg.name)
+    let snake = camel_to_snake(api.kind)
+    ManagerSpec {
+        package_name: "${slug}_manager",
+        code_ns: "${slug}.manager",
+        name: cfg.name.clone(),
+        kind: api.kind.clone(),
+        kind_type: "${slug}.reconciler.${api.kind}",
+        child_type: .None,
+        reconciler: "${slug}.reconciler.${api.kind}Reconciler",
+        crd: "${slug}.reconciler.${snake}_crd()",
+        rbac: "${slug}.reconciler.${snake}_rbac(\"${cfg.name}-manager-role\")",
+        version: "${slug}.reconciler.version()",
+        api_package: "${slug}_reconciler",
+    }
+}
+
+priv fn webhook_spec(cfg: ProjectConfig, wh: WebhookEntry) -> WebhookSpec {
+    let slug = ident_slug(cfg.name)
+    let snake = camel_to_snake(wh.kind)
+    let routes: Vec<WebhookRoute> = []
+    if wh.defaulting {
+        routes.push(WebhookRoute {
+            name: "mutate",
+            handler: "${slug}.reconciler.handle_mutate_${snake}",
+            path: "${slug}.reconciler.${snake}_mutate_path",
+        })
+    }
+    if wh.validating {
+        routes.push(WebhookRoute {
+            name: "validate",
+            handler: "${slug}.reconciler.handle_validate_${snake}",
+            path: "${slug}.reconciler.${snake}_validate_path",
+        })
+    }
+    WebhookSpec {
+        package_name: "${slug}_webhook",
+        code_ns: "${slug}.webhook",
+        name: "${cfg.name}-webhook",
+        kind: wh.kind.clone(),
+        title: cfg.name.clone(),
+        routes: routes,
+        version: "${slug}.reconciler.version()",
+        api_package: "${slug}_reconciler",
+    }
+}
+
+/// Renders every file whose content follows from `marrow.json`, with paths relative to the project.
+/// The README is separate because it belongs to the user as soon as it differs.
+priv fn render_project_files(cfg: ProjectConfig) -> Vec<GeneratedFile> {
+    let slug = ident_slug(cfg.name)
+    let files: Vec<GeneratedFile> = [
+        generated_file("workspace.blood", render_workspace_blood(cfg)),
+        generated_file("Dockerfile", render_dockerfile(slug, cfg.toolchain, !cfg.webhooks.is_empty())),
+    ]
+    if cfg.apis.is_empty() {
+        files.push(generated_file("cmd/manager/package.blood", render_stub_package(slug)))
+        files.push(generated_file("cmd/manager/main.blood", render_stub_main(slug, cfg.name)))
+    } else {
+        let manager = manager_spec(cfg, cfg.apis[0])
+        files.push(generated_file("cmd/manager/package.blood", render_manager_package(manager)))
+        files.push(generated_file("cmd/manager/main.blood", render_manager_main(manager)))
+    }
+    if !cfg.webhooks.is_empty() {
+        let webhook = webhook_spec(cfg, cfg.webhooks[0])
+        files.push(generated_file("cmd/webhook/package.blood", render_webhook_package(webhook)))
+        files.push(generated_file("cmd/webhook/main.blood", render_webhook_main(webhook)))
+    }
+    files
+}
+
+/// Files that a change of `marrow.json` affects. Paths include the project directory.
+priv struct ProjectUpdates {
+    /// Missing on disk or still as generated, so replacing them loses nothing.
+    priv replace: Vec<GeneratedFile> = [],
+    /// Changed by the user since they were generated.
+    priv edited: Vec<GeneratedFile> = [],
+}
+
+/// Compares the files of `before` and `after` with the disk. A file whose generated text does not
+/// change is left alone, even if the user edited it.
+priv fn updated_project_files(dir: str, before: ProjectConfig, after: ProjectConfig) -> ProjectUpdates needs { std.sys.Fs } fails { CliError } {
+    let updates = ProjectUpdates {}
+    let old = render_project_files(before)
+    let new = render_project_files(after)
+    old.push(generated_file(README_FILE, render_readme(before)))
+    new.push(generated_file(README_FILE, render_readme(after)))
+    for i in 0..new.len() {
+        let previous: Option<str> = .None
+        for j in 0..old.len() {
+            if old[j].path == new[i].path {
+                previous = .Some(old[j].content.clone())
+            }
+        }
+        if previous == .Some(new[i].content.clone()) {
+            continue
+        }
+        let target = generated_file(join_path(dir, new[i].path), new[i].content)
+        if !path_exists(target.path)? {
+            updates.replace.push(target)
+            continue
+        }
+        let current: Option<str> = .Some(std.sys.Fs.read_text(target.path) catch {
+            std.sys.IoError { kind, .. } => fail cli_error("failed to read '${target.path}': ${kind.message()}", "check file permissions")
+            std.Malformed { .. } => fail cli_error("'${target.path}' is not valid UTF-8", "fix file encoding")
+        })
+        if current == previous {
+            updates.replace.push(target)
+        } else if current != .Some(target.content.clone()) && new[i].path != README_FILE {
+            updates.edited.push(target)
+        }
+    }
+    updates
+}
+
+priv fn push_vendor_commands(mut out: str, cfg: ProjectConfig) {
+    out.push("```sh\n")
+    out.push(": \"$${MARROW:?set it to your Marrow checkout}\"\n")
+    out.push("mkdir -p vendor\n")
+    out.push("for pkg in ${std.text.join(vendored_packages(cfg), " ")}; do\n")
+    out.push("    cp -R \"$$MARROW/pkg/$$pkg\" vendor/\n")
+    out.push("done\n")
+    out.push("cp \"$$MARROW/LICENSE\" vendor/LICENSE\n")
+    out.push("blood pkg lock\n")
+    out.push("```\n\n")
+}
+
+/// `scripts/e2e-scaffold.sh` runs the `sh` blocks of this README in order, so they have to work
+/// exactly as written, from the project directory.
+priv fn render_readme(cfg: ProjectConfig) -> str {
+    let name = cfg.name
+    let out: str = ""
+    out.push("# ${name}\n\n")
+    if cfg.apis.is_empty() {
+        out.push("A Kubernetes operator built with Marrow ${marrow.core.version()} and Blood ${cfg.toolchain}. It has no API yet, so its manager only prints an error. Create one from this directory:\n\n")
+        out.push("```sh\n")
+        out.push("marrow create api --group apps --version v1 --kind Widget\n")
+        out.push("```\n\n")
+        out.push("This file then lists every command up to a running operator on kind.\n")
+        return out
+    }
+    let api = cfg.apis[0]
+    let snake = camel_to_snake(api.kind)
+    let resource = "${api.plural}.${api.group}"
+    out.push("A Kubernetes operator for `${api.kind}` (`${api.group}/${api.version}`), built with Marrow ${marrow.core.version()} and Blood ${cfg.toolchain}.\n\n")
+    out.push("- `pkg/reconciler/${snake}_types.blood`: the fields, their schema and the permissions of the operator\n")
+    out.push("- `pkg/reconciler/${snake}_reconciler.blood`: what the operator does\n")
+    out.push("- `cmd/manager`: the program that runs in the cluster\n\n")
+
+    out.push("## Prepare\n\n")
+    out.push("You need Blood, Clang, the libcurl headers, Docker, kind, kubectl, Python 3, `marrow` on your `PATH`, and `MARROW` set to a Marrow ${marrow.core.version()} checkout. Run everything from this directory.\n\n")
+    out.push("Copy the Marrow packages and lock the dependencies. Commit `vendor/` and `package.lock`.\n\n")
+    push_vendor_commands(mut out, cfg)
+    out.push("Generate the manifests from your code, then check the project. Repeat this after every change.\n\n")
+    out.push("```sh\n")
+    out.push("marrow gen manifests\n")
+    out.push("blood check\n")
+    out.push("marrow verify\n")
+    out.push("marrow doctor\n")
+    out.push("```\n\n")
+    out.push("To add a field, add it to `${api.kind}Spec` and to `${snake}_spec_schema()` in `${snake}_types.blood`.\n\n")
+
+    out.push("## Run on kind\n\n")
+    out.push("Build the image. This compiles the operator for Linux inside Docker.\n\n")
+    out.push("```sh\n")
+    out.push("docker build -t ${name}:dev .\n")
+    out.push("```\n\n")
+    if api.scope == "Cluster" {
+        out.push("`${api.kind}` is cluster-scoped, and the deployment generator supports namespaced APIs only. Write your own Deployment, and bind `config/rbac/role.yaml` to its service account with a ClusterRoleBinding. The manager needs `--probe-addr 0.0.0.0:8081` and serves `/healthz`, `/readyz` and `/metrics` there.\n")
+        push_webhook_readme(mut out, cfg)
+        return out
+    }
+    let ns = "${name}-system"
+    let kubectl = "kubectl --context kind-${name} -n ${ns}"
+    out.push("Generate `deploy/`, with a Kustomize directory and a Helm chart that run two replicas with leader election. An existing `deploy/` is never overwritten: move it aside to generate it again.\n\n")
+    out.push("```sh\n")
+    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --leader-elect\n")
+    out.push("```\n\n")
+    out.push("Create a cluster and install the operator. The operator watches the namespace `${ns}`.\n\n")
+    out.push("```sh\n")
+    out.push("kind create cluster --name ${name} --wait 120s\n")
+    out.push("kind load docker-image ${name}:dev --name ${name}\n")
+    out.push("kubectl --context kind-${name} apply -k deploy/config\n")
+    out.push("${kubectl} rollout status deployment/${name} --timeout=180s\n")
+    out.push("```\n\n")
+    out.push("Create a `${api.kind}` and wait for the operator to report it ready.\n\n")
+    out.push("```sh\n")
+    out.push("${kubectl} apply -f - <<'EOF'\n")
+    out.push("apiVersion: ${api.group}/${api.version}\n")
+    out.push("kind: ${api.kind}\n")
+    out.push("metadata:\n")
+    out.push("  name: sample\n")
+    out.push("spec:\n")
+    out.push("  replicas: 2\n")
+    out.push("EOF\n")
+    out.push("${kubectl} wait --for=condition=Ready ${resource}/sample --timeout=60s\n")
+    out.push("```\n\n")
+    out.push("Failed reconciles appear in the log of the leader:\n\n")
+    out.push("```sh\n")
+    out.push("${kubectl} logs -l app.kubernetes.io/name=${name} --prefix --tail=50\n")
+    out.push("```\n\n")
+    out.push("Delete the object while the operator runs, because the operator removes its finalizer. Then delete the cluster.\n\n")
+    out.push("```sh\n")
+    out.push("${kubectl} delete ${resource}/sample --timeout=60s\n")
+    out.push("kind delete cluster --name ${name}\n")
+    out.push("```\n")
+    push_webhook_readme(mut out, cfg)
+    out
+}
+
+priv fn push_webhook_readme(mut out: str, cfg: ProjectConfig) {
+    if cfg.webhooks.is_empty() {
+        return
+    }
+    out.push("\n## Webhooks\n\n")
+    out.push("The image also contains `/webhook`, an HTTPS server for the handlers in `pkg/reconciler`. It builds on Linux only. ")
+    out.push("The deployment generator does not install it. Follow `docs/WEBHOOKS.md` in the Marrow checkout with the image `${cfg.name}:dev`, ")
+    out.push("name the Service `${cfg.name}-webhook-service` in the namespace `${cfg.name}-system`, and apply `config/webhook/` with your `caBundle`.\n")
+}

@@ -1,0 +1,394 @@
+namespace marrow.cli
+
+// The programs and the image that `marrow create` writes. The CronJob example is rendered from the
+// same templates, and a test compares them, so change a template and the example together.
+
+priv const AMD64_DIGEST: str = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+priv const ARM64_DIGEST: str = "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+
+priv const MANAGER_TEMPLATE: str = r#"namespace @NAMESPACE@
+
+priv const NAME: str = "@NAME@"
+
+/// The common operator flags, and which TLS client talks to the API server.
+priv struct ManagerArgs {
+    priv operator: marrow.ctrl.http.OperatorArgs,
+    priv blood_tls: bool,
+}
+
+impl cli.Command for ManagerArgs {
+    fn header() -> cli.Header { cli.Command.header<marrow.ctrl.http.OperatorArgs>() }
+
+    fn spec(mut s: cli.Spec, cmd: cli.CmdId) {
+        cli.Command.spec<marrow.ctrl.http.OperatorArgs>(mut s, cmd)
+        let _ = cli.arg(mut s, cmd, "blood_tls", .Flag, cli.Attrs {
+            role: .Flag { long: "blood-tls" },
+            help: "Development only: use Blood's own TLS, which is not audited, instead of libcurl.",
+            opts: cli.ArgOptions { conflicts: ["ffi_tls"] },
+        })
+    }
+
+    fn decode(m: cli.Matches, cmd: cli.CmdId) -> ManagerArgs fails { cli.Usage } {
+        ManagerArgs {
+            operator: cli.Command.decode<marrow.ctrl.http.OperatorArgs>(m, cmd)?,
+            blood_tls: cli.count_hits(m, cmd, "blood_tls") > 0,
+        }
+    }
+}
+
+/// Suspended objects wait for a change, so the optional periodic resync skips them.
+priv fn should_resync(obj: @KIND@) -> bool { !obj.spec.suspend }
+
+priv fn run_controller(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
+    marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
+} {
+    provide { marrow.ctrl.EventRecorder.Live(NAME), @RECONCILER@ } {
+        try marrow.ctrl.http.@RUN@(rt, should_resync)
+    }
+}
+
+priv fn run_operator(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
+    marrow.kube.Transport, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+} {
+    let metrics = rt.metrics()
+    defer marrow.ctrl.MetricsRegistry.close(move metrics)
+    let limiter = rt.limiter()
+    defer marrow.ctrl.ApiRateLimiter.close(move limiter)
+    provide { marrow.ctrl.http.StderrLog, marrow.kube.Api.Live, marrow.ctrl.ApiMetrics(metrics), marrow.ctrl.ApiRateLimit(limiter) } {
+        if rt.config().enable_cache {
+            let cache = rt.raw_cache()
+            defer marrow.ctrl.RawCache.close(move cache)
+            provide { marrow.ctrl.ApiCached(cache) } {
+                run_controller(rt)
+            }
+        } else {
+            run_controller(rt)
+        }
+    }
+}
+
+priv fn dispatch(args: ManagerArgs) -> u8 needs {
+    marrow.kube.http.FfiTlsDriver,
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    if args.operator.print_crd {
+        return marrow.ctrl.http.print_manifest(NAME, try @CRD@.to_yaml())
+    }
+    if args.operator.print_rbac {
+        return marrow.ctrl.http.print_manifest(NAME, try @RBAC@.to_yaml())
+    }
+
+    let rt = marrow.ctrl.http.OperatorRuntime.new(args.operator.config(NAME)) catch {
+        err => { std.sys.Stdio.eprintln("${NAME}: ${std.text.show(err)}"); return 1u8 }
+    }
+    defer marrow.ctrl.http.OperatorRuntime.close(move rt)
+    let cluster = rt.cluster_config()
+    // Without HTTPS there is no TLS client to choose, for example behind `kubectl proxy`.
+    let https = cluster.server_url.starts_with("https://")
+    if args.operator.ffi_tls && !https {
+        std.sys.Stdio.eprintln("${NAME}: --ffi-tls requires an HTTPS server. Check KUBECONFIG or --server.")
+        return 1u8
+    }
+    let run_res: Result<(), marrow.ctrl.Error> = if https && !args.blood_tls {
+        let config = marrow.kube.ffitls.build_ffitls_config(cluster)
+        provide { marrow.kube.http.FfiTls(config) } {
+            run_operator(rt)
+        } catch { err => .Err(marrow.ctrl.Error.from_api(marrow.kube.Error.Transport(err))) }
+    } else {
+        provide { marrow.kube.http.BloodHttp(cluster) } {
+            run_operator(rt)
+        } catch { err => .Err(marrow.ctrl.Error.from_api(marrow.kube.Error.Transport(err))) }
+    }
+    if run_res is .Err(err) { std.sys.Stdio.eprintln("${NAME}: ${std.text.show(err)}"); return 1u8 }
+    0u8
+}
+
+/// Entrypoint of the `@TITLE@` operator manager.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.kube.ffitls.LibcurlDriver } {
+        cli.run_as<ManagerArgs>("${NAME}-manager", @VERSION@) { args => dispatch(args) }
+    }
+}
+"#
+
+priv const WEBHOOK_TEMPLATE: str = r#"namespace @NAMESPACE@
+
+priv const NAME: str = "@NAME@"
+priv const SIGNAL_POLL_NS: u64 = 100_000_000u64
+
+/// Flags of the `@KIND@` admission webhook server.
+@derive(std.Eq, std.Show, cli.Command)
+@cli.Command(about: "HTTPS admission webhook server for @TITLE@")
+pub struct WebhookArgs {
+    /// PEM certificate chain, leaf first. Re-read every 10 seconds.
+    pub cert_path: str = "/tls/tls.crt",
+    /// Unencrypted PEM private key for the certificate.
+    pub key_path: str = "/tls/tls.key",
+    /// IPv4 address and TCP port to listen on.
+    pub bind_addr: str = "0.0.0.0:9443",
+}
+
+@HANDLERS@priv fn build_router() -> marrow.webhook.http.Router {
+    let router = marrow.webhook.http.Router.new()
+@ROUTES@    router
+}
+
+/// Serves until SIGTERM or SIGINT arrives on `signals` and returns the process exit status.
+priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) -> u8 needs {
+    marrow.webhook.tls.Server, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+} {
+    let config = marrow.webhook.http.ServerConfig.new(args.bind_addr)
+        .with_tls_files(args.cert_path, args.key_path)
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let finished = std.sync.Atomic.new<bool>(false)
+    let served = scope {
+        let server = fork {
+            let res = try marrow.webhook.tls.Server.serve(config, build_router(), source.token())
+            finished.store(true, std.sync.Ordering.SeqCst)
+            move res
+        }
+        while !finished.load(std.sync.Ordering.SeqCst) {
+            let signal = std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS)) catch {
+                err => {
+                    std.sys.Stdio.eprintln("${NAME}: cannot wait for signals: ${err.kind.message()}")
+                    break
+                }
+            }
+            if signal is .Some(_) { break }
+        }
+        source.cancel()
+        server.join_ok()
+    }
+    if served is .Err(err) {
+        std.sys.Stdio.eprintln("${NAME}: ${std.text.show(err)}")
+        return 1u8
+    }
+    0u8
+}
+
+/// Entrypoint of the `@KIND@` admission webhook server.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.ctrl.http.StderrLog, marrow.webhook.tls.OpenSsl } {
+        cli.run_as<WebhookArgs>(NAME, @VERSION@) { args =>
+            // Opened before the first fork, so every task thread inherits the blocked mask. As PID 1
+            // the process would otherwise ignore SIGTERM and be killed without draining.
+            let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+                err => {
+                    std.sys.Stdio.eprintln("${NAME}: cannot watch signals: ${err.kind.message()}")
+                    return 1u8
+                }
+            }
+            defer { std.sys.Signals.close(move signals) ?? () }
+            serve_until_signal(args, signals)
+        }
+    }
+}
+"#
+
+priv const DOCKERFILE_TEMPLATE: str = r#"FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS base
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 libssl3t64 && rm -rf /var/lib/apt/lists/*
+
+FROM base AS build
+RUN apt-get update && apt-get install -y --no-install-recommends clang git curl libcurl4-openssl-dev libssl-dev libc6-dev
+ARG TARGETARCH
+RUN set -eu; case "$TARGETARCH" in \
+    amd64) arch=x86_64; digest=@AMD64@ ;; \
+    arm64) arch=arm64; digest=@ARM64@ ;; \
+    *) exit 1 ;; esac; \
+    curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "https://github.com/anomalyco/blood/releases/download/v@TOOLCHAIN@/blood-@TOOLCHAIN@-linux-$arch.tar.gz" -o /tmp/blood.tar.gz; \
+    echo "$digest  /tmp/blood.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/blood.tar.gz -C /usr/local/bin
+WORKDIR /src
+COPY . .
+ENV GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0
+RUN cp package.lock /tmp/locked
+RUN blood pkg fetch
+RUN cmp /tmp/locked package.lock
+RUN blood build @SLUG@.manager.main -o /manager
+@BUILD_WEBHOOK@
+FROM base
+COPY --from=build /manager /manager
+@COPY_WEBHOOK@USER 65532:65532
+ENTRYPOINT ["/manager"]
+"#
+
+/// What differs between two managers. Every code field is a Blood expression or type.
+priv struct ManagerSpec {
+    priv package_name: str,
+    priv code_ns: str,
+    priv name: str,
+    priv kind: str,
+    priv kind_type: str,
+    priv child_type: Option<str>,
+    priv reconciler: str,
+    priv crd: str,
+    priv rbac: str,
+    priv version: str,
+    priv api_package: str,
+}
+
+/// One admission handler: the function that answers a review, and the path it is served at.
+priv struct WebhookRoute {
+    priv name: str,
+    priv handler: str,
+    priv path: str,
+}
+
+/// What differs between two webhook servers. `path`, `handler` and `version` are Blood expressions.
+priv struct WebhookSpec {
+    priv package_name: str,
+    priv code_ns: str,
+    priv name: str,
+    priv kind: str,
+    priv title: str,
+    priv routes: Vec<WebhookRoute>,
+    priv version: str,
+    priv api_package: str,
+}
+
+/// Replaces each `@KEY@` in `template` with its value.
+priv fn fill(template: str, values: Vec<(str, str)>) -> str {
+    let out = template.clone()
+    for i in 0..values.len() {
+        let (key, value) = values[i]
+        out = std.text.replace(out, "@${key}@", value)
+    }
+    out
+}
+
+priv fn render_manager_main(m: ManagerSpec) -> str {
+    let run = match m.child_type {
+        .Some(child) => "run_runtime_with_child<${m.kind_type}, ${child}>"
+        .None => "run_runtime<${m.kind_type}>"
+    }
+    fill(MANAGER_TEMPLATE, [
+        ("NAMESPACE", m.code_ns.clone()),
+        ("NAME", m.name.clone()),
+        ("KIND", m.kind_type.clone()),
+        ("TITLE", m.kind.clone()),
+        ("RECONCILER", m.reconciler.clone()),
+        ("RUN", run),
+        ("CRD", m.crd.clone()),
+        ("RBAC", m.rbac.clone()),
+        ("VERSION", m.version.clone()),
+    ])
+}
+
+priv fn render_manager_package(m: ManagerSpec) -> str {
+    let out: str = ""
+    out.push("Package {\n")
+    out.push("    name: \"${m.package_name}\"\n")
+    out.push("    entry: \"${m.code_ns}.main\"\n")
+    out.push("    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]\n")
+    out.push("    deps: [\n")
+    out.push("        Dep { name: \"marrow_core\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_schema\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_kube\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_kube_http\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("        Dep { name: \"marrow_kube_ffitls\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("        Dep { name: \"marrow_ctrl\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_ctrl_http\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }\n")
+    out.push("        Dep { name: \"${m.api_package}\", caps: [] }\n")
+    out.push("    ]\n")
+    out.push("}\n")
+    out
+}
+
+priv fn render_webhook_main(w: WebhookSpec) -> str {
+    let handlers: str = ""
+    let routes: str = ""
+    for i in 0..w.routes.len() {
+        let r = w.routes[i]
+        handlers.push("priv fn ${r.name}(review: str) -> Result<str, marrow.webhook.Error> { try ${r.handler}(review) }\n\n")
+        routes.push("    router.add_route(${r.path}, ${r.name})\n")
+    }
+    fill(WEBHOOK_TEMPLATE, [
+        ("NAMESPACE", w.code_ns.clone()),
+        ("NAME", w.name.clone()),
+        ("KIND", w.kind.clone()),
+        ("TITLE", w.title.clone()),
+        ("HANDLERS", handlers),
+        ("ROUTES", routes),
+        ("VERSION", w.version.clone()),
+    ])
+}
+
+priv fn render_webhook_package(w: WebhookSpec) -> str {
+    let out: str = ""
+    out.push("Package {\n")
+    out.push("    name: \"${w.package_name}\"\n")
+    out.push("    entry: \"${w.code_ns}.main\"\n")
+    out.push("    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]\n")
+    out.push("    deps: [\n")
+    out.push("        Dep { name: \"marrow_webhook\", caps: [] }\n")
+    out.push("        Dep { name: \"marrow_webhook_http\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("        Dep { name: \"marrow_webhook_tls\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("        Dep { name: \"marrow_ctrl_http\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }\n")
+    out.push("        Dep { name: \"${w.api_package}\", caps: [] }\n")
+    out.push("    ]\n")
+    out.push("}\n")
+    out
+}
+
+/// The manager of a project without an API has nothing to reconcile. It fails, so that nobody
+/// mistakes it for a running operator.
+priv fn render_stub_package(slug: str) -> str {
+    let out: str = ""
+    out.push("Package {\n")
+    out.push("    name: \"${slug}_manager\"\n")
+    out.push("    entry: \"${slug}.manager.main\"\n")
+    out.push("    caps: [.Stdio]\n")
+    out.push("}\n")
+    out
+}
+
+priv fn render_stub_main(slug: str, name: str) -> str {
+    let out: str = ""
+    out.push("namespace ${slug}.manager\n\n")
+    out.push("/// Placeholder until 'marrow create api' replaces it with a real manager.\n")
+    out.push("pub fn main() -> u8 {\n")
+    out.push("    provide { std.sys.SystemStdio } {\n")
+    out.push("        std.sys.Stdio.eprintln(\"${name}: this project has no API yet. Run 'marrow create api --group <group> --version v1 --kind <Kind>'.\")\n")
+    out.push("    }\n")
+    out.push("    1\n")
+    out.push("}\n")
+    out
+}
+
+/// Renders an image build that needs only the project directory. The digests are known for the
+/// default toolchain only; for another one the build stops at the checksum until they are filled in.
+priv fn render_dockerfile(slug: str, toolchain: str, webhook: bool) -> str {
+    let known = toolchain == DEFAULT_TOOLCHAIN
+    let build_webhook = if webhook { "RUN blood build ${slug}.webhook.main -o /webhook\n" } else { "" }
+    let copy_webhook = if webhook {
+        "# The admission webhook server. Run it as its own Deployment with command [\"/webhook\"].\nCOPY --from=build /webhook /webhook\n"
+    } else {
+        ""
+    }
+    fill(DOCKERFILE_TEMPLATE, [
+        ("TOOLCHAIN", toolchain.clone()),
+        ("AMD64", if known { AMD64_DIGEST } else { "SHA256_OF_THE_X86_64_ARCHIVE" }),
+        ("ARM64", if known { ARM64_DIGEST } else { "SHA256_OF_THE_ARM64_ARCHIVE" }),
+        ("SLUG", slug.clone()),
+        ("BUILD_WEBHOOK", build_webhook),
+        ("COPY_WEBHOOK", copy_webhook),
+    ])
+}
+
+priv fn render_dockerignore() -> str {
+    let out: str = ""
+    out.push("**\n")
+    out.push("!workspace.blood\n")
+    out.push("!package.lock\n")
+    out.push("!pkg/**/*.blood\n")
+    out.push("!cmd/**/*.blood\n")
+    out.push("!vendor/**/*.blood\n")
+    out.push("!vendor/*/c/*.c\n")
+    out.push("!vendor/*/c/*.h\n")
+    out
+}

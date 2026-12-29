@@ -320,14 +320,12 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(!rec_pkg.contains("toolchain:"))
 
         let dockerfile = must_read_text("/ws/Dockerfile")
-        assert_true(dockerfile.contains("distroless"))
-        assert_true(dockerfile.contains("COPY --chmod=0555 manager /manager"))
-        assert_true(!dockerfile.contains("RUN "))
-        let readme = must_read_text("/ws/README.md")
-        assert_true(readme.contains("blood pkg lock"))
-        assert_true(readme.contains("blood build demo_op.manager.main -o manager"))
+        assert_true(dockerfile.contains("RUN blood build demo_op.manager.main -o /manager\n"))
+        assert_true(!dockerfile.contains("/webhook"))
+        assert_true(must_read_text("/ws/README.md").contains("marrow create api"))
         assert_true(must_read_text("/ws/cmd/manager/package.blood").contains("caps: [.Stdio]"))
-        let vendor = ["core", "schema", "kube", "ctrl", "verify", "webhook"]
+        assert_true(must_read_text("/ws/cmd/manager/main.blood").contains("Run 'marrow create api"))
+        let vendor = ["core", "schema", "kube", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls", "ctrl_http"]
         for i in 0..vendor.len() {
             let member = "vendor/${vendor[i]}"
             assert_true(ws_blood.contains(member))
@@ -343,6 +341,14 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(c2 == 0)
         assert_true(err2.is_empty())
         assert_true(out2.contains("batch.example.io/v1 CronJob"))
+        let manager = must_read_text("/ws/cmd/manager/main.blood")
+        assert_true(manager.contains("run_runtime<demo_op.reconciler.CronJob>(rt, should_resync)"))
+        assert_true(!manager.contains("@"))
+        let readme = must_read_text("/ws/README.md")
+        assert_true(readme.contains("blood pkg lock"))
+        assert_true(readme.contains("docker build -t demo-op:dev ."))
+        assert_true(readme.contains("wait --for=condition=Ready cronjobs.batch.example.io/sample"))
+        assert_true(!readme.contains("webhook_tls"))
 
         let types_src = must_read_text("/ws/pkg/reconciler/cron_job_types.blood")
         assert_true(types_src.contains("pub struct CronJobSpec"))
@@ -370,6 +376,13 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         let wh_src = must_read_text("/ws/pkg/reconciler/cron_job_webhook.blood")
         assert_true(wh_src.contains("handle_validate_cron_job"))
         assert_true(wh_src.contains("handle_mutate_cron_job"))
+        assert_true(must_read_text("/ws/Dockerfile").contains("COPY --from=build /webhook /webhook\n"))
+        assert_true(must_read_text("/ws/README.md").contains("webhook_http webhook_tls"))
+        assert_true(must_read_text("/ws/workspace.blood").contains("\"cmd/webhook\""))
+        for member in ["webhook_http", "webhook_tls"] {
+            std.sys.Fs.make_dir_all("/ws/vendor/${member}")?
+            must_write_text("/ws/vendor/${member}/package.blood", "Package { name: \"marrow_${member}\" caps: [.Net] }")
+        }
 
         let (c4, out4, err4) = run_with_args(["gen", "manifests", "--dir", "/ws"])
         assert_true(c4 == 0)
@@ -626,6 +639,7 @@ priv fn project_files() -> Vec<str> {
         "/ws/cmd/manager/main.blood",
         "/ws/cmd/manifests/package.blood",
         "/ws/Dockerfile",
+        "/ws/.dockerignore",
         "/ws/.gitignore",
     ]
 }
@@ -696,6 +710,8 @@ test "rerunning_commands_lists_existing_files_and_changes_nothing" {
     provide { std.sys.MemFs, FakeProcessOk } {
         must_run(init_args())
         assert_refuses_overwrite(init_args(), project_files())
+        // The refused run left user edits in every project file. Start again without them.
+        must_run(with_args(init_args(), ["--force"]))
         must_run(api_args())
         assert_refuses_overwrite(api_args(), api_files())
         must_run(webhook_args())
@@ -851,5 +867,110 @@ test "verify_targets_the_reconciler_only_in_operator_projects" {
         assert_true(project == "dry-run (cwd: /ws): blood test --engine vm pkg/reconciler\n")
         let (_, explicit, _) = run_with_args(["verify", "--dir", "/ws", "--target", "vendor/core", "--dry-run"])
         assert_true(explicit == "dry-run (cwd: /ws): blood test --engine vm vendor/core\n")
+    }
+}
+
+test "create_replaces_generated_project_files_but_never_edited_ones" {
+    provide { std.sys.MemFs, FakeProcessOk } {
+        must_run(init_args())
+        let stub = must_read_text("/ws/cmd/manager/main.blood")
+        must_write_text("/ws/cmd/manager/main.blood", "// mine\n${stub}")
+        let before = must_read_text("/ws/marrow.json")
+        let (code, _, err) = run_with_args(api_args())
+        assert_true(code == 1)
+        assert_true(err.contains("/ws/cmd/manager/main.blood"))
+        assert_true(!err.contains("/ws/cmd/manager/package.blood"))
+        assert_true(must_read_text("/ws/cmd/manager/main.blood") == "// mine\n${stub}")
+        assert_true(must_read_text("/ws/marrow.json") == before)
+        assert_true(!(std.sys.Fs.exists("/ws/pkg/reconciler/cron_job_types.blood")?))
+        must_run(with_args(api_args(), ["--force"]))
+        assert_true(must_read_text("/ws/cmd/manager/main.blood").contains("run_runtime<"))
+
+        // A webhook does not change the manager, so an edited manager is no obstacle. The README
+        // belongs to the user once it differs.
+        must_write_text("/ws/cmd/manager/main.blood", "mine\n")
+        must_write_text("/ws/README.md", "mine\n")
+        must_run(with_args(webhook_args(), ["--defaulting"]))
+        assert_true(must_read_text("/ws/cmd/manager/main.blood") == "mine\n")
+        assert_true(must_read_text("/ws/README.md") == "mine\n")
+        let server = must_read_text("/ws/cmd/webhook/main.blood")
+        assert_true(server.contains("add_route(demo_op.reconciler.cron_job_mutate_path, mutate)"))
+        assert_true(!server.contains("validate"))
+
+        let dockerfile = must_read_text("/ws/Dockerfile")
+        must_run(with_args(webhook_args(), ["--validating", "--force"]))
+        assert_true(must_read_text("/ws/cmd/webhook/main.blood").contains("cron_job_validate_path, validate)"))
+        assert_true(must_read_text("/ws/Dockerfile") == dockerfile)
+    }
+}
+
+test "webhook_server_and_registration_share_the_path" {
+    let entry = WebhookEntry {
+        group: "batch.example.io", version: "v1", kind: "CronJob", plural: "cronjobs", defaulting: true, validating: true,
+    }
+    let src = render_webhook_blood("demo_op", "demo-op", entry)
+    for verb in ["mutate", "validate"] {
+        assert_true(src.split("\"/${verb}-batch-example-io-v1-cronjob\"").len() == 2)
+        assert_true(src.contains("cron_job_${verb}_path, svc)"))
+    }
+}
+
+test "dockerfile_for_another_toolchain_needs_its_checksum" {
+    let src = render_dockerfile("demo_op", "0.0.27", false)
+    assert_true(src.contains("releases/download/v0.0.27/blood-0.0.27-linux-"))
+    assert_true(src.contains("SHA256_OF_THE_X86_64_ARCHIVE"))
+    assert_true(!src.contains(AMD64_DIGEST))
+}
+
+priv fn cronjob_manager() -> ManagerSpec {
+    ManagerSpec {
+        package_name: "marrow_example_cronjob_manager",
+        code_ns: "examples.cronjob.manager",
+        name: "marrow-cronjob",
+        kind: "CronJob",
+        kind_type: "examples.cronjob.CronJob",
+        child_type: .Some("examples.cronjob.Job"),
+        reconciler: "examples.cronjob.CronJobReconciler",
+        crd: "examples.cronjob.crd_spec()",
+        rbac: "examples.cronjob.rbac_spec()",
+        version: "examples.cronjob.version()",
+        api_package: "marrow_example_cronjob",
+    }
+}
+
+priv fn cronjob_webhook() -> WebhookSpec {
+    WebhookSpec {
+        package_name: "marrow_example_cronjob_webhook",
+        code_ns: "examples.cronjob.webhook_server",
+        name: "marrow-cronjob-webhook",
+        kind: "CronJob",
+        title: "the CronJob example",
+        routes: [
+            WebhookRoute { name: "mutate", handler: "examples.cronjob.handle_defaulting", path: "\"/mutate-batch-v1-cronjob\"" },
+            WebhookRoute { name: "validate", handler: "examples.cronjob.handle_validating", path: "\"/validate-batch-v1-cronjob\"" },
+        ],
+        version: "examples.cronjob.version()",
+        api_package: "marrow_example_cronjob",
+    }
+}
+
+priv fn assert_rendered(path: str, rendered: str) needs { std.sys.Fs, std.test.Asserts } {
+    let hint = "${path} differs from its template in cmd/marrow/programs.blood; change both"
+    std.test.assert_msg(must_read_text(path) == rendered, hint)
+}
+
+// Reads the repository, because the examples are the tested reference for generated projects.
+test "examples_and_repository_files_match_the_templates" {
+    provide { std.sys.SystemFs } {
+        assert_rendered("examples/cronjob_manager/main.blood", render_manager_main(cronjob_manager()))
+        assert_rendered("examples/cronjob_manager/package.blood", render_manager_package(cronjob_manager()))
+        assert_rendered("examples/cronjob_webhook/main.blood", render_webhook_main(cronjob_webhook()))
+        assert_rendered("examples/cronjob_webhook/package.blood", render_webhook_package(cronjob_webhook()))
+
+        let generated = render_dockerfile("demo_op", DEFAULT_TOOLCHAIN, true).split("RUN blood build")[0].clone()
+        std.test.assert_msg(must_read_text("Dockerfile").starts_with(generated), "Dockerfile and DOCKERFILE_TEMPLATE differ")
+        let rendered = render_workspace_blood(project_config_new("demo-op", "example.io", DEFAULT_TOOLCHAIN))
+        let grants = rendered.split("    toolchain:")[1].clone()
+        std.test.assert_msg(must_read_text("workspace.blood").ends_with(grants), "workspace.blood and render_workspace_blood differ")
     }
 }
