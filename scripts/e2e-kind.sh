@@ -395,13 +395,13 @@ make_certificate() {
         -subj "/CN=$hook.$ns.svc" -addext "subjectAltName=DNS:$hook.$ns.svc" 2>/dev/null
 }
 base64_line() { base64 < "$1" | tr -d '\n'; }
-# Submits a CronJob without storing it. Arguments: name, schedule, namespace.
+# Submits a CronJob without storing it. Arguments: name, schedule, namespace, history limit.
 try_cronjob() {
     k --namespace "${3:-$ns}" create --dry-run=server -o json -f - 2>&1 <<YAML
 apiVersion: batch.example.io/v1
 kind: CronJob
 metadata: {name: $1}
-spec: {schedule: "$2", jobImage: " "}
+spec: {schedule: "$2", jobImage: " ", successfulJobsHistoryLimit: ${4:-3}}
 YAML
 }
 is_defaulted() { [[ "$(try_cronjob "$1" '0 0 1 1 *')" == *'"jobImage": "busybox:latest"'* ]]; }
@@ -409,6 +409,12 @@ is_rejected() {
     local answer
     if answer=$(try_cronjob bad '99 99 * * *'); then return 1; fi
     [[ "$answer" == *'vcronjob.batch.example.io'*"invalid cron expression '99 99 * * *'"* ]]
+}
+# Defaulting runs before the API server checks the CRD schema, so the webhook has to say what is wrong.
+is_out_of_bounds() {
+    local answer
+    if answer=$(try_cronjob bad '0 0 1 1 *' "$ns" 101); then return 1; fi
+    [[ "$answer" == *'"mcronjob.batch.example.io" denied the request'*'self <= 100'* ]]
 }
 webhooks_reloaded() {
     local pod
@@ -445,6 +451,7 @@ check_webhooks() {
     k rollout status "deployment/$hook" --timeout=60s
     eventually 20 is_defaulted sparse
     eventually 20 is_rejected
+    is_out_of_bounds || die "no reason for a value outside its bounds: $(try_cronjob bad '0 0 1 1 *' "$ns" 101)"
     answer=$(try_cronjob elsewhere '99 99 * * *' default) || die "a CronJob in another namespace was rejected: $answer"
 
     step 'NetworkPolicy keeps other Pods out'

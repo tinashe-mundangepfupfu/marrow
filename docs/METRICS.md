@@ -82,7 +82,7 @@ With the Prometheus Operator, the label `namespace` of the first one arrives as 
 - `controller_runtime_reconcile_panics_total` does not exist. A panic in Blood ends the process with exit status 101, so no scrape could ever see the counter rise. Watch for restarts instead.
 - `go_*` metrics do not exist, because there is no Go runtime.
 - Kubebuilder serves webhooks from the manager. In Marrow they are a program of their own, so their metrics come from other pods.
-- A webhook answers a malformed review with the HTTP status 400. controller-runtime puts the 400 into a review with the HTTP status 200. So `code="400"` is a request that Marrow refused, and no request that the API server sends.
+- A webhook answers a malformed review with the HTTP status 400. controller-runtime puts the 400 into a review with the HTTP status 200. The API server sends no malformed reviews, so `code="400"` points to another client. An object that does not fit your type is refused in a review with the HTTP status 200, so it counts as `code="200"`.
 - A request that is refused before it is complete, such as one over the size limit, is not in `controller_runtime_webhook_requests_total`.
 - The latency, size and retry metrics of the API client (`rest_client_request_duration_seconds` and others) are opt-in in controller-runtime and do not exist here.
 - Histograms have the classic buckets only. Native histograms need the protobuf format.
