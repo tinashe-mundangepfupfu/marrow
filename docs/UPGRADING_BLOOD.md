@@ -71,7 +71,7 @@ Quick leak scan (must return **0** matches on `pub` signatures):
 ```sh
 (blood map --sig 'marrow.*'; blood map --sig 'examples.cronjob.*') | grep -E '(^|[^a-zA-Z0-9_.])(yaml|http|tls|verify|metrics|otel|schedule|ratelimit|diff|watch)\.[A-Z]|std\.crypto\.|SipKey|std\.ffi\.|CurlTls' || echo "CLEAN: no leaked external types"
 ```
-Also verify capability isolation (`AC-UPG-02`): confirm all pure/reconciler packages (`pkg/core`, `pkg/schema`, `pkg/cron`, `pkg/kube`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`) still declare `caps: []` via `marrow doctor`.
+Also verify capability isolation (`AC-UPG-02`): confirm all pure/reconciler packages (`pkg/core`, `pkg/schema`, `pkg/cron`, `pkg/kube`, `pkg/k8s`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`) still declare `caps: []` via `marrow doctor`.
 
 ### 7. Run Full Test & Verification Suite
 Execute native dev, deterministic VM, and targeted release-mode tests (see [Test Tiers & Execution Modes](#test-tiers--execution-modes) below), including `@budget(max_heap_allocs: 0)` hot-path guards:
@@ -80,6 +80,7 @@ blood test
 blood test --engine vm pkg/core
 blood test --engine vm pkg/schema
 blood test --engine vm pkg/kube
+blood test --engine vm pkg/k8s
 blood test --engine vm pkg/cron
 blood test --engine vm pkg/ctrl
 blood test --engine vm pkg/verify
@@ -118,7 +119,7 @@ Blood `0.0.26` separates native binary tests from deterministic VM-fiber tests. 
 | **Deterministic VM** | `blood test --engine vm [TARGET]` | Blood VM + deterministic scheduler | Required for `std.tasks.Tasks.Deterministic`, `std.tasks.SimClock` virtual-time fiber interleavings, and `marrow.verify` exhaustive formal proofs (`pkg/cron`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`). | Supports `--seed N` and `--replay bt1_...` for 100% reproducible counterexamples. Cannot be combined with `--release` in Blood `0.0.26`. |
 | **Native Release** | `blood test --release [TARGET]` | Native `--release` (`-O2`) | Release-optimized verification of pure/native packages, hot-path codecs, and allocation budgets (`pkg/core`, `pkg/schema`, `cmd/marrow`). | By design in Blood `0.0.26`, `--release` refuses VM-fiber (`Tasks.Deterministic`/`SimClock`) tests — target native packages or run VM suites separately. |
 
-The VM gate covers all eight capability-free packages. Blood 0.0.26 needs an explicit simulated clock read in the Kubernetes service tests to select the deterministic runtime. Without it, the VM refuses the in-memory and scripted cases as host effects. Use `blood test pkg/kube` or `blood test --engine vm pkg/kube` for all 18 cases. Forcing `--engine native` refuses the 13 simulated cases. A native-only subset such as `blood test --engine native pkg/kube/types_tests.blood` remains available.
+The VM gate covers all nine capability-free packages. Blood 0.0.26 needs an explicit simulated clock read in the Kubernetes service tests to select the deterministic runtime. Without it, the VM refuses the in-memory and scripted cases as host effects. Use `blood test pkg/kube` or `blood test --engine vm pkg/kube` for all 18 cases. Forcing `--engine native` refuses the 13 simulated cases. A native-only subset such as `blood test --engine native pkg/kube/types_tests.blood` remains available.
 
 ### Using `marrow verify` Across Modes
 

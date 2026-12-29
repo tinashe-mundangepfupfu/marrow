@@ -17,13 +17,14 @@ Thank you for contributing to Marrow! Marrow is built on strict compile-time gua
    blood check
    blood lint
    blood test
-   for p in core schema kube cron ctrl verify webhook; do blood test --engine vm pkg/$p; done
+   for p in core schema kube k8s cron ctrl verify webhook; do blood test --engine vm pkg/$p; done
    blood test --engine vm examples/cronjob
    blood build marrow.cli.main -o /tmp/marrow && /tmp/marrow doctor && rm -f /tmp/marrow
    ```
 4. After a change to `config/`, the chart or a script, also run the tests for it. The kind and webhook runs need Docker.
    ```sh
    make manifests && python3 scripts/test_manifests.py
+   python3 scripts/test_k8s_types.py && python3 scripts/k8s_types.py --check   # downloads the API definition
    python3 scripts/test_verify_release.py && python3 scripts/test_release_order.py
    python3 scripts/load/run.py soak --minutes 1      # after make manager
    scripts/test-webhook-tls.sh plain                 # Linux containers
