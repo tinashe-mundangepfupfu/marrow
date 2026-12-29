@@ -96,6 +96,43 @@ class Workflow(unittest.TestCase):
         for name, block in jobs.items():
             skippable = "    needs: scope\n    if: needs.scope.outputs.code == 'true'\n" in block
             self.assertEqual(skippable, name in LONG, name)
+            if name != "scope":
+                self.assertIn("\n        arch: [amd64, arm64]\n", block, name)
+                self.assertIn("\n    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}\n", block)
+        # Nothing may leave out one combination, or let a job fail without a trace.
+        for word in ("exclude:", "include:", "continue-on-error", "qemu"):
+            self.assertNotIn(word, text)
+
+
+class Tools(unittest.TestCase):
+    def install(self, machine, tool):
+        """Run ci-tools.sh with a fake curl that writes other bytes. Returns the exit code and the URL."""
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in (("uname", f"echo {machine}"),
+                               ("curl", 'while [ "$1" != -o ]; do url=$1; shift; done; echo "$url" > "$RUNNER_TEMP/url"; echo x > "$2"')):
+                Path(folder, name).write_text(f"#!/bin/sh\n{text}\n")
+                Path(folder, name).chmod(0o755)
+            env = {"PATH": f"{folder}:{os.environ['PATH']}", "RUNNER_TEMP": folder, "GITHUB_PATH": f"{folder}/path"}
+            result = subprocess.run(["bash", ROOT / "scripts/ci-tools.sh", tool], env=env, capture_output=True)
+            url = Path(folder, "url")
+            return result.returncode, url.read_text() if url.exists() else "", Path(folder, "path").exists()
+
+    def test_each_architecture_gets_its_own_file_and_other_bytes_are_refused(self):
+        for tool in ("blood", "helm", "kind", "cosign"):
+            for machine, name in (("x86_64", r"-(amd64|x86_64)\b"), ("aarch64", r"-arm64\b")):
+                code, url, installed = self.install(machine, tool)
+                self.assertRegex(url, name)
+                self.assertNotEqual(code, 0, (tool, machine))
+                self.assertFalse(installed)
+        self.assertEqual(self.install("riscv64", "kind")[1:], ("", False))
+
+    def test_every_tool_has_two_digests_and_blood_the_same_as_in_the_image(self):
+        text = (ROOT / "scripts/ci-tools.sh").read_text()
+        pins = {tool: re.findall(r"\b[0-9a-f]{64}\b", part) for tool, part in
+                re.findall(r"^        (\w+)\)\n(.+?);;$", text, re.M | re.S)}
+        self.assertEqual(set(pins), {"blood", "helm", "kind", "cosign"})
+        self.assertEqual({len(set(digests)) for digests in pins.values()}, {2})
+        self.assertEqual(re.findall(r"digest=([0-9a-f]{64})", (ROOT / "Dockerfile").read_text()), pins["blood"])
 
 
 if __name__ == "__main__":

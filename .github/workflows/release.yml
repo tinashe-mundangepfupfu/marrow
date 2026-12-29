@@ -48,10 +48,82 @@ jobs:
               | if length == 1 then .[0] else error("Expected one merged PR") end')
           python3 scripts/verify-release.py --tag "$RELEASE_TAG" "$(jq -r .number <<< "$pr")" "$(jq -r .head.sha <<< "$pr")"
 
-  publish:
+  # Each architecture is built and tested on its own runner, never under emulation. A push by digest
+  # creates no tag, so nobody can install these images yet.
+  build-amd64:
     needs: verify
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.release.outputs.digest }}
+    steps: &build-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Start the pinned BuildKit
+        run: |
+          docker buildx create --use --bootstrap --driver docker-container \
+            --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Build the image and push it by digest
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release.sh build
+
+  build-arm64:
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.release.outputs.digest }}
+    steps: *build-steps
+
+  # These jobs run the new programs, so they get no token that can publish. The package is public.
+  test-amd64:
+    needs: build-amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      DIGEST: ${{ needs.build-amd64.outputs.digest }}
+    outputs: &test-outputs
+      tested: ${{ steps.release.outputs.tested }}
+      chart: ${{ steps.release.outputs.chart }}
+    steps: &test-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install kind and Helm (SHA-256 verified)
+        run: scripts/ci-tools.sh kind helm
+      - name: Run the kind tests with the image from the registry
+        id: release
+        run: scripts/release.sh test
+
+  test-arm64:
+    needs: build-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      DIGEST: ${{ needs.build-arm64.outputs.digest }}
+    outputs: *test-outputs
+    steps: *test-steps
+
+  # Runs only when every job above succeeded. release.sh checks that again, with the digests.
+  publish:
+    needs: [verify, build-amd64, build-arm64, test-amd64, test-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: write
       packages: write
@@ -61,29 +133,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Install pinned release tools
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          sudo apt-get update
-          sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev
-          scripts/ci-tools.sh blood helm kind cosign
-      - name: Fetch locked dependencies
-        env:
-          GIT_ALLOW_PROTOCOL: https
-          GIT_TERMINAL_PROMPT: '0'
-        run: |
-          blood pkg fetch
-          git diff --exit-code HEAD -- package.lock workspace.blood
-      - name: Validate release inputs before registry login
-        run: |
-          set -euo pipefail
-          helm lint charts/marrow-cronjob
-          make bundle IMG="ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:${RELEASE_TAG#v}"
-          git diff --exit-code HEAD -- config charts
-          docker buildx create --use --bootstrap --driver docker-container \
-            --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
-      - name: Push the image by digest, test it, then publish versions and draft a pre-release
+      - name: Install Helm and cosign (SHA-256 verified)
+        run: scripts/ci-tools.sh helm cosign
+      - name: Sign and publish the tested images as one version, and draft a pre-release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/release.sh
+          NEEDS: ${{ toJSON(needs) }}
+        run: scripts/release.sh publish

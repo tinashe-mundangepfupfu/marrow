@@ -32,11 +32,11 @@ Not ready:
 - Tested up to 5,000 CronJobs with 10,000 Jobs, against a fake API server. The longest soak test ran 15 minutes, so slow leaks and behavior over days are unknown.
 - An operator with several controllers has run against the in-memory and the fake API server only, not yet on a cluster.
 - A proof covers one reconciler at a time, not how several work together.
-- Release images are Linux AMD64 only.
+- Release images up to v0.4.1 are for Linux AMD64 only. From v0.5.0 on they are for AMD64 and ARM64.
 
 ## Install the CronJob operator
 
-[Marrow v0.4.1](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.1) runs on **Linux AMD64** nodes. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
+[Marrow v0.4.1](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.1) runs on **Linux AMD64** nodes. From v0.5.0 on, one image name covers **AMD64 and ARM64**, also in a cluster with both, without a node selector. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 before v0.5.0, [build locally with kind](#deploy-to-kind).
 
 Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
 

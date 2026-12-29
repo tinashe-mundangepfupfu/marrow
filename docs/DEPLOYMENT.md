@@ -82,15 +82,19 @@ Admission webhooks are optional and off by default. They run as a separate Deplo
 - Run `make install CONTEXT=kind-marrow-dev` for just the CRD. Run `make run CONTEXT=kind-marrow-dev NAMESPACE=default` for a host process using your credentials. Use a supported kubeconfig and stop any other manager watching that namespace.
 - Edit the Blood schema and permissions in [types.blood](../examples/cronjob/types.blood), or the pod in [config/base](../config/base). Run `make manifests` and review the diff including the generated Helm templates. Use `scripts/manifests.sh --check` with an up-to-date bin/manager to detect drift.
 - Preview with `kubectl kustomize config/default` or `kubectl kustomize config/local`. The latter uses the local dev image. The installer targets marrow-system. Helm watches the release namespace.
-- For a registry you control, set `IMG` to an explicit repository and new tag. Run `make docker-build`, then `make docker-push` after authenticating. Local builds target the Docker host architecture.
+- For a registry you control, set `IMG` to an explicit repository and new tag. Run `make docker-build`, then `make docker-push` after authenticating. Local builds target the Docker host architecture. [Images for both architectures](SCAFFOLD_DEPLOYMENT.md#images-for-amd64-and-arm64) need another command.
 - Run `make bundle IMG="$IMG"` to generate dist/install.yaml and `make helm` for the chart archive. The bundle accepts a tag or digest. Pass your image separately through [Helm values](../charts/marrow-cronjob/README.md#values). Consumers can apply the reviewed bundle with `kubectl --context "$CONTEXT" apply -f dist/install.yaml` without Blood.
 - [Scaffold your own project](SCAFFOLD_DEPLOYMENT.md) after wiring its controller.
 
 ## Release and GitOps
 
-The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main, signed by GitHub, and passing CI. The tag itself may be unsigned. Follow the [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. The CI job needs package write permission, a signing OIDC token and release write permission only for publication.
+The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main, signed by GitHub, and passing CI. The tag itself may be unsigned. Follow the [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. Only the last job, which publishes, has the signing token and may write releases. The jobs that build may write packages, and the jobs that test may only read the repository.
 
-The workflow pushes a Linux AMD64 image with provenance and SBOM by digest only, signs it, pulls it back and runs all kind scenarios with it. Only when they pass does it tag the image version, push and sign the OCI Helm chart and stage a draft marked as a pre-release. When the tests fail, the registry holds an untagged image and no new version. A failed run can be repeated from the Actions page as long as main has not moved and no draft exists. Delete an unpublished draft before you repeat it. ARM64 is only for local builds. Before announcing it, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
+The workflow builds one image for Linux AMD64 and one for ARM64, each on a runner of that architecture, and pushes them with provenance and SBOM by digest only. On both architectures it then pulls that digest and runs all kind scenarios with it. Only when both pass does it join the two images in one index, sign the index and each image, tag the version, push and sign the OCI Helm chart and stage a draft marked as a pre-release. When a test fails on one architecture, the registry holds untagged images and no new version. [Every step and what it protects](../CONTRIBUTING.md#the-release-chain)
+
+A failed run can be repeated from the Actions page as long as main has not moved and no draft exists. **Re-run failed jobs** continues with the images that already passed. **Re-run all jobs** builds and tests new ones. Delete an unpublished draft before you repeat a run.
+
+The version names the index, and each node pulls the image of its own architecture. The chart, `install.yaml` and `webhook.yaml` therefore need no node selector in a cluster with AMD64 and ARM64 nodes. Before announcing a release, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
@@ -99,6 +103,15 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 sha256sum -c SHA256SUMS
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
   --version 0.4.1 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
+```
+
+From v0.5.0 on, check the image with its version or with the digest from `oci-digests.txt`. Its first line is the index, then come the AMD64 image, the ARM64 image and the chart. The signature of the index also covers the SBOM and provenance of both images, because the index names them by digest.
+
+```sh
+IMAGE=ghcr.io/tinashe-mundangepfupfu/marrow-cronjob
+cosign verify "$IMAGE:0.5.0" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.5.0
+docker buildx imagetools inspect "$IMAGE:0.5.0"   # lists linux/amd64, linux/arm64 and an attestation for each
 ```
 
 Choose one deployment owner. [Flux](../config/gitops/flux.yaml) uses an OCIRepository and HelmRelease. [Argo CD](../config/gitops/argocd.yaml) requires the GHCR chart repository configured for Helm OCI, an existing CRD installed separately with `make install`, and a manual sync. Both examples pin the chart version. Review CRD changes separately on upgrade.

@@ -29,6 +29,30 @@ Two extras:
 - **Roles for people.** Each API gets the Roles `<name>-<plural>-admin`, `-editor` and `-viewer` in the operator's namespace. Nobody has them until you bind them, for example with `kubectl -n widget-op-system create rolebinding alice --role=widget-op-widgets-viewer --user=alice`.
 - **ServiceMonitor** for the metrics, if you run the Prometheus operator: `--service-monitor` for Kustomize, `serviceMonitor.enabled=true` for Helm. If your Prometheus selects monitors by label, add that label. The metrics are plain HTTP without authentication.
 
+## Images for AMD64 and ARM64
+
+The generated Dockerfile builds on both architectures. `docker build` makes an image for the machine it runs on, and `kind load` needs exactly that. For a registry, one command builds both and pushes them under one name, so nodes of either kind need no node selector:
+
+```sh
+docker buildx create --name multi --driver docker-container --use
+docker buildx build --platform linux/amd64,linux/arm64 --tag registry.acme.test/widget:0.1.0 --push .
+```
+
+The part for the other architecture runs under emulation (QEMU). Docker Desktop includes it, on Linux you install it first. The Blood compiler then runs many times slower, and a test under emulation says little about a real machine: Marrow's own images are not made this way.
+
+With a machine of each kind you avoid emulation. Build and test on each, then join the two:
+
+```sh
+docker build --tag registry.acme.test/widget:0.1.0-amd64 . && docker push registry.acme.test/widget:0.1.0-amd64   # AMD64
+docker build --tag registry.acme.test/widget:0.1.0-arm64 . && docker push registry.acme.test/widget:0.1.0-arm64   # ARM64
+docker buildx imagetools create --tag registry.acme.test/widget:0.1.0 \
+  registry.acme.test/widget:0.1.0-amd64 registry.acme.test/widget:0.1.0-arm64
+```
+
+On GitHub, `ubuntu-24.04-arm` is a native ARM64 runner, free for public repositories. Cross-compilation, one machine compiling for the other without emulation, is not set up: `blood build --target` exists, but the C code also needs libcurl and OpenSSL for the target, which the Dockerfile does not install.
+
+## Install
+
 After reviewing the manifests and pushing your image, choose **one** installation path and set `CONTEXT` to an explicit Kubernetes context.
 
 ```sh
