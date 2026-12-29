@@ -1,0 +1,22 @@
+namespace marrow.k8s
+
+/// Selects the objects that carry all of `labels`. An empty map selects everything.
+pub fn LabelSelector.matching(labels: marrow.core.StringMap) -> LabelSelector {
+    LabelSelector { match_labels: .Some(labels.clone()) }
+}
+
+/// Shows which keys a Secret has but never their values, so that logging one does not leak them.
+impl std.Show for Secret {
+    fn show(x: Secret, mut s: str) {
+        s.push("Secret(${x.metadata.ns}/${x.metadata.name}")
+        if x.data is .Some(entries) { show_hidden(entries, mut s) }
+        if x.string_data is .Some(entries) { show_hidden(entries, mut s) }
+        s.push(")")
+    }
+}
+
+priv fn show_hidden(entries: marrow.core.StringMap, mut s: str) {
+    for key in entries.sorted_keys() {
+        s.push(", $key: <hidden>")
+    }
+}
