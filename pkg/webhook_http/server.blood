@@ -461,6 +461,12 @@ priv fn validate_server_config(cfg: ServerConfig) fails { marrow.webhook.Error }
     }
 }
 
+/// Whether a Content-Type names JSON. Parameters such as `charset` are allowed.
+priv fn is_json(content_type: str) -> bool {
+    let end = content_type.find(";") catch { std.NotFound {} => content_type.len() }
+    content_type[0..end].trim().eq_ignore_ascii_case(JSON_CONTENT_TYPE)
+}
+
 /// Private `http.App` layer bridging `Router` onto `pkg/http` without leaking any `http.*` types
 /// into `marrow.webhook.http`'s public API (`AC-UPG-01`).
 priv layer WebhookApp(router: Router): http.App {
@@ -481,6 +487,10 @@ priv layer WebhookApp(router: Router): http.App {
             return http.Response.text(405u16, "method not allowed\n")
                 .with_content_type(TEXT_CONTENT_TYPE)
                 .with_header("Allow", allow)
+        }
+        if !is_json(req.header("Content-Type") ?? "") {
+            return http.Response.text(400u16, encode_error_json("Content-Type must be application/json"))
+                .with_content_type(JSON_CONTENT_TYPE)
         }
         let method_str = method_to_str(req.method())
         let path_res = try std.text.from_utf8_slice(req.path())

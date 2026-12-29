@@ -21,7 +21,7 @@ priv fn exchange(port: u16, raw: str) -> str needs { std.sys.Net } fails { std.s
 
 priv fn post(body_bytes: u64) -> str {
     let body = "x".repeat(body_bytes)
-    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body_bytes}\r\n\r\n${body}"
+    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body_bytes}\r\n\r\n${body}"
 }
 
 test "serve_webhooks refuses a configured certificate instead of serving it as plain HTTP" {

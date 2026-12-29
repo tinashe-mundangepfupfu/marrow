@@ -326,6 +326,11 @@ def admission():
         with connect(server) as sock:
             sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
             assert read_response(sock)[0] == 404
+        body = review("type")
+        for name, status in (("application/json; charset=utf-8", 200), ("text/plain", 400)):
+            with connect(server) as sock:
+                sock.sendall(request_bytes(body).replace(b"application/json", name.encode(), 1))
+                assert read_response(sock)[0] == status, name
         status, body = post(server, review("bad", schedule="not a schedule"))
         denied = json.loads(body)["response"]
         assert status == 200 and denied["allowed"] is False and denied["uid"] == "bad", denied
@@ -409,14 +414,16 @@ def bodies():
         assert status == 413, status
         with open(path("big"), "wb") as f:
             f.write(review("curl", padding=17_000_000))
-        done = sh("curl", "-s", "--cacert", path("a.crt"), "--data-binary", "@" + path("big"), "-o", "/dev/null",
+        done = sh("curl", "-s", "--cacert", path("a.crt"), "-H", "Content-Type: application/json",
+                  "--data-binary", "@" + path("big"), "-o", "/dev/null",
                   "-w", "%{http_code}", f"https://localhost:{server.port}{VALIDATE}", "--resolve",
                   f"localhost:{server.port}:{HOST}")
         assert done.stdout == "413", done.stdout
         # curl waits for "100 Continue" before it sends a body of this size.
         with open(path("big"), "wb") as f:
             f.write(review("curl", padding=12_000_000))
-        done = sh("curl", "-sv", "--cacert", path("a.crt"), "--data-binary", "@" + path("big"), "-o", "/dev/null",
+        done = sh("curl", "-sv", "--cacert", path("a.crt"), "-H", "Content-Type: application/json",
+                  "--data-binary", "@" + path("big"), "-o", "/dev/null",
                   "-H", "Expect: 100-continue", "--expect100-timeout", "20", "-m", "10", "-w", "%{http_code}",
                   f"https://localhost:{server.port}{VALIDATE}", "--resolve", f"localhost:{server.port}:{HOST}")
         assert done.stdout == "200" and "100 Continue" in done.stderr, done.stderr
@@ -429,7 +436,8 @@ def clients_that_reuse_connections():
         for size in (0, 20_000, 40_000, 70_000, 300_000, 2_000_000):
             client = http.client.HTTPSConnection(HOST, server.port, context=client_context(), timeout=10)
             for i in range(20):
-                client.request("POST", VALIDATE, review(f"reuse-{i}", padding=size))
+                client.request("POST", VALIDATE, review(f"reuse-{i}", padding=size),
+                               {"Content-Type": "application/json"})
                 response = client.getresponse()
                 body = response.read()
                 assert response.status == 200 and json.loads(body)["response"]["uid"] == f"reuse-{i}"

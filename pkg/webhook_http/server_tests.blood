@@ -296,6 +296,31 @@ test "AC-506 DX-503 socketless http.Call.Loopback end-to-end /validate, /mutate,
     }
 }
 
+/// Whether a POST with this Content-Type is refused for it. An empty review is malformed, so an
+/// accepted type gets a 400 as well, from the handler.
+priv fn refused_for_type(content_type: Option<str>) -> bool needs { http.Call } fails { http.InvalidHeader, http.ClientError } {
+    let request = http.ClientRequest.post("http://127.0.0.1:9443/validate")
+        .with_bytes_body(std.slice.to_vec(std.bytes.of_str("{}")))
+    if content_type is .Some(value) {
+        request = request.with_header("Content-Type", value)?
+    }
+    let response = http.Call.execute(request)?
+    assert response.status == 400u16
+    (std.text.from_utf8(response.body) ?? "").contains("Content-Type")
+}
+
+test "only application/json reviews reach a handler" {
+    provide { WebhookApp(build_test_router()), http.Call.Loopback } {
+        for accepted in ["application/json", "application/json; charset=utf-8", "Application/JSON ;charset=utf-8"] {
+            assert !refused_for_type(.Some(accepted.clone()))?
+        }
+        for refused in ["text/plain", "application/x-www-form-urlencoded", "application/json-patch+json", "text/plain; a=application/json"] {
+            assert refused_for_type(.Some(refused.clone()))?
+        }
+        assert refused_for_type(.None)?
+    }
+}
+
 test "ServerConfig defaults and validation" {
     let cfg = ServerConfig.default()
     assert cfg.bind_addr == "0.0.0.0:9443"
