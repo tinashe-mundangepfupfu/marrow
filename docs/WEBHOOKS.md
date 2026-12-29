@@ -37,7 +37,7 @@ What you get:
 You choose the source of the certificate, and the script stops without a choice:
 
 - `--webhook-certs secret`: you create the Secret `<name>-webhook-tls`, valid for `<name>-webhook.<namespace>.svc`, and renew it yourself.
-- `--webhook-certs cert-manager`: cert-manager must be in the cluster. The manifests contain a CA of its own that lasts ten years and a serving certificate from it, which cert-manager renews. To use your own issuer, change the `issuerRef` in `webhook-certificate.yaml`. It has to put `ca.crt` into the Secret, which ACME issuers do not.
+- `--webhook-certs cert-manager`: cert-manager must be in the cluster. The manifests contain a CA of its own that lasts ten years and a serving certificate from it, which cert-manager renews. To use your own issuer, change the `issuerRef` in `webhook-certificate.yaml`. It has to put `ca.crt` into the Secret, which ACME issuers do not. Tested with cert-manager 1.22 on Kubernetes 1.37.
 
 Either way you register with the CA certificate at hand. A webhook without one fails every request.
 
@@ -98,6 +98,7 @@ While a registered webhook with `failurePolicy: Fail` does not answer, creating 
 - If you delete the namespace without the registration, the registration stays, and a new installation in the same namespace is blocked. Delete it by name: `<name>-validating-webhook-configuration` and `<name>-mutating-webhook-configuration`.
 - Do not apply `config/webhook/` of your project as it is. Those files come from `marrow gen manifests`, have no CA and are only the input for the script.
 - After a change to a webhook in your code, generate `deploy/` again and copy `ca.crt` over.
+- cert-manager renews the serving certificate about every 60 days, and the CA after almost seven years. It adds a new CA to the registered webhooks itself, and the chart keeps what it added. Copy `ca.crt` or `webhook.caBundle` again when the CA has changed. Before cert-manager 1.19 the new CA replaces the old one at once, so writes fail until every replica has the new certificate, which takes a minute or two.
 - cert-manager keeps its Secrets `<name>-webhook-tls` and `<name>-webhook-ca` after an uninstall. Delete them if you do not install again.
 
 The script supports namespaced APIs only. For a cluster-scoped API, copy the Deployment, Service, disruption budget and NetworkPolicy from [config/webhook](../config/webhook), replace the image, and replace `marrow-cronjob` with your project name. Apply them, wait for the rollout, and only then apply the two files in `config/webhook/` of your project, with your CA as `caBundle` in every `clientConfig`.
