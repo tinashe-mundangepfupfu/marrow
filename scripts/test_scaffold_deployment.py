@@ -6,7 +6,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VENDORED = ("core", "schema", "kube", "ctrl", "verify", "webhook")
+VENDORED = ("core", "schema", "kube", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls",
+            "ctrl_http")
+WEBHOOK_VENDORED = ("webhook_http", "webhook_tls")
 
 
 def run(*cmd, cwd=None):
@@ -33,6 +35,12 @@ def snapshot(project):
             if path.is_file() and ".blood" not in path.relative_to(project).parts[:1]}
 
 
+def vendor(project, packages):
+    for package in packages:
+        shutil.copytree(ROOT / "pkg" / package, project / "vendor" / package)
+    run("blood", "pkg", "lock", cwd=project)
+
+
 def new_project(cli, project):
     """The order users follow: init, create, vendor, lock. Only then can manifests be generated."""
     project.mkdir()
@@ -43,11 +51,31 @@ def new_project(cli, project):
     run(*api)
     assert "blood pkg lock" in fails(cli, "gen", "manifests", "--dir", project)
     assert not (project / "config").exists()
-    for package in VENDORED:
-        shutil.copytree(ROOT / "pkg" / package, project / "vendor" / package)
+    vendor(project, VENDORED)
     shutil.copyfile(ROOT / "LICENSE", project / "vendor/LICENSE")
-    run("blood", "pkg", "lock", cwd=project)
     return init, api
+
+
+def check_manager(project):
+    """The generated manager is a real one: it parses the operator flags and looks for a cluster."""
+    run("blood", "build", "widget_op.manager.main", "-o", "manager", cwd=project)
+    manager = project / "manager"
+    assert "name: widgets.apps.acme.test" in run(manager, "--print-crd")
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(project), "KUBECONFIG": str(project / "missing")}
+    result = subprocess.run([manager], capture_output=True, text=True, env=env, timeout=30)
+    assert result.returncode == 1 and "invalid config field 'cluster'" in result.stderr, result
+    assert "requires an HTTPS server" in fails(manager, "--ffi-tls", "--server", "http://127.0.0.1:1")
+    assert "cannot be used with" in fails(manager, "--ffi-tls", "--blood-tls")
+    manager.unlink()
+
+
+def check_stub_manager(cli, project):
+    """Without an API the manager must fail instead of pretending to run."""
+    project.mkdir()
+    run(cli, "init", "--domain", "acme.test", "--name", "empty-op", "--dir", project)
+    vendor(project, VENDORED)
+    run("blood", "build", "empty_op.manager.main", "-o", "manager", cwd=project)
+    assert "marrow create api" in fails(project / "manager")
 
 
 def check_manifests_follow_code(cli, project, init, api):
@@ -62,7 +90,6 @@ def check_manifests_follow_code(cli, project, init, api):
 
     replace(types, "    pub replicas: u32 = 1,\n",
             '    pub replicas: u32 = 1,\n    /// Image to run.\n    pub image: str = "",\n')
-    replace(types, "@derive(std.Eq, std.Show, std.Json, Copy)\n", "@derive(std.Eq, std.Show, std.Json)\n")
     replace(types, ".max(1000)", ".max(7)")
     replace(types, '        .opt("suspend"',
             '        .opt("image", marrow.schema.Schema.string())\n        .opt("suspend"')
@@ -104,6 +131,7 @@ def check_webhooks(cli, project):
     run(*webhook, "--defaulting")
     assert "widget_webhook.blood" in fails(*webhook, "--validating")
     run(*webhook, "--validating", "--force")
+    vendor(project, WEBHOOK_VENDORED)
     run(cli, "gen", "manifests", "--dir", project)
     for mode in ("validating", "mutating"):
         text = (project / f"config/webhook/{mode}.yaml").read_text()
@@ -113,6 +141,9 @@ def check_webhooks(cli, project):
     assert "validating.yaml" in fails(cli, "gen", "manifests", "--dir", project, "--check")
     run(cli, "gen", "manifests", "--dir", project)
     assert "/changed-" in (project / "config/webhook/validating.yaml").read_text()
+    shutil.rmtree(project / "deploy")
+    assert "docs/WEBHOOKS.md" in run(sys.executable, ROOT / "scripts/scaffold-deployment.py", "--dir",
+                                     project, "--image", "widget:dev", "--cli", cli)
 
 
 def check_project_tools(cli, project):
@@ -120,6 +151,15 @@ def check_project_tools(cli, project):
     run("blood", "lint", cwd=project)
     assert "verify: PASS" in run(cli, "verify", "--dir", project)
     assert "Summary: OK" in run(cli, "doctor", "--dir", project)
+
+
+def render_deployment(project):
+    """Return the Kustomize and the Helm output of deploy/."""
+    deploy = project / "deploy"
+    run("helm", "lint", deploy / "chart")
+    return [run("kubectl", "kustomize", deploy / "config"),
+            run("helm", "template", "widget", deploy / "chart", "--include-crds",
+                "--namespace", "widget-op-system")]
 
 
 def check_deployment(cli, project):
@@ -139,12 +179,7 @@ def check_deployment(cli, project):
     replace(types, ".scope(.Cluster)", ".scope(.Namespaced)")
     run(cli, "gen", "manifests", "--dir", project)
     run(*cmd)
-    deploy = project / "deploy"
-    run("helm", "lint", deploy / "chart")
-    resources = [run("kubectl", "kustomize", deploy / "config"),
-                 run("helm", "template", "widget", deploy / "chart", "--include-crds",
-                     "--namespace", "widget-op-system")]
-    for rendered in resources:
+    for rendered in render_deployment(project):
         for required in ("widgets.apps.acme.test", "widgets/status", "kind: RoleBinding",
                          "kind: Role\n", "widget-op-system", "- events", "- leases",
                          "maximum: 7\n", image):
@@ -152,7 +187,25 @@ def check_deployment(cli, project):
         for forbidden in ("marrow-cronjob", "batch.example.io", "kind: ClusterRole",
                           "- jobs", "marrow-system", "tinashe-mundangepfupfu"):
             assert forbidden not in rendered, forbidden
+        for document in base_kinds():
+            assert f"kind: {document}\n" in rendered, document
     assert "already exists" in fails(*cmd)
+
+    shutil.rmtree(project / "deploy")
+    run(*cmd, "--leader-elect")
+    for rendered in render_deployment(project):
+        assert rendered.count("- --leader-elect\n") == 1
+        for required in ("  replicas: 2\n", "maxUnavailable: 0", "maxSurge: 1"):
+            assert required in rendered, required
+        assert "Recreate" not in rendered
+
+
+def base_kinds():
+    """Every kind in config/base has to reach scaffolded projects."""
+    for path in (ROOT / "config/base").glob("*.yaml"):
+        kind = next(line for line in path.read_text().splitlines() if line.startswith("kind: "))
+        if kind != "kind: Kustomization":
+            yield kind.removeprefix("kind: ")
 
 
 def check_scaffold(cli):
@@ -160,12 +213,13 @@ def check_scaffold(cli):
         project = Path(tmp).resolve() / "demo"
         init, api = new_project(cli, project)
         check_manifests_follow_code(cli, project, init, api)
+        check_manager(project)
         check_project_tools(cli, project)
         check_deployment(cli, project)
-        # Last, because the deployment scaffold does not support webhooks.
         check_webhooks(cli, project)
         check_project_tools(cli, project)
-    print("Fresh project manifests, verify, doctor, Kustomize and Helm scaffold passed")
+        check_stub_manager(cli, Path(tmp).resolve() / "empty")
+    print("Fresh project manager, manifests, verify, doctor, Kustomize and Helm scaffold passed")
 
 
 if __name__ == "__main__":
