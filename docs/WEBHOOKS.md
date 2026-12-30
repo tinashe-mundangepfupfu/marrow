@@ -144,7 +144,7 @@ The metrics contain the paths of your webhooks and no data from reviews. They ar
 | Whole request until the answer starts, whole answer | 30 s each |
 | Request body | 16 MiB (`ServerConfig.with_max_body_bytes`). Larger ones get 413 |
 | Buffered requests | 64 MiB for all connections (`ServerConfig.with_max_buffered_bytes`), plus 32 KiB for each |
-| One object | 150,000 JSON values, 10,000 members per object, 64 levels. Beyond that the object is refused, and the user sees why |
+| One object | 150,000 JSON values, 10,000 members per object, 64 levels. Beyond that the object is refused, and the user sees why. From about 125 levels the review gets 400 instead, without a reason for the user |
 | Answer | 100 violations, an 8 MiB patch |
 | Shutdown | stops accepting, then up to 5 s for requests in flight |
 
@@ -157,7 +157,9 @@ The metrics contain the paths of your webhooks and no data from reviews. They ar
 - The PEM private key is wiped after loading. OpenSSL keeps the parsed key in memory while it serves.
 - TLS ends inside the process, which relays to its own HTTP listener on `127.0.0.1`. Do not use `hostNetwork`, because every process on the node could then reach that listener. Containers in the same pod can reach it too.
 - Defaulting allows a DELETE without calling your function, because the review has no object. To guard deletion, use `handle_validate` and register DELETE.
-- An object that does not fit your type, such as a number above its limit, is refused, and the user sees why. With `handle_validate`, so is every change to a stored object that does not fit. Use `handle_validate_raw` or `handle_validate_with_schema` if users must be able to repair one.
+- An object that does not fit your type, such as a number above its limit, is refused, and the user sees why. With `handle_validate`, so is every change to a stored object that does not fit. Use `handle_validate_raw` or `handle_validate_with_schema` if users must be able to repair one. No handler allows a change to a stored object over the size and nesting limits.
+- If you register DELETE, a stored object that `handle_validate` cannot decode, or that is over the limits, cannot be deleted while the webhook is registered. That also holds up deleting its namespace. The generated webhooks do not register DELETE.
+- `failurePolicy: Ignore` is no protection: whatever makes the call fail lets the object pass, such as more than about 125 levels of nesting. Keep the default, `Fail`, for rules that must hold.
 - Defaulting leaves fields alone that your type does not declare. List items are matched by position, so do not reorder or remove items that can carry such fields.
 - In a two-minute attack from one address with 1,200 clients that never finished their requests, all small reviews from another address were answered. When both shared one address, 95% were. 1,200 clients spread over six addresses did not block reviews or health checks either. Larger attacks are untested.
 - The server does not authenticate its callers. Set `webhook.allowFrom` to limit who can connect.
