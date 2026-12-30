@@ -204,8 +204,18 @@ def growth_problems(samples):
     return problems
 
 
+def soak_sample_secs(minutes, sample_secs):
+    """A one-minute run at the default interval leaves one sample in each quarter.
+    One extra open file then fails a steady process. Keep three samples in each quarter."""
+    span = minutes * 60
+    if span / sample_secs < 12:
+        return span / 12
+    return sample_secs
+
+
 def soak(args, cluster, start_manager, directory):
-    if args.minutes * 60 < 4 * args.sample_secs:
+    sample_secs = soak_sample_secs(args.minutes, args.sample_secs)
+    if args.minutes * 60 < 4 * sample_secs:
         raise Failed("the run is too short: growth needs at least 4 samples")
     churn = Churn(cluster, args.objects, args.jobs_per_object)
     manager = start_manager()
@@ -218,7 +228,7 @@ def soak(args, cluster, start_manager, directory):
         end = started + args.minutes * 60
         next_step = started
         next_fault = started + args.fault_secs
-        next_sample = started + args.sample_secs
+        next_sample = started + sample_secs
         print("   time  RSS MB  descriptors  threads  CPU s  reconciles  fault", flush=True)
         last_fault = "-"
         while next_sample <= end + 0.001:
@@ -255,7 +265,7 @@ def soak(args, cluster, start_manager, directory):
                     clock - started, sample["rss"], sample["fds"], sample["threads"], sample["cpu"],
                     metrics["controller_runtime_reconcile_total"], last_fault), flush=True)
                 last_fault = "-"
-                next_sample += args.sample_secs
+                next_sample += sample_secs
             time.sleep(max(0.0, min(next_step, next_fault, next_sample) - time.monotonic()))
         # Every change made under faults must still have been reconciled.
         wait_converged(cluster, manager, 60)

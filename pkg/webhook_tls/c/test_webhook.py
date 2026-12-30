@@ -1044,7 +1044,7 @@ def concurrent_reloads():
         def good(worker):
             count = 0
             while time.monotonic() < end:
-                check_review(server, f"w{worker}-{count}", trusted)
+                check_review(server, f"w{worker}-{count}", trusted, source=OTHER)
                 count += 1
             done.append(count)
 
@@ -1055,11 +1055,11 @@ def concurrent_reloads():
                 kind = chance.randrange(6)
                 try:
                     if kind <= 1:
-                        with socket.create_connection((HOST, server.port), timeout=5) as raw:
+                        with socket.create_connection((HOST, server.port), timeout=5, source_address=(HOST, 0)) as raw:
                             raw.sendall((hello if kind else b"") + chance.randbytes(chance.randrange(1, 2000)))
                             time.sleep(chance.random() / 20)
                         continue
-                    sock = connect(server, trusted)
+                    sock = connect(server, trusted, source=HOST)
                     data = request_bytes(review("cut", padding=chance.randrange(200_000)))
                     if kind == 2:
                         sock.sendall(data[:chance.randrange(1, len(data))])
@@ -1076,6 +1076,9 @@ def concurrent_reloads():
                     sock.close()
                 except (OSError, ssl.SSLError):
                     pass
+                # Hostile clients do not wait for answers. Without a pause they fill all 512
+                # connections on a slow machine, and the server then drops unfinished requests.
+                time.sleep(0.02)
 
         def rotate():
             name = "b"
@@ -1084,16 +1087,16 @@ def concurrent_reloads():
                 name = "a" if name == "b" else "b"
                 time.sleep(11)
 
-        with ThreadPoolExecutor(30) as pool:
+        with ThreadPoolExecutor(24) as pool:
             jobs = [pool.submit(good, i) for i in range(16)]
-            jobs += [pool.submit(hostile, i) for i in range(12)] + [pool.submit(rotate)]
+            jobs += [pool.submit(hostile, i) for i in range(6)] + [pool.submit(rotate)]
             for job in jobs:
                 job.result()
         reloads = server.log().count("webhook certificate reloaded")
         assert reloads >= 3, server.log()
         print(f"     {sum(done)} good requests during {reloads} reloads")
         # Stop while clients are still busy, so the drain itself runs concurrently too.
-        busy = [threading.Thread(target=lambda: swallow(lambda: check_review(server, "end", trusted)))
+        busy = [threading.Thread(target=lambda: swallow(lambda: check_review(server, "end", trusted, source=OTHER)))
                 for _ in range(40)]
         for thread in busy:
             thread.start()

@@ -95,6 +95,17 @@ class GrowthTest(unittest.TestCase):
         self.assertEqual(len(self.problems([20, 20, 20, 20, 22, 23, 24, 25], flat)), 1)
         self.assertEqual(len(self.problems(flat, [20, 20, 20, 20, 20, 21, 21, 21])), 1)
 
+    def test_one_extra_descriptor_does_not_fail_a_short_run(self):
+        # Six samples, the old one-minute count: each quarter is one reading, and 21 against 22 fails.
+        self.assertEqual(len(self.problems([20] * 6, [21, 21, 21, 21, 21, 22])), 1)
+        # Twelve samples: one extra open file does not move the median, and a real rise still fails.
+        steady = [21] * 12
+        steady[-1] = 22
+        self.assertEqual(self.problems([20] * 12, steady), [])
+        self.assertEqual(len(self.problems([20] * 12, [21] * 6 + [22] * 6)), 1)
+        self.assertEqual(run.soak_sample_secs(1, 10), 5)
+        self.assertEqual(run.soak_sample_secs(5, 10), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
