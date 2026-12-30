@@ -136,3 +136,22 @@ test "AC-103 and AC-111 ObjectMeta and ObjectList Kubernetes v1 JSON round-trip 
     assert empty_list.is_empty()
     assert !empty_list.has_more()
 }
+
+test "ObjectMeta keeps every field of the Kubernetes definition through a round trip" {
+    let full = "{\"name\":\"web-1\",\"namespace\":\"prod\",\"uid\":\"u1\",\"resourceVersion\":\"9\",\"generation\":9223372036854775807,\"creationTimestamp\":\"2026-01-15T08:00:00Z\",\"deletionTimestamp\":\"2026-01-16T08:00:00Z\",\"labels\":{\"a\":\"\"},\"annotations\":{\"b\":\"2\"},\"finalizers\":[\"x.io/f\"],\"ownerReferences\":[{\"apiVersion\":\"apps/v1\",\"kind\":\"ReplicaSet\",\"name\":\"web\",\"uid\":\"u0\",\"controller\":false,\"blockOwnerDeletion\":true}],\"generateName\":\"web-\",\"deletionGracePeriodSeconds\":0,\"managedFields\":[{\"manager\":\"kubelet\",\"operation\":\"Update\",\"apiVersion\":\"v1\",\"time\":\"2026-01-15T08:00:01Z\",\"fieldsType\":\"FieldsV1\",\"fieldsV1\":{\"f:status\": {\".\":{}}},\"subresource\":\"status\"},{}],\"selfLink\":\"/api/v1/x\"}"
+    let meta = std.json.decode<ObjectMeta>(full)?
+    assert std.json.encode(meta) == full
+    assert meta.generate_name == "web-"
+    assert meta.deletion_grace_period_seconds == .Some(0)
+    assert meta.managed_fields.len() == 2
+    assert meta.managed_fields[0].fields_v1 == "{\"f:status\": {\".\":{}}}"
+    assert meta.managed_fields[1] == ManagedFieldsEntry {}
+    assert meta.self_link == "/api/v1/x"
+
+    // Null means absent, as it does for the API server.
+    let nulls = "{\"name\":\"n\",\"creationTimestamp\":null,\"generateName\":null,\"deletionGracePeriodSeconds\":null,\"managedFields\":null,\"selfLink\":null}"
+    assert std.json.encode(std.json.decode<ObjectMeta>(nulls)?) == "{\"name\":\"n\"}"
+    for twice in ["generateName\":\"a", "selfLink\":\"a"] {
+        assert (try std.json.decode<ObjectMeta>("{\"$twice\",\"$twice\"}")).is_err()
+    }
+}

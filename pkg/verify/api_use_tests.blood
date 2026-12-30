@@ -1,0 +1,12 @@
+namespace marrow.verify
+
+priv fn jobs_created(succeeded: u64) -> Vec<ApiUse> {
+    [ApiUse { group: "batch", resource: "jobs", verb: .Create, calls: 3, succeeded: succeeded }]
+}
+
+test "A call that never succeeded does not count as used" {
+    let jobs = marrow.core.Gvr.new("batch", "v1", "jobs")
+    assert !has_used(jobs_created(0), jobs, .Create)
+    assert has_used(jobs_created(1), jobs, .Create)
+    assert !has_used(jobs_created(1), jobs, .Delete)
+}

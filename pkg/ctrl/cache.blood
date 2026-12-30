@@ -32,48 +32,10 @@ priv fn raw_cache_bucket_new() -> RawCacheBucket {
     }
 }
 
-priv fn scan_owner_uids(raw: str) -> Vec<str> fails { std.json.Bad } {
-    let out: Vec<str> = []
-    let p = std.json.Cursor.new(raw).to_pull()?
-    p.enter_object()?
-    while true {
-        let .Some(key) = p.next_field_key()? else { break }
-        if !std.json.key_eq(key, "metadata") {
-            p.skip_value()?
-            continue
-        }
-        if !(p.peek_kind()? is .Object) { return out }
-        p.enter_object()?
-        while true {
-            let .Some(meta_key) = p.next_field_key()? else { break }
-            if !std.json.key_eq(meta_key, "ownerReferences") {
-                p.skip_value()?
-                continue
-            }
-            if !(p.peek_kind()? is .Array) { return out }
-            p.enter_array()?
-            while p.next_elem_kind()? is .Some(_) {
-                p.enter_object()?
-                while true {
-                    let .Some(ref_key) = p.next_field_key()? else { break }
-                    if std.json.key_eq(ref_key, "uid") {
-                        let uid = p.read_str()?
-                        if !uid.is_empty() { out.push(move uid) }
-                    } else {
-                        p.skip_value()?
-                    }
-                }
-            }
-            return out
-        }
-        return out
-    }
-    out
-}
-
-/// Owner UIDs of a cached object. JSON that cannot be scanned cannot be decoded by a reader either.
+/// Owner UIDs of a cached object. This must work for objects that no reader can decode: a list by
+/// owner that left one out would tell the owner's reconciler that the object does not exist.
 priv fn owner_uids(raw: str) -> Vec<str> {
-    scan_owner_uids(raw) catch { std.json.Bad { .. } => [] }
+    marrow.core.owner_uids(raw) catch { marrow.core.MetaParseError { .. } => [] }
 }
 
 priv fn unindex_owners(mut bucket: RawCacheBucket, key: marrow.core.NamespacedName, owners: Vec<str>) {
@@ -272,6 +234,17 @@ priv fn raw_cache_try_list(
     }
 }
 
+/// Keys of the cached objects of `gvr` in `ns` (empty for all namespaces), sorted.
+priv fn raw_cache_keys(c: RawCache, gvr: marrow.core.Gvr, ns: str) -> Vec<marrow.core.NamespacedName> {
+    c.state.with_mutex { mut st =>
+        if st.by_gvr.get_view(gvr) is .Some(bucket) {
+            sorted_keys_for_ns(bucket.items.keys_view(), ns)
+        } else {
+            []
+        }
+    }
+}
+
 priv fn raw_cache_inc_miss(c: RawCache) {
     c.state.with_mutex { mut st =>
         st.misses += 1
@@ -300,76 +273,36 @@ priv fn raw_cache_write_through(
     if !cache.is_synced(gvr, fallback_ns) {
         return
     }
-    let peek_res = try marrow.core.peek_meta(returned_json)
-    match peek_res {
-        .Ok(m) => {
-            let eff_ns = if !m.ns.is_empty() {
-                m.ns_view(returned_json).to_owned()
-            } else {
-                fallback_ns.clone()
-            }
-            let eff_name = if !m.name.is_empty() {
-                m.name_view(returned_json).to_owned()
-            } else {
-                fallback_name.clone()
-            }
-            let rv = m.resource_version_view(returned_json).to_owned()
-            if !eff_name.is_empty() {
-                cache.upsert(
-                    gvr,
-                    marrow.core.NamespacedName.new(eff_ns, eff_name),
-                    returned_json,
-                    rv,
-                )
-            }
+    // The same form as from the watch. Anybody who may edit an object can put `managedFields` into it
+    // that no reader can decode.
+    match try read_watched_object(returned_json) {
+        .Ok(object) => {
+            let ns = if object.key.ns.is_empty() { fallback_ns.clone() } else { object.key.ns.clone() }
+            cache.upsert(gvr, marrow.core.NamespacedName.new(ns, object.key.name), object.json, object.rv)
         }
+        // An answer without a readable name still belongs to the object that was written.
         .Err(_) => {
-            if !fallback_name.is_empty() {
-                cache.upsert(
-                    gvr,
-                    marrow.core.NamespacedName.new(fallback_ns, fallback_name),
-                    returned_json,
-                    "",
-                )
-            }
+            if fallback_name.is_empty() { return }
+            cache.upsert(gvr, marrow.core.NamespacedName.new(fallback_ns, fallback_name), returned_json, "")
         }
     }
 }
 
-priv fn scan_has_non_empty_finalizers(raw: str) -> bool fails { std.json.Bad } {
-    let p = std.json.Cursor.new(raw).to_pull()?
-    p.enter_object()?
-    while true {
-        let .Some(key) = p.next_field_key()? else { break }
-        if std.json.key_eq(key, "metadata") {
-            let mk = p.peek_kind()?
-            if mk is .Object {
-                p.enter_object()?
-                while true {
-                    let .Some(fk) = p.next_field_key()? else { break }
-                    if std.json.key_eq(fk, "finalizers") {
-                        let vk = p.peek_kind()?
-                        if vk is .Array {
-                            p.enter_array()?
-                            let first = p.next_elem_kind()?
-                            return first.is_some()
-                        }
-                        return false
-                    } else {
-                        p.skip_value()?
-                    }
-                }
-            }
-            return false
-        } else {
-            p.skip_value()?
-        }
-    }
-    false
-}
-
+/// Returns `true` when `raw` has finalizers, or cannot be read. The API server then keeps the object
+/// after a delete, or may do so, and the watch reports when it is gone.
 priv fn json_has_non_empty_finalizers(raw: str) -> bool {
-    scan_has_non_empty_finalizers(raw) catch { std.json.Bad { .. } => false }
+    let found = marrow.core.find_metadata_member(raw, "finalizers") catch {
+        marrow.core.MetaParseError { .. } => return true
+    }
+    let .Some(span) = found else { return false }
+    let list = marrow.core.JsonScan.inside(span)
+    if list.peek(raw) != '[' { return false }
+    try {
+        list.enter_array(raw)?
+        list.next_item(raw)?
+    } catch {
+        marrow.core.MetaParseError { .. } => true
+    }
 }
 
 /// Thread-safe, `Shareable` raw JSON cache keyed by `(Gvr, ns, name)` with per-scope sync

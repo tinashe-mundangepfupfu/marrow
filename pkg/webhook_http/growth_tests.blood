@@ -87,15 +87,13 @@ priv fn allow_all(review: str) -> str fails { marrow.webhook.Error } {
 
 test "a review object with more than 10000 members is refused before it is decoded" {
     assert allow_all(review_of("{\"data\":${labels(10_000u64)}}"))?.contains("\"allowed\":true")
-    let refused = try allow_all(review_of("{\"data\":${labels(10_001u64)}}"))
-    let .Err(err) = refused else { assert false; return }
-    assert std.text.show(err).contains("more than 10000 members")
+    let refused = allow_all(review_of("{\"data\":${labels(10_001u64)}}"))?
+    assert refused.contains("\"allowed\":false") && refused.contains("more than 10000 members")
 }
 
 test "a review with more than 150000 values is refused before it is decoded" {
     let zeros: str = "0,".repeat(149_998u64)
     assert allow_all(review_of("[${zeros}0]"))?.contains("\"allowed\":true")
-    let refused = try allow_all(review_of("[${zeros}0,0]"))
-    let .Err(err) = refused else { assert false; return }
-    assert std.text.show(err).contains("more than 150000 values")
+    let refused = allow_all(review_of("[${zeros}0,0]"))?
+    assert refused.contains("\"allowed\":false") && refused.contains("more than 150000 values")
 }

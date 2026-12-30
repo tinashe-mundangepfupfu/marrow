@@ -22,14 +22,42 @@ impl marrow.kube.Resource for Rack {
     fn meta(obj: Rack) -> view marrow.core.ObjectMeta { obj.metadata }
 }
 
-test "modify keeps undeclared list item fields that the cache does not have" {
+/// A Rack in version 1, whose shelf has a field that the type does not declare.
+priv fn rack_cluster() -> marrow.kube.MemoryCluster fails { marrow.kube.Error } {
+    let gvr = marrow.kube.Resource.gvr<Rack>()
+    let cluster = marrow.kube.MemoryCluster.new()
+        .with_resource(gvr, marrow.kube.ResourceOptions.namespaced())
+    errdefer marrow.kube.MemoryCluster.close(move cluster)
+    let _ = cluster.seed_json(gvr, "default", "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Rack\",\"metadata\":{\"name\":\"r\"},\"spec\":{\"shelves\":[{\"name\":\"top\",\"size\":1,\"paint\":\"red\"}]}}")?
+    cluster
+}
+
+/// Changes the shelf twice through `cache`, the second time from what the first write left there.
+priv fn resize_through_cache(
+    cluster: marrow.kube.MemoryCluster,
+    cache: RawCache,
+) needs { marrow.kube.Api, std.test.Asserts } fails { marrow.kube.Error } {
+    cluster.reset_counters()
+    provide { ApiCached(cache) } {
+        for size in [2u64, 3u64] {
+            let _ = marrow.kube.modify<Rack>("default", "r") { rack =>
+                let next = rack.clone()
+                next.spec.shelves[0].size = size
+                next
+            }?
+        }
+    }
+    assert cluster.read_count() == 0
+    let stored = marrow.kube.Api.get(marrow.kube.Resource.gvr<Rack>(), "default", "r")?
+    assert stored.contains("\"shelves\":[{\"name\":\"top\",\"size\":3,\"paint\":\"red\"}]")
+}
+
+test "modify through the cache of an informer keeps undeclared list item fields" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
         let gvr = marrow.kube.Resource.gvr<Rack>()
-        let cluster = marrow.kube.MemoryCluster.new()
-            .with_resource(gvr, marrow.kube.ResourceOptions.namespaced())
+        let cluster = rack_cluster()?
         defer marrow.kube.MemoryCluster.close(move cluster)
-        let _ = cluster.seed_json(gvr, "default", "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Rack\",\"metadata\":{\"name\":\"r\"},\"spec\":{\"shelves\":[{\"name\":\"top\",\"size\":1,\"paint\":\"red\"}]}}")?
         let raw_cache = RawCache.new()
         defer RawCache.close(move raw_cache)
         let inf = Informer.new<Rack>(ReflectorConfig.new().with_ns("default"), Store.new<Rack>())
@@ -37,17 +65,40 @@ test "modify keeps undeclared list item fields that the cache does not have" {
         defer Informer.close(move inf)
         provide { marrow.kube.Api.Memory(cluster) } {
             let _ = inf.sync_once()?
-            provide { ApiCached(raw_cache) } {
-                let cached = marrow.kube.Api.get(gvr, "default", "r")?
-                assert !cached.contains("paint")
-                let _ = marrow.kube.modify<Rack>("default", "r") { rack =>
-                    let next = rack.clone()
-                    next.spec.shelves[0].size = 2
-                    next
-                }?
-            }
-            let stored = marrow.kube.Api.get(gvr, "default", "r")?
-            assert stored.contains("\"shelves\":[{\"name\":\"top\",\"size\":2,\"paint\":\"red\"}]")
+            resize_through_cache(cluster, raw_cache)?
+            // A watch event replaces the cached object, so it must be as whole as the LIST.
+            let changed = marrow.kube.Api.patch(gvr, "default", "r", .Merge, "{\"spec\":{\"door\":\"open\"}}")?
+            assert inf.apply_watch_event(marrow.kube.RawWatchEvent.modified(changed, "9"))?
+            resize_through_cache(cluster, raw_cache)?
+            assert marrow.kube.Api.get(gvr, "default", "r")?.contains("\"door\":\"open\"")
+        }
+    }
+}
+
+test "modify through the cache of an operator keeps undeclared list item fields" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let gvr = marrow.kube.Resource.gvr<Rack>()
+        let cluster = rack_cluster()?
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let cache = RawCache.new()
+        defer RawCache.close(move cache)
+        let feeds = one_feed()
+        defer close_feeds(move feeds)
+        let hub = watch_hub_new()
+        hub_add_controller(mut hub, 0u64, [kind<Rack>()], [])
+        let source = hub.sources[0].clone()
+        let target = ReflectorTarget { cfg: ReflectorConfig.new(), gvr: source.gvr.clone(), ns: source.ns.clone() }
+        let shared_hub = std.sync.Mutex.new<WatchHub>(move hub)
+        defer { let _ = std.sync.Mutex.into_inner(move shared_hub) }
+        provide { marrow.kube.Api.Memory(cluster) } {
+            let _ = try list_source(shared_hub, feeds, 0u64, target, cache)
+            resize_through_cache(cluster, cache)?
+            let changed = marrow.kube.Api.patch(gvr, "default", "r", .Merge, "{\"spec\":{\"door\":\"open\"}}")?
+            let event = marrow.kube.RawWatchEvent.modified(changed, "9")
+            assert (try apply_source_event(shared_hub, feeds, 0u64, source, cache, event)) is .Ok(true)
+            resize_through_cache(cluster, cache)?
+            assert marrow.kube.Api.get(gvr, "default", "r")?.contains("\"door\":\"open\"")
         }
     }
 }

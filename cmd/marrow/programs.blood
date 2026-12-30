@@ -36,15 +36,20 @@ impl cli.Command for ManagerArgs {
     }
 }
 
-/// Suspended objects wait for a change, so the optional periodic resync skips them.
-priv fn should_resync(obj: @KIND@) -> bool { !obj.spec.suspend }
+/// The controllers of this operator, one for each API. They share this process, its lease and its
+/// watches, and each has its own queue.
+@derive(Copy)
+priv enum Part { @PARTS@ }
 
-priv fn run_controller(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
+priv fn run_controllers(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.ctrl.Error> needs {
     marrow.kube.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
-    provide { marrow.ctrl.EventRecorder.Live(NAME), @RECONCILER@ } {
-        try marrow.ctrl.http.@RUN@(rt, should_resync)
+    provide { marrow.ctrl.EventRecorder.Live(NAME) } {
+        try marrow.ctrl.http.run_manager(rt, [@PART_LIST@]) { part, slot =>
+            match part {
+@ARMS@            }
+        }
     }
 }
 
@@ -61,10 +66,10 @@ priv fn run_operator(rt: marrow.ctrl.http.OperatorRuntime) -> Result<(), marrow.
             let cache = rt.raw_cache()
             defer marrow.ctrl.RawCache.close(move cache)
             provide { marrow.ctrl.ApiCached(cache) } {
-                run_controller(rt)
+                run_controllers(rt)
             }
         } else {
-            run_controller(rt)
+            run_controllers(rt)
         }
     }
 }
@@ -76,7 +81,7 @@ priv fn dispatch(args: ManagerArgs) -> u8 needs {
     std.tasks.Tasks,
 } {
     if args.operator.print_crd {
-        return marrow.ctrl.http.print_manifest(NAME, try @CRD@.to_yaml())
+        return marrow.ctrl.http.print_manifest(NAME, try marrow.schema.crds_to_yaml(@CRDS@))
     }
     if args.operator.print_rbac {
         return marrow.ctrl.http.print_manifest(NAME, try @RBAC@.to_yaml())
@@ -120,7 +125,7 @@ priv const WEBHOOK_TEMPLATE: str = r#"namespace @NAMESPACE@
 priv const NAME: str = "@NAME@"
 priv const SIGNAL_POLL_NS: u64 = 100_000_000u64
 
-/// Flags of the `@KIND@` admission webhook server.
+/// Flags of the admission webhook server for `@KIND@`.
 @derive(std.Eq, std.Show, cli.Command)
 @cli.Command(about: "HTTPS admission webhook server for @TITLE@")
 pub struct WebhookArgs {
@@ -132,6 +137,8 @@ pub struct WebhookArgs {
     pub bind_addr: str = "0.0.0.0:9443",
     /// IPv4 address and TCP port that answer /healthz over plain HTTP, for Kubernetes probes.
     pub health_addr: str = "0.0.0.0:8081",
+    /// IPv4 address and TCP port that answer /metrics over plain HTTP, such as 0.0.0.0:8080 (empty turns it off).
+    pub metrics_addr: str = "",
 }
 
 @HANDLERS@priv fn build_router() -> marrow.webhook.http.Router {
@@ -146,6 +153,7 @@ priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) ->
     let config = marrow.webhook.http.ServerConfig.new(args.bind_addr)
         .with_tls_files(args.cert_path, args.key_path)
         .with_health_addr(args.health_addr)
+    if !args.metrics_addr.is_empty() { config = config.with_metrics_addr(args.metrics_addr) }
     let source = std.tasks.CancelSource.new()
     defer source.close()
     let finished = std.sync.Atomic.new<bool>(false)
@@ -174,7 +182,7 @@ priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) ->
     0u8
 }
 
-/// Entrypoint of the `@KIND@` admission webhook server.
+/// Entrypoint of the admission webhook server for `@KIND@`.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, marrow.ctrl.http.StderrLog, marrow.webhook.tls.OpenSsl } {
         cli.run_as<WebhookArgs>(NAME, @VERSION@) { args =>
@@ -220,16 +228,21 @@ COPY --from=build /manager /manager
 ENTRYPOINT ["/manager"]
 "#
 
-/// What differs between two managers. Every code field is a Blood expression or type.
+/// One controller of a manager. `reconciler` and `spec` are Blood expressions.
+priv struct ManagerPart {
+    priv kind: str,
+    priv reconciler: str,
+    priv spec: str,
+}
+
+/// What differs between two managers. `crds`, `rbac` and `version` are Blood expressions.
 priv struct ManagerSpec {
     priv package_name: str,
     priv code_ns: str,
     priv name: str,
-    priv kind: str,
-    priv kind_type: str,
-    priv child_type: Option<str>,
-    priv reconciler: str,
-    priv crd: str,
+    priv title: str,
+    priv parts: Vec<ManagerPart>,
+    priv crds: str,
     priv rbac: str,
     priv version: str,
     priv api_package: str,
@@ -265,18 +278,23 @@ priv fn fill(template: str, values: Vec<(str, str)>) -> str {
 }
 
 priv fn render_manager_main(m: ManagerSpec) -> str {
-    let run = match m.child_type {
-        .Some(child) => "run_runtime_with_child<${m.kind_type}, ${child}>"
-        .None => "run_runtime<${m.kind_type}>"
+    let parts: Vec<str> = []
+    let list: Vec<str> = []
+    let arms: str = ""
+    for i in 0..m.parts.len() {
+        let part = m.parts[i]
+        parts.push(part.kind.clone())
+        list.push("Part.${part.kind}")
+        arms.push("                .${part.kind} => provide { ${part.reconciler} } { slot.run(${part.spec}) }\n")
     }
     fill(MANAGER_TEMPLATE, [
         ("NAMESPACE", m.code_ns.clone()),
         ("NAME", m.name.clone()),
-        ("KIND", m.kind_type.clone()),
-        ("TITLE", m.kind.clone()),
-        ("RECONCILER", m.reconciler.clone()),
-        ("RUN", run),
-        ("CRD", m.crd.clone()),
+        ("TITLE", m.title.clone()),
+        ("PARTS", std.text.join(parts, ", ")),
+        ("PART_LIST", std.text.join(list, ", ")),
+        ("ARMS", arms),
+        ("CRDS", m.crds.clone()),
         ("RBAC", m.rbac.clone()),
         ("VERSION", m.version.clone()),
     ])

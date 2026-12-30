@@ -209,8 +209,9 @@ pub fn Informer.new<T: marrow.kube.Resource + std.Json + std.Clone + std.Storabl
 }
 
 /// Attaches a `RawCache` handle to `inf` so list syncs and watch events populate it for
-/// read-through `ApiCached` serving. Filtered informers release the supplied handle and
-/// keep their typed store only. Their partial view cannot represent the entire scope.
+/// read-through `ApiCached` serving. The cache gets the objects as the API server sent them, not
+/// only the fields of `T`. Filtered informers release the supplied handle and keep their typed store
+/// only. Their partial view cannot represent the entire scope.
 pub fn Informer.with_raw_cache<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     move inf: Informer<T>,
     move cache: RawCache,
@@ -259,8 +260,7 @@ priv fn note_contact<T: marrow.kube.Resource + std.Json + std.Clone + std.Storab
     inf: Informer<T>,
 ) {
     if inf.metrics is .Some(metrics) {
-        let gvr = marrow.kube.Resource.gvr<T>()
-        touch_informer_contact(metrics, gvr.group, gvr.resource, true)
+        touch_informer_contact(metrics, marrow.kube.Resource.gvr<T>(), effective_ns_for<T>(inf.cfg.ns), true)
     }
 }
 
@@ -329,28 +329,6 @@ pub fn Informer.last_rv<T: marrow.kube.Resource + std.Json + std.Clone + std.Sto
     inf.cache.last_rv()
 }
 
-priv fn object_key_of_json(object_json: str) -> Option<str> {
-    let summary: Option<marrow.core.ObjectMetaSummary> = try marrow.core.extract_meta_summary(object_json)
-    let .Some(meta) = summary else { return .None }
-    if meta.name.is_empty() { return .None }
-    .Some(marrow.core.NamespacedName.new(meta.ns, meta.name).to_key())
-}
-
-/// Finds the first item of a LIST response that does not decode, so the log can name it.
-priv fn undecodable_item_key<T: std.Json>(list_json: str) -> Option<str> {
-    let parsed: Option<std.json.Value> = try std.json.Value.parse(list_json)
-    let .Some(root) = parsed else { return .None }
-    let .Some(items) = root.get_first_view("items") else { return .None }
-    let i = 0u64
-    while items.at_view(i) is .Some(item) {
-        let item_json = item.encode()
-        let decoded: Option<T> = try std.json.decode<T>(item_json)
-        if decoded is .None { return object_key_of_json(item_json) }
-        i += 1
-    }
-    .None
-}
-
 /// Adds the object's key to a decode failure. Other errors pass through unchanged.
 priv fn name_undecodable(err: marrow.kube.Error, key: Option<str>) -> Error {
     match err {
@@ -362,59 +340,60 @@ priv fn name_undecodable(err: marrow.kube.Error, key: Option<str>) -> Error {
     }
 }
 
+/// Passes every page of a full LIST to `on_page` and returns the `resourceVersion` to watch from.
+priv fn list_pages(
+    cfg: ReflectorConfig,
+    gvr: marrow.core.Gvr,
+    ns: str,
+    on_page: (marrow.kube.RawList) -> () fails E,
+) -> str needs { marrow.kube.Api } fails { Error, E } {
+    let continue_tok = ""
+    let list_rv = ""
+    while true {
+        let opts = marrow.kube.ListOptions {
+            label_selector: cfg.label_selector.clone(),
+            field_selector: cfg.field_selector.clone(),
+            resource_version: "",
+            // Explicit limit=0 preserves an unlimited LIST and bypasses ApiCached.
+            // A recovery LIST after 410 Gone must never reuse the expired snapshot.
+            limit: .Some(cfg.page_size ?? 0u64),
+            continue_token: continue_tok.clone(),
+        }
+        let raw_page = marrow.kube.Api.list(gvr, ns, opts) catch { err => fail Error.from_api(err) }
+        on_page(raw_page)?
+        if !raw_page.metadata.resource_version.is_empty() {
+            list_rv = raw_page.metadata.resource_version.clone()
+        }
+        if raw_page.metadata.continue_token.is_empty() {
+            break
+        }
+        continue_tok = raw_page.metadata.continue_token.clone()
+    }
+    list_rv
+}
+
 /// Performs a full paginated `list` sync, atomically replaces the `Store<T>` (pruning deleted
 /// objects), dispatches resulting diffs to attached workqueues, and returns the synced item count.
 pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     inf: Informer<T>,
 ) -> u64 needs { marrow.kube.Api } fails { Error } {
     let all_items: Vec<T> = []
-    let continue_tok = ""
-    let list_rv = ""
-
-    while true {
-        let opts = marrow.kube.ListOptions {
-            label_selector: inf.cfg.label_selector.clone(),
-            field_selector: inf.cfg.field_selector.clone(),
-            resource_version: "",
-            // Explicit limit=0 preserves an unlimited LIST and bypasses ApiCached.
-            // A recovery LIST after 410 Gone must never reuse the expired snapshot.
-            limit: .Some(inf.cfg.page_size ?? 0u64),
-            continue_token: continue_tok.clone(),
-        }
-        let raw_page = marrow.kube.Api.list(
-            marrow.kube.Resource.gvr<T>(),
-            effective_ns_for<T>(inf.cfg.ns),
-            opts,
-        ) catch { err => fail Error.from_api(err) }
-        let page = raw_page.decode<T>() catch {
-            err => fail name_undecodable(err, undecodable_item_key<T>(raw_page.raw_json))
-        }
-        if !page.metadata.resource_version.is_empty() {
-            list_rv = page.metadata.resource_version.clone()
-        }
+    let raw_items: Vec<(marrow.core.NamespacedName, str)> = []
+    let list_rv = list_pages(inf.cfg, marrow.kube.Resource.gvr<T>(), effective_ns_for<T>(inf.cfg.ns)) { raw_page =>
+        let page = raw_page.decode<T>() catch { err => fail Error.from_api(err) }
         for i in 0..page.items.len() {
             all_items.push(page.items[i].clone())
         }
-        if page.metadata.continue_token.is_empty() {
-            break
+        if inf.raw_cache is .Some(_) {
+            let objects = read_watched_page(raw_page.raw_json)?
+            for i in 0..objects.len() { raw_items.push((objects[i].key.clone(), objects[i].json.clone())) }
         }
-        continue_tok = page.metadata.continue_token.clone()
-    }
+    }?
 
     let count = all_items.len()
     if inf.raw_cache is .Some(rc) {
-        let raw_items: Vec<(marrow.core.NamespacedName, str)> = []
-        for i in 0..all_items.len() {
-            let key = marrow.kube.Resource.meta(all_items[i]).key()
-            let encoded = std.json.encode(all_items[i])
-            raw_items.push((move key, move encoded))
-        }
-        let eff_ns = if marrow.kube.Resource.is_namespaced<T>() {
-            inf.cfg.ns.clone()
-        } else {
-            ""
-        }
-        rc.replace_all(marrow.kube.Resource.gvr<T>(), eff_ns, move raw_items, list_rv)
+        let whole = std.mem.replace(mut raw_items, [])
+        rc.replace_all(marrow.kube.Resource.gvr<T>(), effective_ns_for<T>(inf.cfg.ns), move whole, list_rv)
     }
     let diffs = inf.cache.replace_all(all_items, list_rv)
     for i in 0..diffs.len() {
@@ -423,60 +402,34 @@ pub fn Informer.sync_once<T: marrow.kube.Resource + std.Json + std.Clone + std.S
     count
 }
 
-/// Applies a single decoded `WatchEvent<T>` to the store and dispatches any resulting diff.
+/// Applies one watch event to the store and the `RawCache`, and dispatches any resulting diff.
 /// Returns `true` for object mutations (`Added`, `Modified`, `Deleted`) and `false` for `Bookmark`.
+/// Fails before it changes anything when the object does not decode as `T`.
 pub fn Informer.apply_watch_event<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
     inf: Informer<T>,
-    ev: marrow.kube.WatchEvent<T>,
-) -> bool {
+    raw: marrow.kube.RawWatchEvent,
+) -> bool fails { Error } {
+    let ev = marrow.kube.decode_watch_event<T>(raw) catch {
+        err => fail name_undecodable(err, marrow.kube.object_key_of_json(raw.object_json))
+    }
+    if inf.raw_cache is .Some(rc) { let _ = cache_watch_event(rc, marrow.kube.Resource.gvr<T>(), raw)? }
     match ev {
-        .Added(obj) => {
-            if inf.raw_cache is .Some(rc) {
-                let meta = marrow.kube.Resource.meta(obj)
-                rc.upsert(
-                    marrow.kube.Resource.gvr<T>(),
-                    meta.key(),
-                    std.json.encode(obj),
-                    meta.resource_version,
-                )
-            }
-            let diff = inf.cache.upsert(obj)
-            dispatch_diff(inf, diff)
-            true
-        }
-        .Modified(obj) => {
-            if inf.raw_cache is .Some(rc) {
-                let meta = marrow.kube.Resource.meta(obj)
-                rc.upsert(
-                    marrow.kube.Resource.gvr<T>(),
-                    meta.key(),
-                    std.json.encode(obj),
-                    meta.resource_version,
-                )
-            }
+        .Added(obj) | .Modified(obj) => {
             let diff = inf.cache.upsert(obj)
             dispatch_diff(inf, diff)
             true
         }
         .Deleted(obj) => {
             let meta = marrow.kube.Resource.meta(obj)
-            let key = meta.key()
-            let rv = meta.resource_version.clone()
-            if inf.raw_cache is .Some(rc) {
-                rc.delete(marrow.kube.Resource.gvr<T>(), key, rv)
-            }
-            let _ = inf.cache.delete(key)
-            if !rv.is_empty() {
-                inf.cache.set_rv(rv)
+            let _ = inf.cache.delete(meta.key())
+            if !meta.resource_version.is_empty() {
+                inf.cache.set_rv(meta.resource_version)
             }
             dispatch_diff(inf, StoreDiff.Deleted(obj.clone()))
             true
         }
         .Bookmark { resource_version } => {
             if !resource_version.is_empty() {
-                if inf.raw_cache is .Some(rc) {
-                    raw_cache_set_rv(rc, marrow.kube.Resource.gvr<T>(), resource_version)
-                }
                 inf.cache.set_rv(resource_version)
             }
             false
@@ -490,93 +443,80 @@ pub fn Informer.watch_step<T: marrow.kube.Resource + std.Json + std.Clone + std.
     inf: Informer<T>,
     mut handle: marrow.kube.WatchHandle,
 ) -> bool needs { marrow.kube.Api } fails { Error } {
-    let ev_opt = handle.next_typed<T>() catch {
+    let next = handle.next() catch {
         err => fail Error.from_api(err)
     }
-    let .Some(ev) = ev_opt else { return false }
-    let _ = inf.apply_watch_event(ev)
+    let .Some(raw) = next else { return false }
+    let _ = inf.apply_watch_event(raw)?
     true
-}
-
-/// How one watch request ended.
-priv struct WatchEnd {
-    /// At least one object event was applied. Bookmarks do not count.
-    saw_object: bool,
-    lived_ns: u64,
-    /// `.None` when the server closed the stream cleanly or the informer was cancelled.
-    error: Option<Error>,
 }
 
 priv fn informer_stopping(cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
     cancel.is_cancelled() || std.tasks.scope_cancelled()
 }
 
-priv fn watch_until_end<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
-    inf: Informer<T>,
+/// What the list-then-watch loop needs to know about the resource it follows. The objects belong to
+/// the caller, so one loop serves `Informer<T>` and watches shared by several controllers.
+priv struct ReflectorTarget {
+    cfg: ReflectorConfig,
+    gvr: marrow.core.Gvr,
+    /// Empty for cluster-scoped resources, whatever `cfg.ns` says.
+    ns: str,
+}
+
+/// Follows one watch until it ends. Returns whether an object event was applied, and the failure.
+priv fn watch_until_end(
+    target: ReflectorTarget,
+    resource_version: str,
     cancel: std.tasks.CancelToken,
-    mut saw_object: bool,
-) needs { marrow.kube.Api, std.tasks.Tasks } fails { Error } {
+    on_contact: () -> (),
+    apply: (marrow.kube.RawWatchEvent) -> Result<bool, Error>,
+) -> (bool, Option<Error>) needs { marrow.kube.Api, std.tasks.Tasks } {
+    let saw_object = false
     let watch_opts = marrow.kube.WatchOptions {
-        label_selector: inf.cfg.label_selector.clone(),
-        field_selector: inf.cfg.field_selector.clone(),
-        resource_version: inf.cache.last_rv(),
-        allow_watch_bookmarks: inf.cfg.allow_watch_bookmarks,
-        timeout_seconds: inf.cfg.watch_timeout_seconds,
+        label_selector: target.cfg.label_selector.clone(),
+        field_selector: target.cfg.field_selector.clone(),
+        resource_version: resource_version.clone(),
+        allow_watch_bookmarks: target.cfg.allow_watch_bookmarks,
+        timeout_seconds: target.cfg.watch_timeout_seconds,
     }
-    let handle = marrow.kube.watch<T>(inf.cfg.ns, watch_opts) catch {
-        err => fail Error.from_api(err)
+    let handle = marrow.kube.Api.watch(target.gvr, target.ns, watch_opts) catch {
+        err => return (false, .Some(Error.from_api(err)))
     }
     defer marrow.kube.WatchHandle.close(move handle)
-    note_contact(inf)
+    on_contact()
 
     while !informer_stopping(cancel) {
         // An idle read yields without closing the connection or losing a partial frame.
         let read_result = try marrow.kube.Api.watch_next(handle.raw_id())
         let raw = match move read_result {
             .Err(.Transport(.ReadPending)) => continue
-            .Err(err) => fail Error.from_api(err)
-            .Ok(.None) => return
+            .Err(err) => return (saw_object, .Some(Error.from_api(err)))
+            .Ok(.None) => return (saw_object, .None)
             .Ok(.Some(event)) => move event
         }
-        note_contact(inf)
-        let ev = marrow.kube.decode_watch_event<T>(raw) catch {
-            err => fail name_undecodable(err, object_key_of_json(raw.object_json))
+        on_contact()
+        match apply(raw) {
+            .Ok(changed) => { if changed { saw_object = true } }
+            .Err(err) => return (saw_object, .Some(move err))
         }
-        if inf.apply_watch_event(ev) { saw_object = true }
     }
-}
-
-priv fn watch_once<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
-    inf: Informer<T>,
-    cancel: std.tasks.CancelToken,
-) -> WatchEnd needs { marrow.kube.Api, std.tasks.Tasks } {
-    let started_ns = ratelimit_now_ns()
-    let saw_object = false
-    let res = try watch_until_end(inf, cancel, mut saw_object)
-    let ended_ns = ratelimit_now_ns()
-    WatchEnd {
-        saw_object: saw_object,
-        lived_ns: if ended_ns > started_ns { ended_ns - started_ns } else { 0u64 },
-        error: match move res {
-            .Ok(_) => .None
-            .Err(err) => .Some(move err)
-        },
-    }
+    (saw_object, .None)
 }
 
 /// Logs the failure and waits before the next attempt. Returns early when cancelled.
-priv fn wait_to_retry<T: marrow.kube.Resource + std.Json + std.Clone + std.Storable + std.Portable>(
-    inf: Informer<T>,
+priv fn wait_to_retry(
+    target: ReflectorTarget,
     cancel: std.tasks.CancelToken,
     step: str,
     failures: u64,
     nonce: u64,
     reason: str,
 ) needs { std.tasks.Tasks, std.Log } {
-    let delay_ns = duration_to_u64_ns(compute_backoff(inf.cfg.reconnect_backoff, failures, nonce))
+    let delay_ns = duration_to_u64_ns(compute_backoff(target.cfg.reconnect_backoff, failures, nonce))
     std.Log.warn("informer retrying", [
-        std.log.Field.Str("resource", marrow.kube.Resource.gvr<T>().resource),
-        std.log.Field.Str("namespace", inf.cfg.ns),
+        std.log.Field.Str("resource", target.gvr.resource),
+        std.log.Field.Str("namespace", target.ns),
         std.log.Field.Str("step", step),
         std.log.Field.Uint("failures", failures),
         std.log.Field.Uint("retry_in_ms", delay_ns / 1_000_000u64),
@@ -596,6 +536,78 @@ priv fn is_programming_error(err: Error) -> bool {
     err is .Api(.InvalidRequest { .. })
 }
 
+/// The list-then-watch loop behind `Informer.run`, with its retry policy. `list` stores a full LIST,
+/// `last_rv` says where to watch from, `apply` stores one event and tells whether it held an object,
+/// and `on_contact` hears of every answer from the API server.
+priv fn reflect(
+    target: ReflectorTarget,
+    has_synced: bool,
+    cancel: std.tasks.CancelToken,
+    list: () -> Result<(), Error>,
+    last_rv: () -> str,
+    apply: (marrow.kube.RawWatchEvent) -> Result<bool, Error>,
+    on_contact: () -> (),
+) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } fails { Error } {
+    let failures = 0u64
+    // Relists forced by a watch since the last healthy watch. A successful LIST resets `failures`,
+    // so without this count a watch that always answers 410 would relist in a tight loop.
+    let forced_relists = 0u64
+    let nonce = 0u64
+    let must_list = !has_synced
+    let longest_delay_ns = duration_to_u64_ns(target.cfg.reconnect_backoff.max_delay)
+
+    while !informer_stopping(cancel) {
+        nonce += 1
+        if must_list {
+            let sync_res = list()
+            if sync_res is .Err(err) {
+                if is_programming_error(err) { fail err.clone() }
+                failures += 1
+                wait_to_retry(target, cancel, "list", failures, nonce, std.text.show(err))
+                continue
+            }
+            must_list = false
+            failures = 0
+            on_contact()
+            if informer_stopping(cancel) { return }
+        }
+
+        let started_ns = ratelimit_now_ns()
+        let (saw_object, watch_err) = watch_until_end(target, last_rv(), cancel, on_contact, apply)
+        let ended_ns = ratelimit_now_ns()
+        let lived_ns = if ended_ns > started_ns { ended_ns - started_ns } else { 0u64 }
+        if informer_stopping(cancel) { return }
+        // A stream that outlived the longest delay worked, however it ended. Otherwise a proxy that
+        // drops idle connections would slowly push a quiet informer to the maximum delay.
+        let healthy_ns = if watch_err is .None { SHORT_WATCH_NS } else { longest_delay_ns }
+        if saw_object || lived_ns >= healthy_ns {
+            failures = 0
+            forced_relists = 0
+            if watch_err is .None { continue }
+        }
+        let .Some(err) = watch_err else {
+            failures += 1
+            wait_to_retry(target, cancel, "watch", failures, nonce, "watch ended at once without an event")
+            continue
+        }
+        if is_programming_error(err) { fail err.clone() }
+        let expired = err.is_gone()
+        if expired || err is .Api(.Decode { .. }) {
+            must_list = true
+            forced_relists += 1
+            // An expired resourceVersion is normal after a quiet period, so the first relist is
+            // immediate.
+            let waits = if expired { forced_relists - 1 } else { forced_relists }
+            if waits > 0 {
+                wait_to_retry(target, cancel, "watch", waits, nonce, std.text.show(err))
+            }
+        } else {
+            failures += 1
+            wait_to_retry(target, cancel, "watch", failures, nonce, std.text.show(err))
+        }
+    }
+}
+
 /// Runs the list-then-watch reflector loop until `cancel` (or the enclosing scope) is cancelled.
 ///
 /// Performs the first LIST itself when the store has not synced yet. API failures never end the
@@ -608,66 +620,29 @@ pub fn Informer.run<T: marrow.kube.Resource + std.Json + std.Clone + std.Storabl
     inf: Informer<T>,
     cancel: std.tasks.CancelToken,
 ) needs { marrow.kube.Api, std.tasks.Tasks, std.Log } fails { Error } {
-    let failures = 0u64
-    // Relists forced by a watch since the last healthy watch. A successful LIST resets `failures`,
-    // so without this count a watch that always answers 410 would relist in a tight loop.
-    let forced_relists = 0u64
-    let nonce = 0u64
-    let must_list = !inf.cache.has_synced()
     if inf.metrics is .Some(metrics) {
         // Counts from here until the first contact, so a replica that never gets through goes stale.
-        let gvr = marrow.kube.Resource.gvr<T>()
-        touch_informer_contact(metrics, gvr.group, gvr.resource, false)
+        touch_informer_contact(metrics, marrow.kube.Resource.gvr<T>(), effective_ns_for<T>(inf.cfg.ns), false)
     }
-    let longest_delay_ns = duration_to_u64_ns(inf.cfg.reconnect_backoff.max_delay)
-
-    while !informer_stopping(cancel) {
-        nonce += 1
-        if must_list {
-            let sync_res = try inf.sync_once()
-            if sync_res is .Err(err) {
-                if is_programming_error(err) { fail err.clone() }
-                failures += 1
-                wait_to_retry(inf, cancel, "list", failures, nonce, std.text.show(err))
-                continue
-            }
-            must_list = false
-            failures = 0
-            note_contact(inf)
-            if informer_stopping(cancel) { return }
-        }
-
-        let end = watch_once(inf, cancel)
-        if informer_stopping(cancel) { return }
-        // A stream that outlived the longest delay worked, however it ended. Otherwise a proxy that
-        // drops idle connections would slowly push a quiet informer to the maximum delay.
-        let healthy_ns = if end.error is .None { SHORT_WATCH_NS } else { longest_delay_ns }
-        if end.saw_object || end.lived_ns >= healthy_ns {
-            failures = 0
-            forced_relists = 0
-            if end.error is .None { continue }
-        }
-        let .Some(err) = end.error else {
-            failures += 1
-            wait_to_retry(inf, cancel, "watch", failures, nonce, "watch ended at once without an event")
-            continue
-        }
-        if is_programming_error(err) { fail err.clone() }
-        let expired = err.is_gone()
-        if expired || err is .Api(.Decode { .. }) {
-            must_list = true
-            forced_relists += 1
-            // An expired resourceVersion is normal after a quiet period, so the first relist is
-            // immediate.
-            let waits = if expired { forced_relists - 1 } else { forced_relists }
-            if waits > 0 {
-                wait_to_retry(inf, cancel, "watch", waits, nonce, std.text.show(err))
-            }
-        } else {
-            failures += 1
-            wait_to_retry(inf, cancel, "watch", failures, nonce, std.text.show(err))
-        }
+    let target = ReflectorTarget {
+        cfg: inf.cfg.clone(),
+        gvr: marrow.kube.Resource.gvr<T>(),
+        ns: effective_ns_for<T>(inf.cfg.ns),
     }
+    reflect(
+        target,
+        inf.cache.has_synced(),
+        cancel,
+        { =>
+            match try inf.sync_once() {
+                .Ok(_) => .Ok(())
+                .Err(err) => .Err(move err)
+            }
+        },
+        { => inf.cache.last_rv() },
+        { raw => try inf.apply_watch_event(raw) },
+        { => note_contact(inf) },
+    )?
 }
 
 /// Like `run`, but until `start` fires changes reach only the store. Then every stored object is

@@ -33,7 +33,7 @@ test "Schema constructors and fluent builders populate all OpenAPI v3 fields" {
         .opt("nested", Schema.embedded_resource())
         .opt("labels", Schema.map_values(Schema.string()))
         .opt("extra", Schema.object().additional_properties(Schema.integer()).preserve_unknown_fields())
-        .opt("tags", Schema.array(Schema.string()).min_items(1).max_items(8).unique_items().list_type(.Set))
+        .opt("tags", Schema.array(Schema.string()).min_items(1).max_items(8).list_type(.Set))
         .opt("mode", Schema.string().enum_values(["Fast", "Safe"]))
         .opt("codes", Schema.integer().enum_json(["1", "2", "3"]).default_json("1"))
         .opt("conditions", Schema.conditions_array())
@@ -42,7 +42,7 @@ test "Schema constructors and fluent builders populate all OpenAPI v3 fields" {
         .x_validation("size(self.name) > 0", "name required")
         .x_validation_optional_old_self("oldSelf.hasValue() ? self.name == oldSelf.value().name : true", "immutable name", true)
         .cel_rule(CelRule {
-            rule: "true",
+            rule: "self.count >= oldSelf.count",
             message: "ok",
             message_expression: "'always ok'",
             reason: "FieldValueInvalid",

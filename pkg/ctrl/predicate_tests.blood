@@ -31,17 +31,17 @@ test "An informer enqueues updates of generation-less objects but not status-onl
         let inf = Informer.new<TestWidget>(ReflectorConfig.new(), move store).with_queue(queue, move pred)
         defer Informer.close(move inf)
 
-        let _ = inf.apply_watch_event(.Modified(versioned(0, "2")))
+        let _ = inf.apply_watch_event(modified_event(versioned(0, "2")))?
         assert queue.len() == 1
         let popped = queue.try_pop()
         let .Some(ticket) = move popped else { assert false; return }
         WorkTicket.ack(move ticket)
 
-        let _ = inf.apply_watch_event(.Modified(versioned(1, "3")))
+        let _ = inf.apply_watch_event(modified_event(versioned(1, "3")))?
         let again = queue.try_pop()
         let .Some(second) = move again else { assert false; return }
         WorkTicket.ack(move second)
-        let _ = inf.apply_watch_event(.Modified(versioned(1, "4")))
+        let _ = inf.apply_watch_event(modified_event(versioned(1, "4")))?
         assert queue.len() == 0
     }
 }

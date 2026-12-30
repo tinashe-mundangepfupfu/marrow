@@ -86,6 +86,7 @@ priv fn run_lease_renew_loop(
     lease_lost: std.sync.Atomic<bool>,
     last_renew_ns: std.sync.Atomic<u64>,
     guard_ch: std.sync.Channel<LeaseGuard>,
+    metrics: MetricsRegistry,
 ) -> Option<LeaseGuard> needs { marrow.kube.Api, std.tasks.Tasks, std.sys.Clock, std.Log } {
     let recv_res = guard_ch.try_recv()
     let .Ok(g) = move recv_res else {
@@ -107,6 +108,7 @@ priv fn run_lease_renew_loop(
             }
             .Ok(false) => {
                 lease_lost.store(true, std.sync.Ordering.SeqCst)
+                set_leader(metrics, lease_cfg.name, false)
                 workload_src.cancel()
                 break
             }
@@ -114,6 +116,7 @@ priv fn run_lease_renew_loop(
                 warn_lease("lease not renewed, retrying", lease_cfg, err)
                 if renew_deadline_passed(last_renew_ns, deadline_ns) {
                     lease_lost.store(true, std.sync.Ordering.SeqCst)
+                    set_leader(metrics, lease_cfg.name, false)
                     workload_src.cancel()
                     break
                 }
@@ -279,10 +282,13 @@ priv fn stop_deadline_watch(
 /// workload task is cancelled and joined **before** `LeaseGuard.release` executes and before
 /// returning `.LeaseLost` or `.Stopped`. The lease keeps being renewed while work drains.
 ///
+/// `metrics` reports as `leader_election_master_status` whether this replica holds the lease.
+///
 /// Failed lease requests are logged as warnings and retried. Only an invalid configuration fails.
 pub fn run_managed(
     config: ManagerConfig,
     probes: ProbeRegistry,
+    metrics: MetricsRegistry,
     cancel: std.tasks.CancelToken,
     run_workload: (std.tasks.CancelToken) -> () fails E,
 ) -> ManagerOutcome needs { marrow.kube.Api, std.tasks.Tasks, std.sys.Clock, std.Log } fails { Error, E } {
@@ -297,6 +303,7 @@ pub fn run_managed(
     }
 
     lease_cfg.validate()?
+    set_leader(metrics, lease_cfg.name, false)
 
     let retry_ns = lease_cfg.retry_period_seconds * 1_000_000_000u64
     let deadline_ns = lease_cfg.renew_deadline_seconds * 1_000_000_000u64
@@ -305,6 +312,7 @@ pub fn run_managed(
     let .Some(guard) = move acquired else {
         return ManagerOutcome.Stopped
     }
+    set_leader(metrics, lease_cfg.name, true)
 
     let workload_src = std.tasks.CancelSource.new()
     defer workload_src.close()
@@ -342,6 +350,7 @@ pub fn run_managed(
                 // deadline is enforced here rather than only when the request returns.
                 if renew_deadline_passed(last_renew_ns, deadline_ns) {
                     lease_lost.store(true, std.sync.Ordering.SeqCst)
+                    set_leader(metrics, lease_cfg.name, false)
                     ws.cancel()
                     rs.cancel()
                     break
@@ -360,6 +369,7 @@ pub fn run_managed(
                 lease_lost,
                 last_renew_ns,
                 guard_ch,
+                metrics,
             )
         }
 
@@ -367,6 +377,7 @@ pub fn run_managed(
             renew_stop_src.cancel()
             stop_deadline_watch(move cancel_fwd, lease_lost)
             let g_err = renew_task.join_ok()
+            set_leader(metrics, lease_cfg.name, false)
             release_opt_guard(move g_err)
         }
 
@@ -380,6 +391,8 @@ pub fn run_managed(
         move g_back
     }
 
+    // Before the release, so that two replicas never report to lead at the same time.
+    set_leader(metrics, lease_cfg.name, false)
     release_opt_guard(move returned_guard)
 
     if lease_lost.load(std.sync.Ordering.SeqCst) {
@@ -471,7 +484,7 @@ pub fn run_controller<
             let res: Result<ManagerOutcome, Error> = .Ok(.Stopped)
             if !stop_tok.is_cancelled() {
                 probes.set_ready("informer", true)
-                res = try run_managed(config, probes, stop_tok) { workload_cancel =>
+                res = try run_managed(config, probes, controller.metrics, stop_tok) { workload_cancel =>
                     start.cancel()
                     controller.run_workers(workload_cancel)
                 }

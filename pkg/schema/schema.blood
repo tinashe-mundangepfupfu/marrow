@@ -53,6 +53,23 @@ pub fn ListType.as_str(lt: ListType) -> str {
     }
 }
 
+/// Kubernetes `x-kubernetes-map-type`: how Server-Side Apply merges an object.
+@derive(std.Eq, std.Show, Copy)
+pub enum MapType {
+    /// Each property has its own owner (`granular`), which is also what no map type means.
+    Granular,
+    /// The object is replaced as a whole (`atomic`).
+    Atomic,
+}
+
+/// Returns the Kubernetes `x-kubernetes-map-type` wire value for `mt`.
+pub fn MapType.as_str(mt: MapType) -> str {
+    match mt {
+        .Granular => "granular"
+        .Atomic => "atomic"
+    }
+}
+
 /// Kubernetes `x-kubernetes-validations` CEL validation rule.
 @derive(std.Eq, std.Show)
 pub struct CelRule {
@@ -120,8 +137,13 @@ pub struct Schema {
     pub min_items: Option<u64> = .None,
     /// Maximum number of array elements (`maxItems`).
     pub max_items: Option<u64> = .None,
-    /// Whether array elements must be distinct (`uniqueItems: true`).
+    /// Whether array elements must be distinct (`uniqueItems: true`). A CRD cannot contain it, so
+    /// `validate` refuses it; use `list_type(.Set)` there.
     pub unique_items: bool = false,
+    /// Minimum number of entries of an object (`minProperties`).
+    pub min_properties: Option<u64> = .None,
+    /// Maximum number of entries of an object (`maxProperties`).
+    pub max_properties: Option<u64> = .None,
     /// Allowed enum values encoded as raw JSON literals.
     pub enum_json: Vec<str> = [],
     /// Optional default value encoded as a raw JSON literal.
@@ -142,8 +164,13 @@ pub struct Schema {
     pub list_type: Option<ListType> = .None,
     /// Optional `x-kubernetes-list-map-keys` for `.Map` lists.
     pub list_map_keys: Vec<str> = [],
+    /// Optional `x-kubernetes-map-type` merge strategy.
+    pub map_type: Option<MapType> = .None,
     /// Kubernetes CEL `x-kubernetes-validations` rules attached to this node.
     pub validations: Vec<CelRule> = [],
+    /// Why this node cannot go into a CRD yet. `Schema.of` and `Schema.at` set it, so that they can
+    /// be chained, and `validate` reports it. Its `path` is relative to this node.
+    pub problem: Option<Error> = .None,
 }
 
 /// Constructs an empty OpenAPI v3 `object` schema.
@@ -310,7 +337,20 @@ pub fn Schema.max_items(move s: Schema, n: u64) -> Schema {
     s
 }
 
-/// Marks array elements as unique (`uniqueItems: true`).
+/// Sets the `minProperties` constraint on an object or map schema.
+pub fn Schema.min_properties(move s: Schema, n: u64) -> Schema {
+    s.min_properties = .Some(n)
+    s
+}
+
+/// Sets the `maxProperties` constraint on an object or map schema.
+pub fn Schema.max_properties(move s: Schema, n: u64) -> Schema {
+    s.max_properties = .Some(n)
+    s
+}
+
+/// Marks array elements as unique (`uniqueItems: true`). A CRD cannot contain it, so `validate`
+/// refuses it; use `list_type(.Set)` there.
 pub fn Schema.unique_items(move s: Schema) -> Schema {
     s.unique_items = true
     s
@@ -383,6 +423,12 @@ pub fn Schema.list_map_keys(move s: Schema, move keys: Vec<str>) -> Schema {
     s
 }
 
+/// Sets `x-kubernetes-map-type` on an object `Schema`.
+pub fn Schema.map_type(move s: Schema, mt: MapType) -> Schema {
+    s.map_type = .Some(mt)
+    s
+}
+
 /// Appends an immutability CEL rule (`self == oldSelf`) with the default message
 /// `"field is immutable"`.
 pub fn Schema.immutable(move s: Schema) -> Schema {
@@ -423,19 +469,25 @@ pub fn Schema.cel_rule(move s: Schema, move rule: CelRule) -> Schema {
     s
 }
 
-/// Validates structural invariants, bounds, JSON defaults/enums, CEL rules, and recursion depth
-/// (`<= MAX_SCHEMA_DEPTH`) for `s`.
+/// Checks everything the API server requires of a schema in a CRD that can be known without it:
+/// that it is structural, that keywords fit the type, bounds, list types, defaults and CEL rules.
+/// It does not compile CEL rules or patterns, and does not estimate what a CEL rule costs.
 pub fn Schema.validate(s: Schema) fails { Error } {
-    validate_schema_at(s, "schema", 0)?
+    validate_schema_at(s, "schema", 0, true)?
 }
 
-priv fn validate_schema_at(s: Schema, path: str, depth: u64) fails { Error } {
+/// `has_old` says whether the API server can find the previous value of this node.
+priv fn validate_schema_at(s: Schema, path: str, depth: u64, has_old: bool) fails { Error } {
     if depth > MAX_SCHEMA_DEPTH {
         fail Error.new(
             path,
             "schema nesting depth exceeds MAX_SCHEMA_DEPTH (${MAX_SCHEMA_DEPTH})",
             "flatten deeply nested object or array schemas",
         )
+    }
+
+    if s.problem is .Some(problem) {
+        fail Error.new("${path}${problem.path}", problem.message, problem.hint)
     }
 
     if s.minimum is .Some(lo) {
@@ -527,6 +579,8 @@ priv fn validate_schema_at(s: Schema, path: str, depth: u64) fails { Error } {
         )
     }
 
+    check_structural(s, path, has_old)?
+
     let seen_props: Set<str> = Set.new<str>()
     for i in 0..s.properties.len() {
         let prop = s.properties[i]
@@ -545,15 +599,20 @@ priv fn validate_schema_at(s: Schema, path: str, depth: u64) fails { Error } {
                 "remove the duplicate .req() or .opt() definition",
             )
         }
-        validate_schema_at(prop.schema, "${path}.${prop.name}", depth + 1)?
+        validate_schema_at(prop.schema, "${path}.${prop.name}", depth + 1, has_old && s.map_type != .Some(.Atomic))?
     }
 
     if s.items is .Some(item_box) {
-        validate_schema_at(item_box.view(), "${path}[]", depth + 1)?
+        validate_schema_at(item_box.view(), "${path}[]", depth + 1, has_old && s.list_type == .Some(.Map))?
     }
 
     if s.additional_properties is .Some(val_box) {
-        validate_schema_at(val_box.view(), "${path}.*", depth + 1)?
+        validate_schema_at(val_box.view(), "${path}.*", depth + 1, has_old)?
+    }
+
+    // Last, because the default has to satisfy a schema that is itself valid.
+    if s.default_json is .Some(raw_default) {
+        check_default(s, raw_default, "${path}.default")?
     }
 }
 
@@ -648,6 +707,12 @@ priv fn write_schema_yaml(mut out: std.bytes.Bytes, s: Schema, indent: u64, path
     if s.unique_items {
         write_yaml_kv_bool(mut out, indent, "uniqueItems", true)
     }
+    if s.min_properties is .Some(lo) {
+        write_yaml_kv_u64(mut out, indent, "minProperties", lo)
+    }
+    if s.max_properties is .Some(hi) {
+        write_yaml_kv_u64(mut out, indent, "maxProperties", hi)
+    }
 
     if s.items is .Some(item_box) {
         write_yaml_key_header(mut out, indent, "items")
@@ -702,6 +767,9 @@ priv fn write_schema_yaml(mut out: std.bytes.Bytes, s: Schema, indent: u64, path
     }
     if !s.list_map_keys.is_empty() {
         write_yaml_str_list(mut out, indent, "x-kubernetes-list-map-keys", s.list_map_keys)
+    }
+    if s.map_type is .Some(mt) {
+        write_yaml_kv_str(mut out, indent, "x-kubernetes-map-type", mt.as_str())
     }
     if s.preserve_unknown_fields {
         write_yaml_kv_bool(mut out, indent, "x-kubernetes-preserve-unknown-fields", true)

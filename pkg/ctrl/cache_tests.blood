@@ -56,6 +56,11 @@ priv layer PerCrRequeueHandler(tracker: PerCrTracker): ReconcileHandler {
     }
 }
 
+/// `w` as a watch would report it.
+priv fn modified_event(w: TestWidget) -> marrow.kube.RawWatchEvent {
+    marrow.kube.RawWatchEvent.modified(std.json.encode(w), w.metadata.resource_version)
+}
+
 test "IMP-01 Informer.sync_once populates RawCache and ApiCached serves get and list with zero upstream reads" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
@@ -212,7 +217,7 @@ test "IMP-01 ApiCached write-through consistency for create, update, patch_statu
         provide { marrow.kube.Api.Memory(cluster) } {
             let live = marrow.kube.get<TestWidget>("default", "w-fin")?
             assert live.metadata.is_deleting()
-            let applied = inf.apply_watch_event(marrow.kube.WatchEvent.Modified(live))
+            let applied = inf.apply_watch_event(modified_event(live))?
             assert applied
         }
 
@@ -443,8 +448,8 @@ test "IMP-01 Controller.run_workers honors per-CR RequeueAfter delays without dr
             }
         }
 
-        assert metrics.reconcile_count("requeue-ctrl", "requeue_after") == 2
-        assert metrics.reconcile_count("requeue-ctrl", "ok") == 2
+        assert reconciles(metrics, "requeue-ctrl", "requeue_after") == 2
+        assert reconciles(metrics, "requeue-ctrl", "success") == 2
         tracker.state.with_mutex { mut st =>
             assert st.completed_order.len() == 2
             // fast-cr (5ms RequeueAfter) must finish its 2nd pass before slow-cr (40ms RequeueAfter)!
@@ -508,7 +513,7 @@ test "IMP-01 selector-bound informers never publish a partial scope or mutate sh
                 assert !cache.is_synced(gvr, "ns")
                 let got = marrow.kube.get<TestWidget>("ns", "b")?
                 assert got.metadata.name == "b"
-                assert inf.apply_watch_event(marrow.kube.WatchEvent.Modified(selected.clone()))
+                assert inf.apply_watch_event(modified_event(selected))?
                 assert cache.len(gvr) == 0
             }
         }

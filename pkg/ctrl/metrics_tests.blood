@@ -1,0 +1,463 @@
+namespace marrow.ctrl
+
+/// The value of `series`, or `-1` when it is absent or the text is not valid.
+priv fn sample(text: str, series: str) -> f64 {
+    match try marrow.core.MetricSamples.parse(text) {
+        .Ok(read) => read.value(series) ?? -1.0
+        .Err(_) => -1.0
+    }
+}
+
+priv fn reconciles(metrics: MetricsRegistry, controller: str, result: str) -> u64 {
+    sample(metrics.render_prometheus(), "controller_runtime_reconcile_total{controller=\"${controller}\",result=\"${result}\"}").to_u64()
+}
+
+/// Checks `family{controller="..."}` for each pair of a family, without `controller_runtime_`, and
+/// its value.
+priv fn check_controller(
+    read: marrow.core.MetricSamples,
+    controller: str,
+    expected: [(str, f64)],
+) needs { std.test.Asserts } {
+    for i in 0..expected.len {
+        let (family, value) = expected[i]
+        let got = read.value("controller_runtime_${family}{controller=\"${controller}\"}") ?? -1.0
+        if got != value { std.test.fail_msg("${family} of ${controller} is ${got}, not ${value}") }
+    }
+}
+
+/// The same for the metrics of a queue, without `workqueue_`.
+priv fn check_queue(
+    read: marrow.core.MetricSamples,
+    queue: str,
+    expected: [(str, f64)],
+) needs { std.test.Asserts } {
+    for i in 0..expected.len {
+        let (family, value) = expected[i]
+        let more = if family == "depth" { ",priority=\"\"" } else { "" }
+        let got = read.value("workqueue_${family}{name=\"${queue}\",controller=\"${queue}\"${more}}") ?? -1.0
+        if got != value { std.test.fail_msg("${family} of ${queue} is ${got}, not ${value}") }
+    }
+}
+
+/// The same for `controller_runtime_reconcile_total` by result.
+priv fn check_results(
+    read: marrow.core.MetricSamples,
+    controller: str,
+    expected: [(str, f64)],
+) needs { std.test.Asserts } {
+    for i in 0..expected.len {
+        let (result, value) = expected[i]
+        let got = read.value("controller_runtime_reconcile_total{controller=\"${controller}\",result=\"${result}\"}") ?? -1.0
+        if got != value { std.test.fail_msg("${result} of ${controller} is ${got}, not ${value}") }
+    }
+}
+
+priv fn pause_secs(secs: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.seconds(secs)) }
+
+test "The work queue metrics follow an item from add to done" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let metrics = MetricsRegistry.new()
+        defer MetricsRegistry.close(move metrics)
+        let queue = WorkQueue.new<str>(RateLimiterConfig.fast_for_tests())
+        defer WorkQueue.close(move queue)
+        report_queue_to(queue, metrics, add_controller(metrics, "q", 1))
+
+        // Read at the end, because a check in between could leave a ticket open.
+        let texts: Vec<str> = []
+        queue.add("a")
+        queue.add("a")
+        queue.add("b")
+        texts.push(metrics.render_prometheus())
+
+        pause_secs(2)
+        let popped = queue.try_pop()
+        let .Some(first) = move popped else { assert false; return }
+        pause_secs(3)
+        // `a` changes while it is processed: it counts as waiting again, and only once.
+        queue.add("a")
+        queue.add("a")
+        texts.push(metrics.render_prometheus())
+
+        // The retry is dropped because `a` is due anyway. client-go counts it all the same.
+        first.requeue()
+        texts.push(metrics.render_prometheus())
+
+        let popped_b = queue.try_pop()
+        let .Some(second) = move popped_b else { assert false; return }
+        second.requeue_after(std.time.seconds(5))
+        // Delayed items do not count as depth, and an add only counts once the item is ready.
+        texts.push(metrics.render_prometheus())
+        let popped_a = queue.try_pop()
+        let .Some(third) = move popped_a else { assert false; return }
+        texts.push(metrics.render_prometheus())
+        pause_secs(7)
+        promote_due(queue)
+        texts.push(metrics.render_prometheus())
+
+        // Without a delay it is an add and no retry.
+        third.requeue_after(std.time.seconds(0))
+        texts.push(metrics.render_prometheus())
+
+        // `b` was due 2 s ago, whenever that was noticed.
+        let popped_last = queue.try_pop()
+        let .Some(fourth) = move popped_last else { assert false; return }
+        texts.push(metrics.render_prometheus())
+
+        // An item that changed again is dropped when the queue shuts down meanwhile.
+        queue.add("b")
+        queue.shut_down()
+        fourth.requeue()
+        texts.push(metrics.render_prometheus())
+
+        let expected: Vec<Vec<(str, f64)>> = [
+            [("adds_total", 2.0), ("depth", 2.0), ("retries_total", 0.0)],
+            [
+                ("adds_total", 3.0), ("depth", 2.0),
+                ("queue_duration_seconds_count", 1.0), ("queue_duration_seconds_sum", 2.0),
+                ("work_duration_seconds_count", 0.0),
+                ("unfinished_work_seconds", 3.0), ("longest_running_processor_seconds", 3.0),
+            ],
+            [
+                ("adds_total", 3.0), ("depth", 2.0), ("retries_total", 1.0),
+                ("work_duration_seconds_count", 1.0), ("work_duration_seconds_sum", 3.0),
+                ("unfinished_work_seconds", 0.0), ("longest_running_processor_seconds", 0.0),
+            ],
+            [("adds_total", 3.0), ("depth", 1.0), ("retries_total", 2.0)],
+            [("adds_total", 3.0), ("depth", 0.0), ("queue_duration_seconds_sum", 7.0)],
+            [("adds_total", 4.0), ("depth", 1.0), ("retries_total", 2.0)],
+            [("adds_total", 5.0), ("depth", 2.0), ("retries_total", 2.0)],
+            [("adds_total", 5.0), ("depth", 1.0), ("queue_duration_seconds_sum", 9.0)],
+            [("adds_total", 6.0), ("depth", 1.0), ("retries_total", 2.0)],
+        ]
+        assert texts.len() == expected.len()
+        for i in 0..texts.len() { check_queue(marrow.core.MetricSamples.parse(texts[i])?, "q", expected[i]) }
+    }
+}
+
+/// Behaves as the name of the object says, on its first reconcile. Later ones succeed.
+priv layer PlayReconciler(lab: Lab, controller: str): ReconcileHandler {
+    fn finalizer_name() -> Option<str> { .None }
+    fn apply_raw(obj_json: str, _now_rfc3339: str) -> RawApplyResult fails { Error } {
+        let meta = marrow.core.peek_meta(obj_json) catch { err => fail Error.decode("play", std.text.show(err)) }
+        let name = meta.name_view(obj_json).to_owned()
+        let what = "${controller}/${name}"
+        let first = events_of(lab, what).is_empty()
+        note(lab, what)
+        let outcome: marrow.core.ReconcileOutcome = .Done
+        if first {
+            if name.starts_with("slow") { let _ = hold_cancelable(30u64 * SEC) }
+            if name == "fails" { fail Error.reconcile("once") }
+            if name == "terminal" { fail Error.permanent("for good") }
+            if name == "claims-timeout" {
+                fail Error.Timeout { controller: "x", key: marrow.core.NamespacedName.new("", ""), elapsed_ms: 1 }
+            }
+            if name == "again" { outcome = .Requeue }
+            if name == "later" { outcome = .RequeueAfter(std.time.seconds(5)) }
+            if name == "at-once" { outcome = .RequeueAfter(std.time.seconds(0)) }
+        }
+        RawApplyResult { outcome: outcome, updated_status_json: .None }
+    }
+    fn cleanup_raw(_obj_json: str, _now_rfc3339: str) -> marrow.core.CleanupOutcome fails { Error } { .Cleaned }
+}
+
+/// Runs a controller of sites with two workers and one of databases, and returns the metrics after
+/// `secs` virtual seconds.
+priv fn metrics_after(
+    sites: [str],
+    databases: [str],
+    options: RunOptions,
+    secs: i64,
+) -> str needs { std.tasks.Tasks, std.sys.Clock } fails { marrow.kube.Error } {
+    let cluster = lab_cluster()
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let lab = lab_new()
+    defer lab_close(move lab)
+    for i in 0..sites.len { let _ = cluster.seed<Site>("default", site_named("default", sites[i], "t"))? }
+    for i in 0..databases.len {
+        let _ = cluster.seed<Database>("default", Database { metadata: marrow.core.ObjectMeta.named("default", databases[i]) })?
+    }
+    let probes = ProbeRegistry.new()
+    defer ProbeRegistry.close(move probes)
+    let metrics = MetricsRegistry.new()
+    defer MetricsRegistry.close(move metrics)
+    let cache = RawCache.new()
+    defer RawCache.close(move cache)
+    let src = std.tasks.CancelSource.new()
+    defer src.close()
+    let tok = src.token()
+    provide { marrow.kube.Api.Memory(cluster), ApiCached(cache), std.Log.Null } {
+        scope {
+            let operator = fork {
+                try run_controllers(options, probes, metrics, cache, tok, [Part.Sites, Part.Databases]) { part, slot =>
+                    match part {
+                        .Databases => provide { PlayReconciler(lab, "database") } { slot.run(database_controller()) }
+                        _ => provide { PlayReconciler(lab, "site") } { slot.run(site_controller().with_concurrency(2)) }
+                    }
+                }
+            }
+            pause_secs(secs)
+            let text = metrics.render_prometheus()
+            src.cancel()
+            let _ = operator.join_ok()
+            text
+        }
+    }
+}
+
+test "Two controllers count every kind of result, each for itself" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let options = RunOptions.new("op")
+        options.reconcile_timeout = std.time.seconds(3)
+        let sites = ["ok", "slow", "fails", "terminal", "claims-timeout", "again", "later", "at-once"]
+        let read = marrow.core.MetricSamples.parse(metrics_after(sites, ["a", "b"], options, 12)?)?
+
+        check_results(read, "site", [("success", 7.0), ("error", 4.0), ("requeue", 2.0), ("requeue_after", 1.0)])
+        check_controller(read, "site", [
+            ("reconcile_errors_total", 4.0),
+            ("terminal_reconcile_errors_total", 1.0),
+            // The reconciler that fails with a timeout of its own does not count here.
+            ("reconcile_timeouts_total", 1.0),
+            // Errors are timed too: `slow` ran for the 3 s it was given.
+            ("reconcile_time_seconds_count", 14.0), ("reconcile_time_seconds_sum", 3.0),
+            ("max_concurrent_reconciles", 2.0), ("active_workers", 0.0),
+        ])
+        check_queue(read, "site", [
+            ("adds_total", 14.0), ("depth", 0.0),
+            // All but `at-once`, which came back without a delay, and `terminal`, which did not.
+            ("retries_total", 5.0),
+            ("queue_duration_seconds_count", 14.0), ("work_duration_seconds_count", 14.0),
+            ("work_duration_seconds_sum", 3.0), ("unfinished_work_seconds", 0.0),
+        ])
+
+        check_results(read, "database", [("success", 2.0), ("error", 0.0), ("requeue", 0.0), ("requeue_after", 0.0)])
+        check_controller(read, "database", [
+            ("reconcile_errors_total", 0.0), ("reconcile_time_seconds_count", 2.0),
+            ("max_concurrent_reconciles", 1.0),
+        ])
+        check_queue(read, "database", [("adds_total", 2.0), ("retries_total", 0.0), ("work_duration_seconds_count", 2.0)])
+    }
+}
+
+test "A scrape during reconciles shows the busy workers, what waits, and for how long" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let options = RunOptions.new("op")
+        options.reconcile_timeout = std.time.seconds(100)
+        // Each takes 30 s, and only two of the three can run.
+        let read = marrow.core.MetricSamples.parse(metrics_after(["slow", "slow-2", "slow-3"], ["slow"], options, 10)?)?
+        check_controller(read, "site", [("active_workers", 2.0), ("max_concurrent_reconciles", 2.0)])
+        check_queue(read, "site", [("adds_total", 3.0), ("depth", 1.0), ("queue_duration_seconds_count", 2.0)])
+        check_controller(read, "database", [("active_workers", 1.0), ("reconcile_time_seconds_count", 0.0)])
+        // They began within the first moments of the 10 s.
+        let total = read.value("workqueue_unfinished_work_seconds{name=\"site\",controller=\"site\"}") ?? -1.0
+        assert total > 19.8 && total <= 20.0
+        let longest = read.value("workqueue_longest_running_processor_seconds{name=\"site\",controller=\"site\"}") ?? -1.0
+        assert longest > 9.9 && longest <= 10.0
+    }
+}
+
+test "An object that becomes due while every worker is busy counts as waiting" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let options = RunOptions.new("op")
+        options.reconcile_timeout = std.time.seconds(100)
+        // The only worker puts `later` back for 5 s, and then has `slow` for 30 s.
+        let read = marrow.core.MetricSamples.parse(metrics_after([], ["later", "slow"], options, 11)?)?
+        check_queue(read, "database", [("adds_total", 3.0), ("depth", 1.0)])
+    }
+}
+
+test "Every counter of a controller starts at 0" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let text = metrics_after([], [], RunOptions.new("op"), 5)?
+        let read = marrow.core.MetricSamples.parse(text)?
+        for name in ["site", "database"] {
+            check_results(read, name, [("success", 0.0), ("error", 0.0), ("requeue", 0.0), ("requeue_after", 0.0)])
+            check_controller(read, name, [
+                ("reconcile_errors_total", 0.0), ("terminal_reconcile_errors_total", 0.0),
+                ("reconcile_timeouts_total", 0.0), ("reconcile_time_seconds_count", 0.0), ("active_workers", 0.0),
+            ])
+            check_queue(read, name, [
+                ("adds_total", 0.0), ("retries_total", 0.0), ("depth", 0.0), ("queue_duration_seconds_count", 0.0),
+                ("work_duration_seconds_count", 0.0), ("unfinished_work_seconds", 0.0),
+                ("longest_running_processor_seconds", 0.0),
+            ])
+        }
+        // Neither of these is known before it happens, as in controller-runtime.
+        assert !text.contains("rest_client_requests_total")
+        assert !text.contains("leader_election_master_status")
+        assert read.value("marrow_build_info{version=\"${version()}\",blood_version=\"${marrow.core.blood_version()}\"}") == .Some(1.0)
+    }
+}
+
+/// What `leader_election_master_status` says while the workload runs, once it is told to stop, and
+/// after `run_managed` has returned. A rival takes the lease away when `lose` is set.
+priv fn leader_values(lose: bool) -> Vec<f64> needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let cluster = make_lease_cluster()
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let probes = ProbeRegistry.new()
+    defer ProbeRegistry.close(move probes)
+    let metrics = MetricsRegistry.new()
+    defer MetricsRegistry.close(move metrics)
+    let src = std.tasks.CancelSource.new()
+    defer src.close()
+    let config = ManagerConfig.new("op").with_leader_election(
+        LeaseConfig.new("default", "op-leader", "pod-a").with_timings(6, 4, 1),
+    )
+    let gauge = "leader_election_master_status{name=\"op-leader\"}"
+    let seen: Vec<f64> = []
+    provide { marrow.kube.Api.Memory(cluster), std.Log.Null } {
+        let outcome = run_managed(config, probes, metrics, src.token()) { stop =>
+            seen.push(sample(metrics.render_prometheus(), gauge))
+            if lose {
+                let _ = try take_over_lease("op-leader", "rival")
+            } else {
+                src.cancel()
+            }
+            stop.wait()
+            pause_secs(2)
+            seen.push(sample(metrics.render_prometheus(), gauge))
+        }?
+        assert outcome == if lose { ManagerOutcome.LeaseLost } else { ManagerOutcome.Stopped }
+    }
+    seen.push(sample(metrics.render_prometheus(), gauge))
+    seen
+}
+
+test "leader_election_master_status is 1 exactly while this replica holds the lease" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        // A clean stop keeps the lease until the work has drained.
+        assert leader_values(false)? == [1.0, 1.0, 0.0]
+        // A lost lease is gone at once, also while work is still being stopped.
+        assert leader_values(true)? == [1.0, 0.0, 0.0]
+    }
+}
+
+test "A standby reports 0 for the lease and nothing for controllers that do not run" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        // The first LIST of a type takes 100 s, so this replica never asks for the lease.
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let lab = lab_new()
+        defer lab_close(move lab)
+        lab.state.with_mutex { mut st => st.slow.insert("sites", 100u64 * SEC) }
+        let seen = ""
+        let probes = ProbeRegistry.new()
+        defer ProbeRegistry.close(move probes)
+        let metrics = MetricsRegistry.new()
+        defer MetricsRegistry.close(move metrics)
+        let cache = RawCache.new()
+        defer RawCache.close(move cache)
+        let src = std.tasks.CancelSource.new()
+        defer src.close()
+        let tok = src.token()
+        provide { marrow.kube.Api.Memory(cluster), LabApi(lab), ApiCached(cache), std.Log.Null } {
+            scope {
+                let operator = fork {
+                    try run_controllers(leased_options(), probes, metrics, cache, tok, [Part.Sites]) { _part, slot =>
+                        provide { LabReconciler(lab, "site") } { slot.run(site_controller()) }
+                    }
+                }
+                pause_secs(5)
+                seen = metrics.render_prometheus()
+                src.cancel()
+                let _ = operator.join_ok()
+            }
+        }
+        assert sample(seen, "leader_election_master_status{name=\"op-leader\"}") == 0.0
+        assert !seen.contains("controller_runtime_") && !seen.contains("workqueue_")
+    }
+}
+
+/// Sends requests whose answers `script` knows through the real client.
+priv fn send_scripted(metrics: MetricsRegistry, script: marrow.kube.ScriptedTransport) {
+    let gvr = marrow.kube.Resource.gvr<TestWidget>()
+    // The same `provide` as in a generated operator.
+    provide { marrow.kube.Transport.Scripted(script), std.Log.Null } {
+        provide { marrow.kube.Api.Live, ApiMetrics(metrics) } {
+            for _ in 0..2 { let _ = try marrow.kube.Api.get(gvr, "default", "a") }
+            let _ = try marrow.kube.Api.apply(gvr, "default", "a", marrow.core.ApplyOptions.new("me"), "{}")
+            let _ = try marrow.kube.Api.update_status(gvr, "default", "a", "{}")
+            let _ = try marrow.kube.Api.create(gvr, "default", "{}")
+            // Never leaves the process, so it is no request.
+            let _ = try marrow.kube.Api.get(gvr, "default", "")
+            for _ in 0..3 {
+                let opened = try marrow.kube.Api.watch(gvr, "default", marrow.kube.WatchOptions.new())
+                match move opened {
+                    .Ok(handle) => marrow.kube.WatchHandle.close(move handle)
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+test "rest_client_requests_total has the real status of every request" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let script = marrow.kube.ScriptedTransport.new()
+        defer marrow.kube.ScriptedTransport.close(move script)
+        script.push_response(marrow.kube.HttpResponse.new(200, "{}"))
+        script.push_response(marrow.kube.HttpResponse.new(404, ""))
+        script.push_response(marrow.kube.HttpResponse.new(201, "{}"))
+        script.push_response(marrow.kube.HttpResponse.new(409, ""))
+        script.push_error(.Timeout { detail: "" })
+        script.push_stream(200, [], [])
+        script.push_stream(410, [], [])
+        script.push_stream_error(.ConnectionFailed { detail: "" })
+        let metrics = MetricsRegistry.new()
+        defer MetricsRegistry.close(move metrics)
+        metrics.set_api_server("https://user:secret@10.96.0.1:443/prefix?x=@y")
+        send_scripted(metrics, script)
+        let read = marrow.core.MetricSamples.parse(metrics.render_prometheus())?
+        let total = 0.0f64
+        for (code, method, count) in [
+            ("200", "GET", 2.0f64), ("404", "GET", 1.0f64), ("201", "PATCH", 1.0f64), ("409", "PUT", 1.0f64),
+            ("<error>", "POST", 1.0f64), ("410", "GET", 1.0f64), ("<error>", "GET", 1.0f64),
+        ] {
+            let got = read.value("rest_client_requests_total{code=\"${code}\",method=\"${method}\",host=\"10.96.0.1:443\"}") ?? -1.0
+            if got != count { std.test.fail_msg("${code} ${method} is ${got}, not ${count}") }
+            total += got
+        }
+        assert total == 8.0
+    }
+}
+
+test "url_host keeps the port and drops everything else" {
+    for (url, host) in [
+        ("https://10.96.0.1:443", "10.96.0.1:443"), ("https://[fd00::1]:6443/", "[fd00::1]:6443"),
+        ("https://api.example.com/k8s/clusters/c1", "api.example.com"), ("http://u:p@localhost:8001", "localhost:8001"),
+        ("localhost:8001", "localhost:8001"),
+    ] {
+        assert url_host(url) == host
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_without_allocating(q: QueueMetrics) {
+    queue_added(q, 1)
+    queue_taken(q, 0, 0, 5)
+    queue_done(q, 0, 5, 9)
+    count_reconcile(q.registry, q.controller, .Success, 4)
+    count_request(q.registry, "200", "GET")
+}
+
+test "Counting allocates nothing once a series exists, and names are escaped" {
+    let metrics = MetricsRegistry.new()
+    defer MetricsRegistry.close(move metrics)
+    let odd = "a\"b\\c\nd"
+    let q = QueueMetrics { registry: metrics.share(), controller: add_controller(metrics, odd, 1) }
+    count_request(metrics, "200", "GET")
+    queue_taken(q, 0, 0, 5)
+    queue_done(q, 0, 5, 9)
+    count_without_allocating(q)
+    release_queue_metrics(.Some(move q))
+    assert add_controller(metrics, odd, 3) == 0
+    check_controller(marrow.core.MetricSamples.parse(metrics.render_prometheus())?, "a\\\"b\\\\c\\nd", [("reconcile_time_seconds_count", 1.0), ("max_concurrent_reconciles", 3.0)])
+}

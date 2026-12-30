@@ -1,0 +1,230 @@
+namespace marrow.core
+
+/// Why a text is not valid in the Prometheus text format.
+@derive(std.Eq, std.Show)
+pub struct MetricFormatError {
+    /// The line at fault, counted from 1.
+    pub line: u64,
+    /// What is wrong with it.
+    pub detail: str,
+}
+
+/// Metrics read back from the Prometheus text format, for tests. `parse` is stricter than a scraper:
+/// it also refuses what `promtool check metrics` complains about.
+pub struct MetricSamples {
+    /// Type by family.
+    priv kinds: Map<str, str>,
+    /// Value by time series, spelled as in the text.
+    priv values: Map<str, f64>,
+}
+
+/// Returns the value of a time series, for example `up{job="a"}`, spelled exactly as in the text.
+pub fn MetricSamples.value(s: MetricSamples, series: str) -> Option<f64> { s.values.lookup(series) }
+
+/// Returns the type of a family: `counter`, `gauge` or `histogram`.
+pub fn MetricSamples.kind(s: MetricSamples, family: str) -> Option<str> { s.kinds.lookup(family) }
+
+/// Returns the names of all families, sorted.
+pub fn MetricSamples.families(s: MetricSamples) -> Vec<str> {
+    let names = s.kinds.keys_view().to_vec()
+    names.sort()
+    names
+}
+
+/// `parse` adds the line.
+priv fn wrong(detail: str) -> MetricFormatError { MetricFormatError { line: 0, detail: detail.clone() } }
+
+/// One line `name{labels} value`, taken apart.
+priv struct SampleLine {
+    name: str,
+    /// Names and values of the labels, without `le`, as text to compare series with.
+    others: str,
+    le: Option<str>,
+    series: str,
+    value: f64,
+}
+
+/// The buckets of one histogram series as far as they have been read.
+priv struct OpenHistogram {
+    others: str,
+    limit: f64,
+    total: f64,
+    closed: bool,
+    summed: bool,
+    complete: bool,
+}
+
+/// The family whose lines are being read.
+priv struct OpenFamily {
+    name: str,
+    kind: str,
+    samples: u64,
+    histogram: Option<OpenHistogram>,
+}
+
+priv fn is_name(s: str, colon: bool) -> bool {
+    if s.is_empty() || (s.byte(0) >= '0' && s.byte(0) <= '9') { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || (colon && b == ':')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Checks that every backslash in `s` starts one of the escapes in `allowed`.
+priv fn check_escapes(s: str, allowed: str) fails { MetricFormatError } {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\\' {
+            i += 1
+            if i >= s.len() || !allowed.contains("${s[i..(i + 1)]}") { fail wrong("unknown escape") }
+        }
+        i += 1
+    }
+}
+
+priv fn read_sample(line: str) -> SampleLine fails { MetricFormatError } {
+    let n = line.len()
+    let i = 0u64
+    while i < n && line.byte(i) != '{' && line.byte(i) != ' ' { i += 1 }
+    let name = "${line[0..i]}"
+    if !is_name(name, true) { fail wrong("bad metric name '${name}'") }
+    let others = ""
+    let le: Option<str> = .None
+    if i < n && line.byte(i) == '{' {
+        i += 1
+        let seen = Set.new<str>()
+        while i < n && line.byte(i) != '}' {
+            let start = i
+            while i < n && line.byte(i) != '=' { i += 1 }
+            let label = "${line[start..i]}"
+            if !is_name(label, false) { fail wrong("bad label name '${label}'") }
+            if !seen.insert(label.clone()) { fail wrong("label '${label}' twice") }
+            if i + 1 >= n || line.byte(i + 1) != '"' { fail wrong("label '${label}' without a quoted value") }
+            i += 2
+            let from = i
+            while i < n && line.byte(i) != '"' { i += if line.byte(i) == '\\' { 2u64 } else { 1u64 } }
+            if i >= n { fail wrong("label '${label}' does not end") }
+            let value = "${line[from..i]}"
+            check_escapes(value, "\\\"n")?
+            i += 1
+            if label == "le" { le = .Some(value.clone()) } else { others.push("${label}=\"${value}\",") }
+            if i < n && line.byte(i) == ',' {
+                i += 1
+            } else if i >= n || line.byte(i) != '}' {
+                fail wrong("expected ',' or '}' after label '${label}'")
+            }
+        }
+        if i >= n { fail wrong("labels do not end") }
+        i += 1
+    }
+    let series = "${line[0..i]}"
+    if i >= n || line.byte(i) != ' ' { fail wrong("no space before the value") }
+    let text = "${line[(i + 1)..n]}"
+    let value = std.num.parse_f64(text) catch { _ => fail wrong("bad value '${text}'") }
+    SampleLine { name: move name, others: move others, le: move le, series: move series, value: value }
+}
+
+/// Follows the lines of one histogram series: buckets with rising limits and counts up to `+Inf`,
+/// then the sum, then the count, which must match.
+priv fn follow_histogram(mut family: OpenFamily, sample: SampleLine) fails { MetricFormatError } {
+    let part = "${sample.name[family.name.len()..sample.name.len()]}"
+    if part == "_bucket" {
+        let .Some(le) = sample.le else { fail wrong("bucket without le") }
+        let inf = le == "+Inf"
+        let limit = if inf { 0.0f64 } else { std.num.parse_f64(le) catch { _ => fail wrong("bad le '${le}'") } }
+        if family.histogram is .Some(h) {
+            if !h.closed {
+                if h.others != sample.others { fail wrong("the buckets before have no +Inf") }
+                if !inf && limit <= h.limit { fail wrong("bucket limits do not rise") }
+                if sample.value < h.total { fail wrong("bucket counts fall") }
+            } else if !h.complete {
+                fail wrong("no _sum and _count after the buckets")
+            }
+        }
+        family.histogram = .Some(OpenHistogram {
+            others: sample.others.clone(), limit: limit, total: sample.value, closed: inf,
+            summed: false, complete: false,
+        })
+        return
+    }
+    let .Some(h) = family.histogram.clone() else { fail wrong("${part} before any bucket") }
+    if !h.closed || h.others != sample.others { fail wrong("${part} without a +Inf bucket") }
+    if part == "_sum" {
+        h.summed = true
+    } else if part == "_count" {
+        if !h.summed { fail wrong("_count without a _sum before it") }
+        if sample.value != h.total { fail wrong("_count differs from the +Inf bucket") }
+        h.complete = true
+    } else {
+        fail wrong("not a part of a histogram")
+    }
+    family.histogram = .Some(move h)
+}
+
+priv fn close_family(family: OpenFamily) fails { MetricFormatError } {
+    if family.samples == 0u64 { fail wrong("family ${family.name} has no samples") }
+    if family.histogram is .Some(h) {
+        if !h.complete { fail wrong("histogram ${family.name} does not end") }
+    }
+}
+
+priv fn read_line(line: str, mut out: MetricSamples, mut open: Option<OpenFamily>) fails { MetricFormatError } {
+    if line.starts_with("# HELP ") {
+        if open is .Some(before) { close_family(before)? }
+        let rest = "${line[7..line.len()]}"
+        let cut = rest.find(" ") catch { std.NotFound {} => fail wrong("HELP without a text") }
+        let name = "${rest[0..cut]}"
+        if !is_name(name, true) { fail wrong("bad metric name '${name}'") }
+        check_escapes("${rest[cut..rest.len()]}", "\\n")?
+        if out.kinds.contains(name) { fail wrong("family ${name} twice") }
+        open = .Some(OpenFamily { name: move name, kind: "", samples: 0, histogram: .None })
+        return
+    }
+    let .Some(family) = open.clone() else { fail wrong("a line before the first HELP") }
+    if line.starts_with("# TYPE ") {
+        let words = line.split(" ")
+        if words.len() != 4 || words[2] != family.name { fail wrong("TYPE does not follow its HELP") }
+        if !family.kind.is_empty() { fail wrong("TYPE twice") }
+        if words[3] != "counter" && words[3] != "gauge" && words[3] != "histogram" { fail wrong("unknown type '${words[3]}'") }
+        if (words[3] == "counter") != family.name.ends_with("_total") { fail wrong("only counters end in _total") }
+        family.kind = words[3].clone()
+        out.kinds.insert(family.name.clone(), family.kind.clone())
+        open = .Some(move family)
+        return
+    }
+    if family.kind.is_empty() { fail wrong("a sample without TYPE") }
+    let sample = read_sample(line)?
+    if family.kind == "histogram" {
+        if !sample.name.starts_with(family.name) { fail wrong("sample of another family") }
+        follow_histogram(mut family, sample)?
+    } else {
+        if sample.name != family.name { fail wrong("sample of another family") }
+        if sample.le is .Some(_) { fail wrong("le outside a histogram") }
+        if family.kind == "counter" && sample.value < 0.0 { fail wrong("negative counter") }
+    }
+    if out.values.contains(sample.series) { fail wrong("time series twice") }
+    out.values.insert(sample.series.clone(), sample.value)
+    family.samples += 1
+    open = .Some(move family)
+}
+
+/// Reads metrics in the Prometheus text format 0.0.4.
+pub fn MetricSamples.parse(text: str) -> MetricSamples fails { MetricFormatError } {
+    let out = MetricSamples { kinds: Map.new<str, str>(), values: Map.new<str, f64>() }
+    let open: Option<OpenFamily> = .None
+    let lines = text.split("\n")
+    let last = lines.len() - 1
+    if !lines[last].is_empty() { fail MetricFormatError { line: last + 1, detail: "no newline at the end" } }
+    for i in 0..last {
+        read_line(lines[i], mut out, mut open) catch {
+            err => fail MetricFormatError { line: i + 1, detail: err.detail.clone() }
+        }
+    }
+    if open is .Some(family) {
+        close_family(family) catch { err => fail MetricFormatError { line: last, detail: err.detail.clone() } }
+    }
+    move out
+}

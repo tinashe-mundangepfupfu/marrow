@@ -209,3 +209,42 @@ test "handle_mutate allows a DELETE without an object and does not call the auth
         }
     }
 }
+
+/// The message of a refusal with code 422 for this request, else an empty text.
+priv fn refusal_of(answer: str) -> str fails { Error } {
+    let review = parse_admission_review(answer)?
+    let .Some(resp) = review.response else { return "" }
+    let .Some(status) = resp.status else { return "" }
+    if resp.allowed || resp.uid != "uid-bad" || status.code != 422u16 { return "" }
+    status.message.clone()
+}
+
+priv fn allow_widget(review: str) -> str fails { Error } {
+    handle_validate<TestWidget>(review) { _obj, _old, _op => ValidationDecision.allow() }?
+}
+
+test "An object that does not fit the type is refused with the reason, not with an HTTP error" {
+    let good = "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx\"}}"
+    let bad = "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx\",\"replicas\":\"many\"}}"
+    let deep = "{\"spec\":${std.text.repeat("[", 70)}${std.text.repeat("]", 70)}}"
+
+    let create = make_review_json("uid-bad", "CREATE", bad, .None)
+    let mutated = refusal_of(handle_mutate<TestWidget>(create) { obj, _op => obj.clone() }?)?
+    assert mutated.contains("the object does not fit its type")
+    assert mutated.contains("replicas")
+    assert refusal_of(allow_widget(create)?)?.contains("the object does not fit its type")
+
+    let update = make_review_json("uid-bad", "UPDATE", good, .Some(bad))
+    assert refusal_of(allow_widget(update)?)?.contains("the stored object does not fit its type")
+    // Defaulting does not need the stored object, so it does not stand in the way of a repair.
+    let repaired = parse_admission_review(handle_mutate<TestWidget>(update) { obj, _op => obj.clone() }?)?
+    let .Some(resp) = repaired.response else { assert false; return }
+    assert resp.allowed
+
+    for review in [make_review_json("uid-bad", "CREATE", deep, .None), make_review_json("uid-bad", "UPDATE", good, .Some(deep))] {
+        assert refusal_of(handle_mutate<TestWidget>(review) { obj, _op => obj.clone() }?)?.contains("nesting exceeds maximum depth")
+        assert refusal_of(allow_widget(review)?)?.contains("nesting exceeds maximum depth")
+        assert refusal_of(handle_validate_raw(review) { _req => ValidationDecision.allow() }?)?.contains("nesting exceeds maximum depth")
+        assert refusal_of(handle_validate_with_schema(review, marrow.schema.Schema.object())?)?.contains("nesting exceeds maximum depth")
+    }
+}

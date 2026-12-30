@@ -7,7 +7,7 @@
 # Each scenario uses its own cluster, so they can run in parallel.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export IMG=${IMG:-ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.4.1}
+export IMG=${IMG:-ghcr.io/tinashe-mundangepfupfu/marrow-cronjob:0.5.0}
 case ${1:-all} in
     all) for part in installer helm webhook; do scripts/e2e-kind.sh "$part"; done; exit ;;
     installer|helm|webhook) scenario=$1 ;;
@@ -82,7 +82,7 @@ pod_metrics() {
 leader_pods() {
     local pod
     for pod in $(pods); do
-        if pod_metrics "$pod" | grep -Eq '^marrow_leader\{.*\} 1$'; then echo "$pod"; fi
+        if pod_metrics "$pod" | grep -Eq '^leader_election_master_status\{.*\} 1$'; then echo "$pod"; fi
     done
 }
 lease_holder() { k get lease "$name-leader" -o jsonpath='{.spec.holderIdentity}' 2>/dev/null; }
@@ -186,6 +186,23 @@ YAML
     then die "invalid CronJob accepted"; fi
     grep -q 'failedJobsHistoryLimit' "$tmp/invalid"
 
+    # The API server stores the defaults of the type, and accepts a status without times.
+    k create -f - <<YAML
+apiVersion: batch.example.io/v1
+kind: CronJob
+metadata: {name: sparse}
+spec: {schedule: "0 0 1 1 *"}
+YAML
+    k wait --for=condition=Ready "$crd/sparse" --timeout=60s
+    k get "$crd/sparse" -o json | python3 -I -c '
+import json, sys
+found = json.load(sys.stdin)
+wanted = {"schedule": "0 0 1 1 *", "concurrencyPolicy": "Allow", "suspend": False, "successfulJobsHistoryLimit": 3,
+          "failedJobsHistoryLimit": 1, "jobImage": "busybox:latest"}
+if found["spec"] != wanted: sys.exit("FAIL: defaults " + str(found["spec"]))
+if "lastScheduleTime" in found["status"]: sys.exit("FAIL: status " + str(found["status"]))'
+    k delete "$crd/sparse" --timeout=60s
+
     # Use the already loaded runtime image for the child too. No registry pull. Keep every Job, so
     # that check_ticks can count them.
     k create -f - <<YAML
@@ -211,14 +228,14 @@ YAML
     eventually 30 one_leader_holds_lease
     leader=$(lease_holder)
     pod_metrics "$leader" > "$tmp/metrics"
-    grep -E '^process_resident_memory_bytes |^marrow_reconcile_total|^marrow_leader' "$tmp/metrics"
+    grep -E '^process_resident_memory_bytes |^controller_runtime_reconcile_total|^leader_election_master_status' "$tmp/metrics"
     grep -q '^process_resident_memory_bytes ' "$tmp/metrics"
-    grep -q '^marrow_reconcile_duration_seconds_count' "$tmp/metrics"
-    # An active CronJob ends each reconcile by asking for the next tick, so "ok" alone misses it.
-    grep -Eq '^marrow_reconcile_total\{.*result="(ok|requeue_after)".*\} [1-9]' "$tmp/metrics"
+    grep -q '^controller_runtime_reconcile_time_seconds_count' "$tmp/metrics"
+    # An active CronJob ends each reconcile by asking for the next tick, so "success" alone misses it.
+    grep -Eq '^controller_runtime_reconcile_total\{.*result="(success|requeue_after)".*\} [1-9]' "$tmp/metrics"
     grep -q '^marrow_informer_last_contact_age_seconds' "$tmp/metrics"
     for pod in $(other_pod "$leader"); do
-        pod_metrics "$pod" | grep -E '^marrow_leader\{.*\} 0$'
+        pod_metrics "$pod" | grep -E '^leader_election_master_status\{.*\} 0$'
     done
 }
 
@@ -378,13 +395,13 @@ make_certificate() {
         -subj "/CN=$hook.$ns.svc" -addext "subjectAltName=DNS:$hook.$ns.svc" 2>/dev/null
 }
 base64_line() { base64 < "$1" | tr -d '\n'; }
-# Submits a CronJob without storing it. Arguments: name, schedule, namespace.
+# Submits a CronJob without storing it. Arguments: name, schedule, namespace, history limit.
 try_cronjob() {
     k --namespace "${3:-$ns}" create --dry-run=server -o json -f - 2>&1 <<YAML
 apiVersion: batch.example.io/v1
 kind: CronJob
 metadata: {name: $1}
-spec: {schedule: "$2", jobImage: " "}
+spec: {schedule: "$2", jobImage: " ", successfulJobsHistoryLimit: ${4:-3}}
 YAML
 }
 is_defaulted() { [[ "$(try_cronjob "$1" '0 0 1 1 *')" == *'"jobImage": "busybox:latest"'* ]]; }
@@ -392,6 +409,12 @@ is_rejected() {
     local answer
     if answer=$(try_cronjob bad '99 99 * * *'); then return 1; fi
     [[ "$answer" == *'vcronjob.batch.example.io'*"invalid cron expression '99 99 * * *'"* ]]
+}
+# Defaulting runs before the API server checks the CRD schema, so the webhook has to say what is wrong.
+is_out_of_bounds() {
+    local answer
+    if answer=$(try_cronjob bad '0 0 1 1 *' "$ns" 101); then return 1; fi
+    [[ "$answer" == *'"mcronjob.batch.example.io" denied the request'*'self <= 100'* ]]
 }
 webhooks_reloaded() {
     local pod
@@ -428,6 +451,7 @@ check_webhooks() {
     k rollout status "deployment/$hook" --timeout=60s
     eventually 20 is_defaulted sparse
     eventually 20 is_rejected
+    is_out_of_bounds || die "no reason for a value outside its bounds: $(try_cronjob bad '0 0 1 1 *' "$ns" 101)"
     answer=$(try_cronjob elsewhere '99 99 * * *' default) || die "a CronJob in another namespace was rejected: $answer"
 
     step 'NetworkPolicy keeps other Pods out'

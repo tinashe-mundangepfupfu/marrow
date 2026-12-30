@@ -1,7 +1,7 @@
 namespace marrow.cli
 
 priv const README_FILE: str = "README.md"
-priv const VENDORED: [str; 9] = ["core", "schema", "kube", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls", "ctrl_http"]
+priv const VENDORED: [str; 10] = ["core", "schema", "kube", "k8s", "ctrl", "verify", "webhook", "kube_http", "kube_ffitls", "ctrl_http"]
 priv const WEBHOOK_VENDORED: [str; 2] = ["webhook_http", "webhook_tls"]
 
 priv fn vendored_packages(cfg: ProjectConfig) -> Vec<str> {
@@ -40,49 +40,55 @@ priv fn render_workspace_blood(cfg: ProjectConfig) -> str {
     out
 }
 
-priv fn manager_spec(cfg: ProjectConfig, api: ApiEntry) -> ManagerSpec {
+priv fn manager_spec(cfg: ProjectConfig) -> ManagerSpec {
     let slug = ident_slug(cfg.name)
-    let snake = camel_to_snake(api.kind)
+    let parts: Vec<ManagerPart> = []
+    for i in 0..cfg.apis.len() {
+        let kind = cfg.apis[i].kind
+        parts.push(ManagerPart {
+            kind: kind.clone(),
+            reconciler: "${slug}.reconciler.${kind}Reconciler",
+            spec: "${slug}.reconciler.${camel_to_snake(kind)}_controller()",
+        })
+    }
     ManagerSpec {
         package_name: "${slug}_manager",
         code_ns: "${slug}.manager",
         name: cfg.name.clone(),
-        kind: api.kind.clone(),
-        kind_type: "${slug}.reconciler.${api.kind}",
-        child_type: .None,
-        reconciler: "${slug}.reconciler.${api.kind}Reconciler",
-        crd: "${slug}.reconciler.${snake}_crd()",
-        rbac: "${slug}.reconciler.${snake}_rbac(\"${cfg.name}-manager-role\")",
+        title: cfg.name.clone(),
+        parts: move parts,
+        crds: "${slug}.reconciler.operator_crds()",
+        rbac: "${slug}.reconciler.operator_role(\"${cfg.name}-manager-role\")",
         version: "${slug}.reconciler.version()",
         api_package: "${slug}_reconciler",
     }
 }
 
-priv fn webhook_spec(cfg: ProjectConfig, wh: WebhookEntry) -> WebhookSpec {
+/// One server answers the webhooks of every API.
+priv fn webhook_spec(cfg: ProjectConfig) -> WebhookSpec {
     let slug = ident_slug(cfg.name)
-    let snake = camel_to_snake(wh.kind)
     let routes: Vec<WebhookRoute> = []
-    if wh.defaulting {
-        routes.push(WebhookRoute {
-            name: "mutate",
-            handler: "${slug}.reconciler.handle_mutate_${snake}",
-            path: "${slug}.reconciler.${snake}_mutate_path",
-        })
-    }
-    if wh.validating {
-        routes.push(WebhookRoute {
-            name: "validate",
-            handler: "${slug}.reconciler.handle_validate_${snake}",
-            path: "${slug}.reconciler.${snake}_validate_path",
-        })
+    let kinds: Vec<str> = []
+    for i in 0..cfg.webhooks.len() {
+        let wh = cfg.webhooks[i]
+        let snake = camel_to_snake(wh.kind)
+        kinds.push(wh.kind.clone())
+        for verb in ["mutate", "validate"] {
+            if !(if verb == "mutate" { wh.defaulting } else { wh.validating }) { continue }
+            routes.push(WebhookRoute {
+                name: "${verb}_${snake}",
+                handler: "${slug}.reconciler.handle_${verb}_${snake}",
+                path: "${slug}.reconciler.${snake}_${verb}_path",
+            })
+        }
     }
     WebhookSpec {
         package_name: "${slug}_webhook",
         code_ns: "${slug}.webhook",
         name: "${cfg.name}-webhook",
-        kind: wh.kind.clone(),
+        kind: std.text.join(kinds, "`, `"),
         title: cfg.name.clone(),
-        routes: routes,
+        routes: move routes,
         version: "${slug}.reconciler.version()",
         api_package: "${slug}_reconciler",
     }
@@ -100,12 +106,13 @@ priv fn render_project_files(cfg: ProjectConfig) -> Vec<GeneratedFile> {
         files.push(generated_file("cmd/manager/package.blood", render_stub_package(slug)))
         files.push(generated_file("cmd/manager/main.blood", render_stub_main(slug, cfg.name)))
     } else {
-        let manager = manager_spec(cfg, cfg.apis[0])
+        let manager = manager_spec(cfg)
+        files.push(generated_file(OPERATOR_FILE, render_operator_blood(cfg)))
         files.push(generated_file("cmd/manager/package.blood", render_manager_package(manager)))
         files.push(generated_file("cmd/manager/main.blood", render_manager_main(manager)))
     }
     if !cfg.webhooks.is_empty() {
-        let webhook = webhook_spec(cfg, cfg.webhooks[0])
+        let webhook = webhook_spec(cfg)
         files.push(generated_file("cmd/webhook/package.blood", render_webhook_package(webhook)))
         files.push(generated_file("cmd/webhook/main.blood", render_webhook_main(webhook)))
     }
@@ -172,6 +179,7 @@ priv fn push_vendor_commands(mut out: str, cfg: ProjectConfig) {
 /// exactly as written, from the project directory.
 priv fn render_readme(cfg: ProjectConfig) -> str {
     let name = cfg.name
+    let has_webhooks = !cfg.webhooks.is_empty()
     let out: str = ""
     out.push("# ${name}\n\n")
     if cfg.apis.is_empty() {
@@ -182,13 +190,18 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
         out.push("This file then lists every command up to a running operator on kind.\n")
         return out
     }
-    let api = cfg.apis[0]
-    let snake = camel_to_snake(api.kind)
-    let resource = "${api.plural}.${api.group}"
-    out.push("A Kubernetes operator for `${api.kind}` (`${api.group}/${api.version}`), built with Marrow ${marrow.core.version()} and Blood ${cfg.toolchain}.\n\n")
-    out.push("- `pkg/reconciler/${snake}_types.blood`: the fields, their schema and the permissions of the operator\n")
-    out.push("- `pkg/reconciler/${snake}_reconciler.blood`: what the operator does\n")
-    out.push("- `cmd/manager`: the program that runs in the cluster\n\n")
+    let names: Vec<str> = []
+    for i in 0..cfg.apis.len() {
+        names.push("`${cfg.apis[i].kind}` (`${cfg.apis[i].group}/${cfg.apis[i].version}`)")
+    }
+    out.push("A Kubernetes operator for ${std.text.join(names, " and ")}, built with Marrow ${marrow.core.version()} and Blood ${cfg.toolchain}.\n\n")
+    for i in 0..cfg.apis.len() {
+        let snake = camel_to_snake(cfg.apis[i].kind)
+        out.push("- `pkg/reconciler/${snake}_types.blood`: the fields of `${cfg.apis[i].kind}`, their schema and the permissions that it needs\n")
+        out.push("- `pkg/reconciler/${snake}_reconciler.blood`: what the operator does for it and what it watches\n")
+    }
+    out.push("- `cmd/manager`: the program that runs in the cluster, with one controller for each API\n\n")
+    out.push("As generated, the operator keeps the `message` of each object in a ConfigMap. Replace that with your own work. `marrow.k8s` has the types of 17 Kubernetes kinds, such as Deployment and Service.\n\n")
 
     out.push("## Prepare\n\n")
     out.push("You need Blood, Clang, the libcurl headers, Docker, kind, kubectl, Python 3, `marrow` on your `PATH`, and `MARROW` set to a Marrow ${marrow.core.version()} checkout. Run everything from this directory.\n\n")
@@ -201,66 +214,128 @@ priv fn render_readme(cfg: ProjectConfig) -> str {
     out.push("marrow verify\n")
     out.push("marrow doctor\n")
     out.push("```\n\n")
-    out.push("To add a field, add it to `${api.kind}Spec` and to `${snake}_spec_schema()` in `${snake}_types.blood`.\n\n")
+    out.push("- To add a field, add it to the `Spec` type in the `_types.blood` file. The CRD, the webhook and the operator follow it. A pattern or a CEL rule goes into the `_spec_schema()` function there. `$$MARROW/docs/SCHEMAS.md` lists all rules.\n")
+    out.push("- To add another API, run `marrow create api` again with another `--kind`.\n\n")
 
     out.push("## Run on kind\n\n")
     out.push("Build the image. This compiles the operator for Linux inside Docker.\n\n")
     out.push("```sh\n")
     out.push("docker build -t ${name}:dev .\n")
     out.push("```\n\n")
-    if api.scope == "Cluster" {
-        out.push("`${api.kind}` is cluster-scoped, and the deployment generator supports namespaced APIs only. Write your own Deployment in the namespace `${name}-system`:\n\n")
+    if needs_cluster_role(cfg) {
+        out.push("This project has a cluster-scoped API, and the deployment generator supports namespaced APIs only. Write your own Deployment in the namespace `${name}-system`:\n\n")
         out.push("- Bind `config/rbac/role.yaml` to its service account with a ClusterRoleBinding.\n")
         out.push("- Bind `config/rbac/leader-role.yaml` with a RoleBinding. It allows leader election in that namespace only.\n")
         out.push("- Pass `--probe-addr 0.0.0.0:8081`. The manager serves `/healthz`, `/readyz` and `/metrics` there.\n")
         out.push("- For two replicas, also pass `--leader-elect`. The lease is kept in the namespace of the pod.\n")
-        push_webhook_readme(mut out, cfg)
+        if has_webhooks {
+            out.push("- The image also contains `/webhook`, the HTTPS server for your webhooks. See `docs/WEBHOOKS.md` in the Marrow checkout.\n")
+        }
         return out
     }
     let ns = "${name}-system"
     let kubectl = "kubectl --context kind-${name} -n ${ns}"
     out.push("Generate `deploy/`, with a Kustomize directory and a Helm chart that run two replicas with leader election. An existing `deploy/` is never overwritten: move it aside to generate it again.\n\n")
+    if has_webhooks {
+        out.push("The webhook server needs a certificate. The commands below create a self-signed one for a first try. With cert-manager, continue at \"Webhooks with cert-manager\" at the end instead.\n\n")
+    }
+    let certs = if has_webhooks { " --webhook-certs secret" } else { "" }
     out.push("```sh\n")
-    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --leader-elect\n")
+    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev${certs}\n")
     out.push("```\n\n")
     out.push("Create a cluster and install the operator. The operator watches the namespace `${ns}`.\n\n")
     out.push("```sh\n")
     out.push("kind create cluster --name ${name} --wait 120s\n")
     out.push("kind load docker-image ${name}:dev --name ${name}\n")
+    if has_webhooks {
+        push_webhook_secret(mut out, name, kubectl)
+    }
     out.push("kubectl --context kind-${name} apply -k deploy/config\n")
     out.push("${kubectl} rollout status deployment/${name} --timeout=180s\n")
     out.push("```\n\n")
-    out.push("Create a `${api.kind}` and wait for the operator to report it ready.\n\n")
-    out.push("```sh\n")
-    out.push("${kubectl} apply -f - <<'EOF'\n")
-    out.push("apiVersion: ${api.group}/${api.version}\n")
-    out.push("kind: ${api.kind}\n")
-    out.push("metadata:\n")
-    out.push("  name: sample\n")
-    out.push("spec:\n")
-    out.push("  replicas: 2\n")
-    out.push("EOF\n")
-    out.push("${kubectl} wait --for=condition=Ready ${resource}/sample --timeout=60s\n")
-    out.push("```\n\n")
+    if has_webhooks {
+        out.push("Register the webhooks only when their server is ready. While a registered webhook does not answer, creating and updating your objects fails.\n\n")
+        out.push("```sh\n")
+        push_webhook_registration(mut out, name, kubectl)
+        out.push("```\n\n")
+        out.push("Keep this order for upgrades. To remove the operator, first run `kubectl delete -k deploy/registration`. The private key is still in the temporary directory `$$tls`; delete it when you no longer need it.\n\n")
+    }
+    let samples: Vec<str> = []
+    for i in 0..cfg.apis.len() {
+        let api = cfg.apis[i]
+        let sample = "${api.plural}.${api.group}/sample"
+        out.push("Create a `${api.kind}`, wait for the operator to report it ready, and read the ConfigMap.\n\n")
+        out.push("```sh\n")
+        out.push("${kubectl} apply -f - <<'EOF'\n")
+        out.push("apiVersion: ${api.group}/${api.version}\n")
+        out.push("kind: ${api.kind}\n")
+        out.push("metadata:\n")
+        out.push("  name: sample\n")
+        out.push("spec:\n")
+        out.push("  message: hello\n")
+        out.push("EOF\n")
+        out.push("${kubectl} wait --for=condition=Ready ${sample} --timeout=60s\n")
+        out.push("${kubectl} get configmap sample-${camel_to_snake(api.kind).replace("_", "-")} -o yaml\n")
+        out.push("```\n\n")
+        samples.push(sample)
+    }
     out.push("Failed reconciles appear in the log of the leader:\n\n")
     out.push("```sh\n")
     out.push("${kubectl} logs -l app.kubernetes.io/name=${name} --prefix --tail=50\n")
     out.push("```\n\n")
-    out.push("Delete the object while the operator runs, because the operator removes its finalizer. Then delete the cluster.\n\n")
+    out.push("Delete the samples while the operator runs, because the operator removes their finalizers. Then delete the cluster.\n\n")
     out.push("```sh\n")
-    out.push("${kubectl} delete ${resource}/sample --timeout=60s\n")
+    out.push("${kubectl} delete ${std.text.join(samples, " ")} --timeout=60s\n")
     out.push("kind delete cluster --name ${name}\n")
     out.push("```\n")
-    push_webhook_readme(mut out, cfg)
+    if has_webhooks {
+        push_webhook_cert_manager(mut out, name, kubectl)
+    }
     out
 }
 
-priv fn push_webhook_readme(mut out: str, cfg: ProjectConfig) {
-    if cfg.webhooks.is_empty() {
-        return
-    }
-    out.push("\n## Webhooks\n\n")
-    out.push("The image also contains `/webhook`, an HTTPS server for the handlers in `pkg/reconciler`. It builds on Linux only. ")
-    out.push("The deployment generator does not install it. Follow `docs/WEBHOOKS.md` in the Marrow checkout with the image `${cfg.name}:dev`, ")
-    out.push("name the Service `${cfg.name}-webhook-service` in the namespace `${cfg.name}-system`, and apply `config/webhook/` with your `caBundle`.\n")
+/// The commands that create the certificate Secret before the server needs it.
+priv fn push_webhook_secret(mut out: str, name: str, kubectl: str) {
+    out.push("tls=$$(mktemp -d)\n")
+    out.push("openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=${name}-webhook \\\n")
+    out.push("    -addext subjectAltName=DNS:${name}-webhook.${name}-system.svc \\\n")
+    out.push("    -keyout \"$$tls/tls.key\" -out deploy/registration/ca.crt\n")
+    out.push("kubectl --context kind-${name} apply -f deploy/config/namespace.yaml\n")
+    out.push("${kubectl} create secret tls ${name}-webhook-tls --cert=deploy/registration/ca.crt --key=\"$$tls/tls.key\"\n")
+}
+
+priv fn push_webhook_registration(mut out: str, name: str, kubectl: str) {
+    out.push("${kubectl} rollout status deployment/${name}-webhook --timeout=180s\n")
+    out.push("kubectl --context kind-${name} apply -k deploy/registration\n")
+}
+
+/// The release of cert-manager that `scripts/ci-tools.sh` pins and `scripts/e2e-scaffold.sh` tests.
+priv const CERT_MANAGER_URL: str = "https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml"
+
+priv fn push_webhook_cert_manager(mut out: str, name: str, kubectl: str) {
+    out.push("\n## Webhooks with cert-manager\n\n")
+    out.push("cert-manager creates the certificate and renews it. These steps replace those above from \"Generate `deploy/`\" to the registration of the webhooks. If `deploy/` exists, move it aside.\n\n")
+    out.push("```sh\n")
+    out.push("python3 \"$$MARROW/scripts/scaffold-deployment.py\" --dir . --image ${name}:dev --webhook-certs cert-manager\n")
+    out.push("```\n\n")
+    out.push("Create a cluster with cert-manager. In a cluster that already has it, you need only the image.\n\n")
+    out.push("```sh\n")
+    out.push("kind create cluster --name ${name} --wait 120s\n")
+    out.push("kind load docker-image ${name}:dev --name ${name}\n")
+    out.push("kubectl --context kind-${name} apply -f ${CERT_MANAGER_URL}\n")
+    out.push("kubectl --context kind-${name} -n cert-manager wait --for=condition=Available deployment --all --timeout=180s\n")
+    out.push("```\n\n")
+    out.push("Install the operator and wait for the certificate. If the first command reports that calling the webhook of cert-manager failed, run it again after a few seconds.\n\n")
+    out.push("```sh\n")
+    out.push("kubectl --context kind-${name} apply -k deploy/config\n")
+    out.push("${kubectl} wait --for=condition=Ready certificate/${name}-webhook --timeout=120s\n")
+    out.push("${kubectl} rollout status deployment/${name} --timeout=180s\n")
+    out.push("```\n\n")
+    out.push("Register the webhooks with the CA of that certificate.\n\n")
+    out.push("```sh\n")
+    out.push("${kubectl} get secret ${name}-webhook-tls -o jsonpath='{.data.ca\\.crt}' | base64 -d | openssl x509 -out deploy/registration/ca.crt\n")
+    push_webhook_registration(mut out, name, kubectl)
+    out.push("```\n\n")
+    out.push("To remove the operator, first run `kubectl delete -k deploy/registration`.\n\n")
+    out.push("For the Helm chart in `deploy/chart`, production certificates, upgrades and removal, see `docs/WEBHOOKS.md` in the Marrow checkout.\n")
 }

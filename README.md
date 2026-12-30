@@ -15,26 +15,28 @@ Marrow lets you run the same reconciler against an in-memory Kubernetes API and 
 
 ## What works and what is not ready
 
-This list is about v0.4.1 ([release notes](docs/releases/v0.4.1.md), which also list the defects of v0.4.0).
+This list is about v0.5.0 ([release notes](docs/releases/v0.5.0.md)).
 
 Works, and is tested on disposable kind clusters:
 
+- Several controllers and resource types in one operator, under one lease.
 - Two replicas with leader election: handover on shutdown and after a freeze, rolling updates, and a broken version that stalls its own rollout. [Details](docs/DEPLOYMENT.md#replicas-and-leader-election)
 - Recovery without a restart by hand from rejected writes, dropped watches, rotated tokens and an unreachable API server.
 - Admission webhooks over HTTPS with certificate reload, on Linux. [Details](docs/WEBHOOKS.md)
-- Manifests and roles generated from your own code, a proof that runs under that role, and a test that your types match their CRD schema.
+- CRD schemas, manifests and roles generated from your own code, and a proof that runs under that role.
+- Metrics with the names and meanings of controller-runtime. [All of them](docs/METRICS.md)
+- Ready-made types for 17 Kubernetes kinds, compared with the API definition of Kubernetes v1.38.0.
 
 Not ready:
 
 - Blood is pre-1.0, so a compiler upgrade can break your code.
 - The C code for webhook HTTPS is new. Nobody outside the project has audited it.
 - Tested up to 5,000 CronJobs with 10,000 Jobs, against a fake API server. The longest soak test ran 15 minutes, so slow leaks and behavior over days are unknown.
-- One primary and one owned resource type per process.
-- Release images are Linux AMD64 only.
+- A proof covers one reconciler at a time, not how several work together.
 
 ## Install the CronJob operator
 
-[Marrow v0.4.1](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.4.1) runs on **Linux AMD64** nodes. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 development, [build locally with kind](#deploy-to-kind).
+[Marrow v0.5.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.5.0) runs on **Linux AMD64 and ARM64** nodes. One image name covers both, also in a cluster with both, without a node selector. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 before v0.5.0, [build locally with kind](#deploy-to-kind).
 
 Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
 
@@ -43,7 +45,7 @@ Check your target with `kubectl config current-context`, then choose **one** met
 ```sh
 helm upgrade --install marrow-cronjob \
   oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.4.1 \
+  --version 0.5.0 \
   --namespace marrow-system --create-namespace \
   --wait --timeout 3m
 ```
@@ -51,7 +53,7 @@ helm upgrade --install marrow-cronjob \
 ### kubectl
 
 ```sh
-kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.4.1/install.yaml
+kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.5.0/install.yaml
 ```
 
 ### Verify the installation
@@ -60,7 +62,7 @@ kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/downl
 kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
 ```
 
-[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.4.1/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
+[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.5.0/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
 
 ## Quickstart
 
@@ -84,10 +86,10 @@ blood build marrow.cli.main -o ./marrow
 ```
 
 <details>
-<summary>Run the full workspace checks and all eight deterministic VM suites</summary>
+<summary>Run the full workspace checks and all nine deterministic VM suites</summary>
 
 ```sh
-# Type-check, lint, and run tests across all 16 workspace packages
+# Type-check, lint, and run tests across all 17 workspace packages
 blood check
 blood lint
 blood test
@@ -96,6 +98,7 @@ blood test
 blood test --engine vm pkg/core
 blood test --engine vm pkg/schema
 blood test --engine vm pkg/kube
+blood test --engine vm pkg/k8s
 blood test --engine vm pkg/cron
 blood test --engine vm pkg/ctrl
 blood test --engine vm pkg/verify
@@ -118,6 +121,8 @@ marrow create api --group apps --version v1 --kind Widget
 
 Then follow `README.md` in the new project. It has every command up to a running operator on kind, in the order that works: copy the framework packages, `blood pkg lock`, `marrow gen manifests`, `marrow verify`, build the image, deploy. The manifests come from your own code, so they can only be generated after the packages are in place.
 
+The new `Widget` keeps the `message` of its spec in a ConfigMap that it owns. Its role, a proof under that role and a unit test come with it. Run `marrow create api` again with another `--kind` to add an API: it gets its own controller in the same manager and its own CRD, and its rights join the shared role.
+
 `marrow create webhook --group apps --version v1 --kind Widget --defaulting --validating` adds admission webhooks. [Serve them over HTTPS](docs/WEBHOOKS.md).
 
 ## Verify a reconciler
@@ -133,9 +138,10 @@ test "CronJobReconciler checks all five invariants" {
         marrow.core.NamespacedName.new("default", "demo"),
         initial,
     )
-        .with_child_gvr(marrow.kube.Resource.gvr<Job>())
-        .with_required_use(marrow.kube.Resource.gvr<Job>(), .Create)
+        .with_child_gvr(marrow.kube.Resource.gvr<marrow.k8s.Job>())
+        .with_required_use(marrow.kube.Resource.gvr<marrow.k8s.Job>(), .Create)
         .with_role(rbac_spec().rules)
+        .with_watches(cronjob_controller().watched())
 
     let cfg = marrow.verify.Config.quick()
         .with_trials(10u64)
@@ -153,17 +159,53 @@ A failed reconcile is requeued with backoff and logged, whatever the error. Retu
 
 The [verification harness](pkg/verify) checks idempotency, convergence, finalizer termination, orphaned children and conflict safety within the configured bounds. When a check fails, it shrinks the sequence of events and returns a replay token (`mv1_…`).
 
-- `with_role` runs the proof under the operator's own role. A call of your reconciler that the role does not allow fails the proof, which names the verb and the resource. It does not check what the manager itself needs: `list` and `watch` on the child type, and the rights on its lease. Without them a proof passes, but the operator does not work. `verdict.unused_rights()` lists what the role allows and the proof never used.
+- `with_role` runs the proof under the operator's own role. A call that the role does not allow fails the proof, which names the verb and the resource. `verdict.unused_rights()` lists what the role allows and the proof never used.
+- `with_watches` fails a proof whose role does not let the operator list and watch everything that its controller watches. The proof does not check the lease rights.
+- `with_object` puts an object into the cluster before the operator starts, such as a Secret that your resource refers to.
 - `with_required_use` fails a proof that never made that call. Without it, a proof still fails when the operator never wrote to its child type.
 
 A proof covers the situations it explored, not every possible one.
+
+## Describe what a controller watches
+
+A `ControllerSpec` names the primary type and everything else whose changes matter. `run_manager` runs one controller for each entry of a list. They share one process, one lease, and one watch for each resource and namespace.
+
+```blood
+priv enum Part { Sites, Databases }
+
+pub fn site_controller() -> marrow.ctrl.ControllerSpec<Site> {
+    marrow.ctrl.ControllerSpec.new<Site>("site")
+        .owns(marrow.ctrl.kind<marrow.k8s.Deployment>())
+        .owns(marrow.ctrl.kind<marrow.k8s.Service>())
+        .references(marrow.ctrl.kind<marrow.k8s.Secret>(), { site =>
+            [marrow.core.NamespacedName.new(site.metadata.ns, site.spec.secret_name)]
+        })
+}
+
+marrow.ctrl.http.run_manager(runtime, [Part.Sites, Part.Databases]) { part, slot =>
+    match part {
+        .Sites => provide { SiteReconciler } { slot.run(site_controller()) }
+        .Databases => provide { DatabaseReconciler } { slot.run(database_controller()) }
+    }
+}?
+```
+
+- `owns` reconciles the object that is the controller owner of the changed one.
+- `references` reconciles every object that names the changed one.
+- `maps` takes a function from the changed object to the keys to reconcile.
+
+The `match` must cover every `Part`, and each branch must run its controller, or the program does not compile. A `Part` that is missing from the list does compile. When one controller or watch fails for good, all controllers finish their work and the process ends with that error.
+
+## Use the Kubernetes types
+
+`marrow.k8s` has complete types for ConfigMap, CronJob, DaemonSet, Deployment, HorizontalPodAutoscaler, Ingress, Job, NetworkPolicy, PersistentVolumeClaim, Pod, PodDisruptionBudget, Role, RoleBinding, Secret, Service, ServiceAccount and StatefulSet. A script generates them from the Kubernetes API definition. Use your own type for other kinds: it needs `std.Json` and `marrow.kube.Resource`.
 
 ## Change an object
 
 Use `marrow.kube.modify<T>`. It reads the object, passes it to your function and sends only the fields you changed. Fields that your type does not declare stay as they are.
 
 ```blood
-let job = marrow.kube.modify<Job>(ns, name) { job =>
+let job = marrow.kube.modify<marrow.k8s.Job>(ns, name) { job =>
     let next = job.clone()
     next.metadata.labels.set("team", "billing")
     next
@@ -173,8 +215,10 @@ let job = marrow.kube.modify<Job>(ns, name) { job =>
 - If someone else changed the object in the meantime, the call fails with a conflict and changes nothing. Return the error from your reconciler, which then runs again.
 - Items of a changed list keep their undeclared fields too. Marrow follows items by `name` when each has its own, otherwise by content and place. When it is unclear which stored item a new one is and a field could get lost, the call fails before it writes and names the field. Declare the field, or add and remove items in separate calls. Renaming an item counts as removing one and adding another.
 - An item without a name that you replace at its place counts as edited, so it keeps the undeclared fields of the old one.
-- The role needs `get` and `patch`, and `list` to change a list of objects.
+- The role needs `get` and `patch`.
 - Change the status with `patch_status<T>`.
+
+`marrow.kube.create_or_modify<T>` does the same for an object that may not exist yet, such as a child of the object you reconcile. It also needs `create`.
 
 `marrow.kube.replace<T>` stores exactly the object you pass and deletes every field that your type does not declare.
 
@@ -191,7 +235,7 @@ The manager uses libcurl for HTTPS. `--blood-tls` selects Blood's own unaudited 
 
 Active CronJobs requeue at their next scheduled UTC tick. Suspended CronJobs wait for changes. Periodic resync is off by default. Use `--resync-secs 2` to opt into the previous two-second resync. Two objects are reconciled at the same time (`--concurrency`), each for at most 30 seconds (`--reconcile-timeout-secs`). With `--leader-elect`, several managers can run and one works.
 
-The metrics endpoint exposes reconcile and API duration histograms, leadership, the time since the API server last answered, memory, threads, open descriptors and cumulative process CPU seconds. [Which ones to alert on](docs/DEPLOYMENT.md#replicas-and-leader-election)
+The metrics endpoint uses the names and meanings of controller-runtime for reconciles, work queues, API requests, leadership and the process, so dashboards and alerts for Kubebuilder operators work without a change. [All metrics and example alerts](docs/METRICS.md)
 
 ## Deploy to kind
 
@@ -226,12 +270,13 @@ The v0.1 column is a historical baseline. The v0.2 run recorded **202 API reques
 
 ## Packages
 
-Eight packages declare `caps: []`. They isolate the domain logic from the eight host adapters and binaries that provide network, filesystem and process access.
+Nine packages declare `caps: []`. They isolate the domain logic from the eight host adapters and binaries that provide network, filesystem and process access.
 
 | Capability-free packages | What they do |
 |---|---|
 | [Core](pkg/core) · [Schema](pkg/schema) | Define Kubernetes metadata, conditions, OpenAPI schemas, CRDs and RBAC. |
 | [Kubernetes API](pkg/kube) | Supply typed resources, in-memory and live APIs, scripted transport and fault injection. |
+| [Kubernetes types](pkg/k8s) | Define 17 built-in kinds, from ConfigMap to StatefulSet. |
 | [Controller](pkg/ctrl) | Manage queues, informer caches, rate limits, retries, status patches, finalizers and leader election. |
 | [Verification](pkg/verify) · [Webhooks](pkg/webhook) | Check reconciler invariants and validate admission requests against the same schema used for the CRD. |
 | [Cron](pkg/cron) · [CronJob example](examples/cronjob) | Parse schedules without heap allocations and implement concurrency policies and job history limits. |
@@ -245,6 +290,8 @@ Eight packages declare `caps: []`. They isolate the domain logic from the eight 
 ## Documentation
 
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Install, replicas, metrics, memory and releases
+- [`docs/SCHEMAS.md`](docs/SCHEMAS.md) — CRD schemas from Blood types, and how they compare with Kubebuilder's markers
+- [`docs/METRICS.md`](docs/METRICS.md) — Every metric, compared with controller-runtime, and example alerts
 - [`docs/WEBHOOKS.md`](docs/WEBHOOKS.md) — Admission webhooks over HTTPS
 - [`PLAN.md`](PLAN.md) — Architecture vision and 6-phase roadmap
 - [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) — Product Requirements, DX Charter, Toolchain Evolution Policy, and Blood Pre-1.0 Debt Register

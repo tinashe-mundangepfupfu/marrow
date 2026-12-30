@@ -1,0 +1,99 @@
+namespace marrow.core
+
+priv fn refused(text: str) -> str {
+    match try MetricSamples.parse(text) {
+        .Ok(_) => "accepted"
+        .Err(err) => "${err.line}: ${err.detail}"
+    }
+}
+
+test "MetricText writes counters, gauges and histograms that a strict parser accepts" {
+    let text = MetricText.new()
+    text.family("a_total", .Counter, "Back\\slash and\nnew line.")
+    text.count(MetricLabels.new(), 7u64)
+    text.family("b_seconds", .Gauge, "Some seconds.")
+    text.seconds(MetricLabels.new().with("name", "x\"y\\z\nw").with("other", "ü"), 1_050_000_000u64)
+    text.seconds(MetricLabels.new().with("name", "").with("other", ""), 3_000_000_001u64)
+    let out = MetricText.finish(move text)
+    assert out == r#"# HELP a_total Back\\slash and\nnew line.
+# TYPE a_total counter
+a_total 7
+# HELP b_seconds Some seconds.
+# TYPE b_seconds gauge
+b_seconds{name="x\"y\\z\nw",other="ü"} 1.05
+b_seconds{name="",other=""} 3.000000001
+"#
+    let read = MetricSamples.parse(out)?
+    assert read.families() == ["a_total", "b_seconds"]
+    assert read.kind("b_seconds") == .Some("gauge")
+    assert read.value("a_total") == .Some(7.0)
+    assert read.value("b_seconds{name=\"\",other=\"\"}") == .Some(3.000000001)
+    assert read.value("a_total{}") == .None
+}
+
+test "DurationHistogram puts a duration into the first bucket that covers it" {
+    let h = DurationHistogram.new(.PowersOfTen)
+    // Exactly on a limit counts, except where the label is just below the power of ten.
+    for ns in [0u64, 10u64, 11u64, 1_000u64, 10_000u64, 1_000_000u64, 1_000_000_000_001u64] { h.observe(ns) }
+    let text = MetricText.new()
+    text.family("d_seconds", .Histogram, "Durations.")
+    text.histogram(MetricLabels.new().with("name", "q"), h)
+    let read = MetricSamples.parse(MetricText.finish(move text))?
+    let expected: [(str, f64); 13] = [
+        ("1e-08", 2.0), ("1e-07", 3.0), ("1e-06", 4.0), ("9.999999999999999e-06", 4.0),
+        ("9.999999999999999e-05", 5.0), ("0.001", 6.0), ("0.01", 6.0), ("0.1", 6.0), ("1", 6.0),
+        ("10", 6.0), ("100", 6.0), ("1000", 6.0), ("+Inf", 7.0),
+    ]
+    for i in 0..expected.len {
+        let (le, count) = expected[i]
+        assert read.value("d_seconds_bucket{name=\"q\",le=\"${le}\"}") == .Some(count)
+    }
+    assert read.value("d_seconds_count{name=\"q\"}") == .Some(7.0)
+    assert read.value("d_seconds_sum{name=\"q\"}") == .Some(1000.001011022)
+}
+
+test "the reconcile buckets have the limits of controller-runtime" {
+    let h = DurationHistogram.new(.Reconcile)
+    let text = MetricText.new()
+    text.family("r_seconds", .Histogram, "Reconciles.")
+    text.histogram(MetricLabels.new(), h)
+    let labels: Vec<str> = []
+    for line in MetricText.finish(move text).lines() {
+        if line.starts_with("r_seconds_bucket{le=\"") { labels.push("${line[21..(line.len() - 4)]}") }
+    }
+    assert std.text.join(labels, ", ") == "0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 40, 50, 60, +Inf"
+    for i in 0..RECONCILE_LIMITS.len {
+        assert std.num.parse_f64(RECONCILE_LIMITS[i].le)? == RECONCILE_LIMITS[i].ns.to_f64() / 1_000_000_000.0
+    }
+}
+
+test "MetricSamples refuses what is not valid" {
+    let gauge = "# HELP a A.\n# TYPE a gauge\n"
+    let histogram = "# HELP h H.\n# TYPE h histogram\n"
+    let cases: Vec<(str, str)> = [
+        ("a 1\n", "1: a line before the first HELP"),
+        ("${gauge}a 1", "3: no newline at the end"),
+        (gauge.clone(), "2: family a has no samples"),
+        ("# HELP a A.\na 1\n", "2: a sample without TYPE"),
+        ("${gauge}a 1\n${gauge}a 2\n", "4: family a twice"),
+        ("${gauge}a 1\na 2\n", "4: time series twice"),
+        ("${gauge}b 1\n", "3: sample of another family"),
+        ("${gauge}a one\n", "3: bad value 'one'"),
+        ("${gauge}a{b-c=\"1\"} 1\n", "3: bad label name 'b-c'"),
+        ("${gauge}a{b=\"1\",b=\"1\"} 1\n", "3: label 'b' twice"),
+        ("${gauge}a{b=\"\\t\"} 1\n", "3: unknown escape"),
+        ("${gauge}a{b=\"1} 1\n", "3: label 'b' does not end"),
+        ("# HELP a A.\n# TYPE a counter\na 1\n", "2: only counters end in _total"),
+        ("# HELP a_total A.\n# TYPE a_total gauge\na_total 1\n", "2: only counters end in _total"),
+        ("${histogram}h_bucket{le=\"1\"} 1\nh_sum 1\nh_count 1\n", "4: _sum without a +Inf bucket"),
+        ("${histogram}h_bucket{le=\"2\"} 1\nh_bucket{le=\"1\"} 1\n", "4: bucket limits do not rise"),
+        ("${histogram}h_bucket{le=\"1\"} 2\nh_bucket{le=\"+Inf\"} 1\n", "4: bucket counts fall"),
+        ("${histogram}h_bucket{le=\"+Inf\"} 2\nh_sum 1\nh_count 1\n", "5: _count differs from the +Inf bucket"),
+        ("${histogram}h_bucket{le=\"+Inf\"} 2\nh_sum 1\n", "4: histogram h does not end"),
+    ]
+    for i in 0..cases.len() {
+        let (text, problem) = cases[i].clone()
+        assert refused(text) == problem
+    }
+    assert refused("") == "accepted"
+}

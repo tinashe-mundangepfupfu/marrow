@@ -1,0 +1,199 @@
+namespace marrow.e2e.schemas
+
+// The types behind check.py, which compares their CRDs on a real API server with what an operator
+// decodes. Each type is one custom resource in the group `schemas.marrow.test`.
+
+priv type Few = u32 where self >= 1 && self <= 50
+priv type Around = i64 where -5 < self && self < 10
+priv type Seven = u16 where self == 7
+priv type Large = u64 where self <= 9007199254740992
+priv type Share = f64 where self > 0.0 && self <= 1.0
+priv type Tilt = f32 where self <= 2.0 && self >= -3.0
+priv type Name = str where std.text.char_count(self) >= 2 && std.text.char_count(self) <= 5
+
+// A refined type cannot be inside an Option, so each has a struct around it.
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+@std.Json(transparent)
+priv struct FewValue { priv value: Few }
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+@std.Json(transparent)
+priv struct AroundValue { priv value: Around }
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+@std.Json(transparent)
+priv struct SevenValue { priv value: Seven }
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+@std.Json(transparent)
+priv struct LargeValue { priv value: Large }
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+@std.Json(transparent)
+priv struct ShareValue { priv value: Share }
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+@std.Json(transparent)
+priv struct TiltValue { priv value: Tilt }
+@derive(std.Json, marrow.schema.TypeSchema)
+@std.Json(transparent)
+priv struct NameValue { priv value: Name }
+
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+priv enum Level { Low, High }
+
+/// One optional field for each kind of bound that comes from a type.
+@derive(std.Json, marrow.schema.TypeSchema)
+@std.Json(rename_all: "camelCase")
+priv struct Bounds {
+    @std.Json(omit_empty)
+    priv u8: Option<u8> = .None,
+    @std.Json(omit_empty)
+    priv u16: Option<u16> = .None,
+    @std.Json(omit_empty)
+    priv u32: Option<u32> = .None,
+    @std.Json(omit_empty)
+    priv u64: Option<u64> = .None,
+    @std.Json(omit_empty)
+    priv i8: Option<i8> = .None,
+    @std.Json(omit_empty)
+    priv i16: Option<i16> = .None,
+    @std.Json(omit_empty)
+    priv i32: Option<i32> = .None,
+    @std.Json(omit_empty)
+    priv i64: Option<i64> = .None,
+    @std.Json(omit_empty)
+    priv f32: Option<f32> = .None,
+    @std.Json(omit_empty)
+    priv f64: Option<f64> = .None,
+    @std.Json(omit_empty)
+    priv few: Option<FewValue> = .None,
+    @std.Json(omit_empty)
+    priv around: Option<AroundValue> = .None,
+    @std.Json(omit_empty)
+    priv seven: Option<SevenValue> = .None,
+    @std.Json(omit_empty)
+    priv large: Option<LargeValue> = .None,
+    @std.Json(omit_empty)
+    priv share: Option<ShareValue> = .None,
+    @std.Json(omit_empty)
+    priv tilt: Option<TiltValue> = .None,
+    @std.Json(omit_empty)
+    priv name: Option<NameValue> = .None,
+    @std.Json(omit_empty)
+    priv names: Vec<NameValue> = [],
+    @std.Json(omit_empty)
+    priv few_by_name: Map<str, FewValue> = Map.new<str, FewValue>(),
+    @std.Json(omit_empty)
+    priv level: Option<Level> = .None,
+    @std.Json(omit_empty)
+    priv flag: Option<bool> = .None,
+    priv null_or_small: Option<u8> = .None,
+}
+
+/// Where the code comes from.
+@derive(std.Json, marrow.schema.TypeSchema)
+priv enum Source {
+    Git { url: str },
+    Image { name: str },
+}
+
+/// Rules that an author adds with `.at(..)`.
+@derive(std.Json, marrow.schema.TypeSchema)
+priv struct Rules {
+    priv host: str,
+    @std.Json(omit_empty)
+    priv size: Option<u32> = .None,
+    @std.Json(omit_empty)
+    priv zone: str = "",
+    priv color: str = "",
+    @std.Json(omit_empty)
+    priv source: Option<Source> = .None,
+}
+
+@derive(std.Json, marrow.schema.TypeSchema)
+priv struct Task { priv template: marrow.k8s.PodTemplateSpec }
+
+/// Five Pod templates are more than `kubectl apply` can put into its annotation.
+@derive(std.Json, marrow.schema.TypeSchema)
+priv struct Large5 {
+    priv a: marrow.k8s.PodTemplateSpec,
+    priv b: marrow.k8s.PodTemplateSpec,
+    priv c: marrow.k8s.PodTemplateSpec,
+    priv d: marrow.k8s.PodTemplateSpec,
+    priv e: marrow.k8s.PodTemplateSpec,
+}
+
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+priv struct Knob { priv level: u32 = 3 }
+@derive(Copy, std.Json, marrow.schema.TypeSchema)
+priv struct LaterKnob { priv level: u32 = 5, priv extra: u32 = 7 }
+
+@derive(std.Json, marrow.schema.TypeSchema)
+priv struct Costly { priv text: str = "", priv items: Vec<str> = [] }
+
+priv fn crd(kind: str, move spec: marrow.schema.Schema) -> marrow.schema.CrdSpec {
+    marrow.schema.CrdSpec.new("schemas.marrow.test", kind, kind.lower())
+        .version(marrow.schema.CrdVersion.new("v1", move spec))
+}
+
+priv fn crd_of(name: str) -> Option<marrow.schema.CrdSpec> {
+    match name {
+        "bounds" => .Some(crd("Bounds", marrow.schema.Schema.of<Bounds>()))
+        "rules" => .Some(crd("Rules", marrow.schema.Schema.of<Rules>()
+            .at("host") { move f => f.pattern("^[a-z0-9.-]+$").immutable() }
+            .at("size") { move f => f.cel("self % 2 == 0", "must be even") }
+            .at("zone") { move f => f.pattern("^[a-z]+$").immutable() }))
+        "task" => .Some(crd("Task", marrow.schema.Schema.of<Task>()))
+        "large" => .Some(crd("Large", marrow.schema.Schema.of<Large5>()))
+        "knob" => .Some(crd("Knob", marrow.schema.Schema.of<Knob>()))
+        "later-knob" => .Some(crd("Knob", marrow.schema.Schema.of<LaterKnob>()))
+        "costly" => .Some(crd("Costly", marrow.schema.Schema.of<Costly>()
+            .at("items") { move f => f.cel("self.all(x, self.exists_one(y, y == x))", "no duplicates") }))
+        "cheap" => .Some(crd("Costly", marrow.schema.Schema.of<Costly>()
+            .at("items[]") { move f => f.max_len(63) }
+            .at("items") { move f => f.max_items(20).cel("self.all(x, self.exists_one(y, y == x))", "no duplicates") }))
+        _ => .None
+    }
+}
+
+/// Decodes a spec the way an operator does. Returns "ok" or the reason why it cannot.
+priv fn decode(kind: str, text: str) -> str {
+    let failure: Option<std.json.Bad> = match kind {
+        "bounds" => (try std.json.decode<Bounds>(text)).err()
+        "rules" => (try std.json.decode<Rules>(text)).err()
+        "task" => (try std.json.decode<Task>(text)).err()
+        "cronjob" => (try std.json.decode<examples.cronjob.CronJobSpec>(text)).err()
+        "cronjob-status" => (try std.json.decode<examples.cronjob.CronJobStatus>(text)).err()
+        _ => return "unknown kind ${kind}"
+    }
+    if failure is .Some(err) { err.format().replace("\n", " ") } else { "ok" }
+}
+
+/// What an operator writes when nothing has happened yet, and when a condition has no message.
+priv fn statuses() -> Vec<str> {
+    let quiet = marrow.core.Condition.ready(1, "Scheduled", "", "2026-01-01T00:00:00Z")
+    [
+        std.json.encode(examples.cronjob.CronJobStatus {}),
+        std.json.encode(examples.cronjob.CronJobStatus { observed_generation: 1, conditions: [quiet] }),
+    ]
+}
+
+/// `crd <name>` prints a CRD and `statuses` prints one status in a line. `decode` reads lines of a
+/// kind, a tab and JSON, and answers each.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, marrow.schema.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "crd" {
+            let .Some(found) = crd_of(args[1]) else { return 2u8 }
+            std.sys.Stdio.write_out(found.to_yaml()?)?
+            return 0u8
+        }
+        if args.len() == 1 && args[0] == "statuses" {
+            std.sys.Stdio.write_out("${std.text.join(statuses(), "\n")}\n")?
+            return 0u8
+        }
+        let out: str = ""
+        for line in std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?.split("\n") {
+            let parts = line.split("\t")
+            if parts.len() == 2 { out.push("${decode(parts[0], parts[1])}\n") }
+        }
+        std.sys.Stdio.write_out(out)?
+        0u8
+    }
+}

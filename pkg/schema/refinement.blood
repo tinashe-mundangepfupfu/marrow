@@ -1,0 +1,76 @@
+namespace marrow.schema
+
+/// A bound that a refinement rule puts on a number or on the length of a text.
+priv struct Bound {
+    /// OpenAPI keyword: `minimum`, `maximum`, `minLength` or `maxLength`.
+    priv keyword: str,
+    priv value: i64,
+    /// Whether the value itself is excluded, which only happens for fractions.
+    priv exclusive: bool = false,
+}
+
+priv const TEXT_LENGTH: str = "std.text.char_count(self)"
+
+/// The API server keeps `minimum` and `maximum` as `f64`, which is exact for whole numbers up to here.
+priv const MAX_EXACT: i64 = 9_007_199_254_740_992
+
+/// Translates the rule of a refined type, for example `self >= 1 && self <= 50`. The result allows
+/// exactly the values that the rule allows. `.None` when that is impossible.
+///
+/// `kind` is the OpenAPI type of the base, or `float` for an `f32`. Kubernetes counts characters, so for a text only
+/// `std.text.char_count(self)` is exact; `self.len()` counts bytes, and Blood shows no text for it.
+priv fn translate_rule(rule: str, kind: str) -> Option<Vec<Bound>> {
+    let out: Vec<Bound> = []
+    for part in rule.split("&&") {
+        let clause = part.trim()
+        let .Some((left, op, right)) = split_comparison(clause) else { return .None }
+        let subject = if kind == "string" { TEXT_LENGTH } else { "self" }
+        let (raw, direction) = if left == subject { (right, op) } else if right == subject { (left, flip(op)) } else { return .None }
+        let .Some(limit) = parse_limit(raw) else { return .None }
+        let (lower, upper) = if kind == "string" { ("minLength", "maxLength") } else { ("minimum", "maximum") }
+        // Only a fraction can lie between a limit and the next whole number.
+        let fractions = kind == "number" || kind == "float"
+        let step = if fractions { 0 } else { 1 }
+        let strict = fractions && (direction == "<" || direction == ">")
+        // The API server compares 1.99999999 with the limit before the operator rounds it to 2.0.
+        if strict && kind == "float" { return .None }
+        if direction == ">=" || direction == "==" { out.push(Bound { keyword: lower.clone(), value: limit }) }
+        if direction == "<=" || direction == "==" { out.push(Bound { keyword: upper.clone(), value: limit }) }
+        if direction == ">" { out.push(Bound { keyword: lower.clone(), value: limit + step, exclusive: strict }) }
+        if direction == "<" { out.push(Bound { keyword: upper.clone(), value: limit - step, exclusive: strict }) }
+    }
+    for i in 0..out.len() {
+        if kind == "string" && out[i].value < 0 { return .None }
+        if kind == "integer" && (out[i].value > MAX_EXACT || out[i].value < -MAX_EXACT) { return .None }
+    }
+    .Some(out)
+}
+
+/// Splits `a <= b` into its three parts. Anything but one comparison gives `.None`.
+priv fn split_comparison(clause: str) -> Option<(str, str, str)> {
+    for op in [">=", "<=", "==", ">", "<"] {
+        let parts = clause.split(op)
+        if parts.len() == 2 {
+            return .Some((parts[0].trim().clone(), op.clone(), parts[1].trim().clone()))
+        }
+    }
+    .None
+}
+
+priv fn flip(op: str) -> str {
+    match op {
+        ">=" => "<="
+        "<=" => ">="
+        ">" => "<"
+        "<" => ">"
+        _ => op.clone()
+    }
+}
+
+/// Reads a whole decimal number such as `-5`, `1_000` or `1.0`. The limits leave room for the next number.
+priv fn parse_limit(raw: str) -> Option<i64> {
+    let digits = raw.replace("_", "")
+    let whole = if digits.ends_with(".0") { digits[0..digits.len() - 2].clone() } else { digits }
+    let value = std.num.parse_i64(whole) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if value > std.i64.MIN && value < std.i64.MAX { .Some(value) } else { .None }
+}

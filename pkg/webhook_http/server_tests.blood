@@ -133,9 +133,11 @@ test "the private key is neither shown nor kept after wiping" {
 test "AC-506 DX-503 socketless http.Call.Loopback end-to-end /validate, /mutate, /convert, 400, 404, 405" {
     let router = build_test_router()
     assert router.route_count() == 3
+    let metrics = WebhookMetrics.new(router)
+    defer WebhookMetrics.close(move metrics)
 
     provide {
-        WebhookApp(router),
+        WebhookApp(router, metrics),
         http.Call.Loopback,
     } {
         // 1. Health checks have their own port
@@ -310,7 +312,9 @@ priv fn refused_for_type(content_type: Option<str>) -> bool needs { http.Call } 
 }
 
 test "only application/json reviews reach a handler" {
-    provide { WebhookApp(build_test_router()), http.Call.Loopback } {
+    let metrics = WebhookMetrics.new(build_test_router())
+    defer WebhookMetrics.close(move metrics)
+    provide { WebhookApp(build_test_router(), metrics), http.Call.Loopback } {
         for accepted in ["application/json", "application/json; charset=utf-8", "Application/JSON ;charset=utf-8"] {
             assert !refused_for_type(.Some(accepted.clone()))?
         }

@@ -1,0 +1,463 @@
+namespace marrow.schema
+
+/// The JSON that a type reads and writes, as an OpenAPI schema. [[marrow.schema.Schema.of]] makes a
+/// CRD schema of it, and [[marrow.schema.check_type]] compares it with one written by hand.
+///
+/// Derive it beside `std.Json` on the type and on every struct and enum it contains. It follows the
+/// `@std.Json(..)` attributes, the doc comments, the declared defaults and the rules of refined
+/// types. A type with a handwritten `std.Json` needs a handwritten `json_schema` too; there,
+/// [[marrow.schema.json_node]] turns the text of an OpenAPI schema into the result.
+@deriver(
+    marrow.schema.derive_type_schema,
+    attr_owner: std.Json,
+    uses: [
+        std.json.Value,
+        std.json.Number,
+        std.json.Bad,
+        std.json.Value.parse,
+        marrow.schema.finish_type,
+    ],
+)
+pub trait TypeSchema {
+    /// Returns the schema of `Self`.
+    fn json_schema() -> std.json.Value
+}
+
+/// What Blood's own JSON Schema deriver leaves out of a field. `derive_type_schema` writes it into
+/// the description of the property, and `finish_type` replaces it there.
+@derive(std.Json)
+priv struct FieldNote {
+    priv doc: str = "",
+    priv alias: str = "",
+    /// Name of the field's refined type, or empty.
+    priv refined: str = "",
+    /// Source of its rule. Blood leaves it empty when the rule calls a method.
+    priv rule: str = "",
+    /// Whether the field is left out instead of being written as `null`.
+    priv omitted: bool = false,
+}
+
+priv const NOTE_MARK: str = "marrow.note:"
+
+// Keys that only Marrow reads. No CRD contains them.
+priv const ALIAS_KEY: str = "x-marrow-alias"
+priv const PROBLEM_KEY: str = "x-marrow-problem"
+priv const HINT_KEY: str = "x-marrow-hint"
+priv const NO_DEFAULTS_KEY: str = "x-marrow-no-defaults"
+
+/// Deriver for `@derive(marrow.schema.TypeSchema)`. Blood's own JSON Schema deriver finds the names
+/// and shapes; the notes and `finish_type` add the rest.
+@budget(max_steps: 20_000_000)
+pub fn derive_type_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let noted = s.clone()
+    for i in 0..noted.defs.len() {
+        match s.defs[i].shape {
+            .Struct { linear, fields } => {
+                let next = note_fields(s, fields)?
+                // Blood describes a transparent struct with its own doc comment, not with its field's.
+                if fields.len() == 1 && i < s.def_attrs.len() && std.meta.attr_bool(s.def_attrs[i], "transparent")? {
+                    noted.defs[i].doc = field_note(s, fields[0], s.defs[i].doc)?
+                }
+                noted.defs[i].shape = .Struct { linear: linear, fields: move next }
+            }
+            .Enum { linear, variants } => {
+                let next = variants.clone()
+                for v in 0..next.len() {
+                    next[v].fields = note_fields(s, variants[v].fields)?
+                }
+                noted.defs[i].shape = .Enum { linear: linear, variants: move next }
+            }
+            _ => {}
+        }
+    }
+    let plan = std.meta.derive_json_schema(noted)?
+    let .Emit { types, pats, exprs, fns } = move plan else {
+        fail std.meta.Refused { field: "", reason: "std.meta.derive_json_schema has changed its form" }
+    }
+    let b = std.meta.Builder { types: move types, pats: move pats, exprs: move exprs }
+    let this = std.meta.push_ty(mut b, .SelfType)
+    fns[0].body = std.meta.push_expr(mut b, .Call {
+        callee: std.meta.declared_use(s, "marrow.schema.finish_type")?,
+        type_args: [this],
+        has_member: false,
+        member: "",
+        args: [std.meta.read_arg(fns[0].body)],
+    })
+    std.meta.emit(b, fns)
+}
+
+priv fn note_fields(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    let out = fields.clone()
+    for i in 0..out.len() {
+        let doc = if fields[i].doc.is_empty() { type_doc(s, fields[i].ty) } else { fields[i].doc.clone() }
+        out[i].doc = field_note(s, fields[i], doc)?
+    }
+    out
+}
+
+/// The doc comment of a field's type, also inside an `Option`. It describes a field that has none.
+/// The comments of Blood's and Marrow's own types speak to programmers, not to users of a CRD.
+priv fn type_doc(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    let inner = std.meta.instance_item(s, ty, "std.Option") ?? ty
+    let .Named { def, .. } = std.meta.ty_node(s, inner) else { return "" }
+    let info = std.meta.def_info(s, def)
+    if info.path.starts_with("std.") || info.path.starts_with("marrow.core.") { "" } else { info.doc.clone() }
+}
+
+priv fn field_note(s: std.meta.Schema, f: std.meta.Field, doc: str) -> str fails { std.meta.Refused } {
+    let note = FieldNote {
+        doc: doc.clone(),
+        alias: std.meta.attr_str(f.attrs, "alias", "")?,
+        omitted: std.meta.attr_bool(f.attrs, "omit_empty")?,
+    }
+    if f.refined is .Some(refined) {
+        note.refined = refined.name.clone()
+        note.rule = refined.rule.clone()
+    }
+    "${NOTE_MARK}${std.json.encode(note)}"
+}
+
+/// Completes what the deriver wrote for `T`: descriptions, bounds and defaults. Only derived code
+/// calls it.
+pub fn finish_type<T: std.Json>(node: std.json.Value) -> std.json.Value {
+    let read = read_notes(node)
+    if read.get_view("properties").is_none() { return read }
+    // `T` itself says what its defaults are: read it from the least JSON that it accepts, and look at
+    // what it writes for the fields that were not there.
+    let least = sample(read)
+    try {
+        let written = std.json.encode(std.json.decode<T>(least.encode())?)
+        with_defaults(read, std.json.Value.parse(written)?)
+    } catch {
+        err => with_key(read, NO_DEFAULTS_KEY, text_value("cannot read it from ${least.encode()} (${err.format()})"))
+    }
+}
+
+/// Replaces the notes in a node that the deriver wrote. Nodes of other types have none left.
+priv fn read_notes(node: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = node else { return node.clone() }
+    let out = std.json.object()
+    let note: Option<FieldNote> = .None
+    for i in 0..keys.len() {
+        match keys[i] {
+            "description" => {
+                let text = values[i].as_str() ?? ""
+                let doc = if text.starts_with(NOTE_MARK) {
+                    let found = std.json.decode<FieldNote>(text[NOTE_MARK.len()..text.len()]) ?? FieldNote {}
+                    let doc = found.doc.clone()
+                    note = .Some(move found)
+                    doc
+                } else {
+                    text
+                }
+                if !doc.trim().is_empty() { out.push("description", text_value(prose(doc))) }
+            }
+            "properties" => out.push("properties", map_values(values[i]))
+            "oneOf" => out.push("oneOf", map_values(values[i]))
+            _ => out.push(keys[i], values[i])
+        }
+    }
+    let read = std.json.ObjectBuilder.finish(move out)
+    if note is .Some(found) { apply_note(read, found) } else { read }
+}
+
+priv fn map_values(nodes: std.json.Value) -> std.json.Value {
+    match nodes {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i], read_notes(values[i])) }
+            std.json.ObjectBuilder.finish(move out)
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() { out.push(read_notes(items[i])) }
+            .List { items: move out }
+        }
+        _ => nodes.clone()
+    }
+}
+
+/// Joins the lines of a paragraph, because a comment breaks them to fit the source file.
+priv fn prose(doc: str) -> str {
+    let out: str = ""
+    let starts_line = true
+    for raw in doc.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() {
+            if !out.is_empty() && !starts_line { out.push("\n") }
+            starts_line = true
+            continue
+        }
+        let item = line.starts_with("- ") || line.starts_with("* ")
+        if !out.is_empty() { out.push(if starts_line || item { "\n" } else { " " }) }
+        out.push(line)
+        starts_line = false
+    }
+    out
+}
+
+priv fn apply_note(node: std.json.Value, note: FieldNote) -> std.json.Value {
+    let out = node.clone()
+    if note.omitted { out = without_key(out, "nullable") }
+    if !note.alias.is_empty() { out = with_key(out, ALIAS_KEY, text_value(note.alias)) }
+    if note.refined.is_empty() { return out }
+    let kind = if out.get_view("type") is .Some(name) { name.as_str() ?? "" } else { "" }
+    if out.get_view("format") is .Some(format) && format.as_str() == .Some("float") { kind = "float" }
+    if translate_rule(note.rule, kind) is .Some(bounds) {
+        for i in 0..bounds.len() { out = tighten(out, bounds[i]) }
+        return out
+    }
+    let hint = if note.rule.is_empty() {
+        "Blood hides rules that call a method; for a length, write std.text.char_count(self) <= 63"
+    } else if kind == "float" {
+        "Marrow translates self compared with a whole number, and < or > only for f64, because an f32 is rounded"
+    } else {
+        "Marrow translates self, or std.text.char_count(self), compared with a whole number up to 2^53, and && between them"
+    }
+    let rule = if note.rule.is_empty() { "" } else { " (${note.rule})" }
+    out = with_key(out, PROBLEM_KEY, text_value("the rule of ${note.refined}${rule} cannot be written in a CRD by Marrow"))
+    with_key(out, HINT_KEY, text_value("${hint}. Otherwise say the same rule with .at(..) { move f => f.cel(..).covers_rule() }"))
+}
+
+/// Adds a bound to a node, unless the type already has a stricter one.
+priv fn tighten(node: std.json.Value, bound: Bound) -> std.json.Value {
+    let lower = bound.keyword.starts_with("min")
+    if node.get_view(bound.keyword) is .Some(current) {
+        let now = current.as_i64() ?? 0
+        if (if lower { now > bound.value } else { now < bound.value }) { return node.clone() }
+        if now == bound.value && !bound.exclusive { return node.clone() }
+    }
+    let out = with_key(node, bound.keyword, std.json.Value.from_i64(bound.value))
+    let flag = if lower { "exclusiveMinimum" } else { "exclusiveMaximum" }
+    if bound.exclusive { with_key(out, flag, .Bool { value: true }) } else { without_key(out, flag) }
+}
+
+/// Sets the default of every optional property to what `written` has for it. A field that is left
+/// out when it is empty is not in `written`, and loses the default that Blood's deriver gave it.
+priv fn with_defaults(node: std.json.Value, written: std.json.Value) -> std.json.Value {
+    let .Some(props) = node.get_view("properties") else { return node.clone() }
+    let .Object { keys, values } = props else { return node.clone() }
+    let required = required_names(node)
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let value: Option<view std.json.Value> = if required.contains(keys[i]) { .None } else { written.get_view(keys[i]) }
+        if value is .Some(found) {
+            // `null` and a missing field are the same for an Option.
+            if !found.is_null() {
+                out.push(keys[i], with_key(values[i], "default", found))
+                continue
+            }
+        }
+        out.push(keys[i], without_key(values[i], "default"))
+    }
+    with_key(node, "properties", std.json.ObjectBuilder.finish(move out))
+}
+
+priv fn required_names(node: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if node.get_view("required") is .Some(names) {
+        for i in 0..names.len() {
+            if names.at_view(i) is .Some(name) { out.push(name.as_str() ?? "") }
+        }
+    }
+    out
+}
+
+/// The least value that satisfies a node.
+priv fn sample(node: std.json.Value) -> std.json.Value {
+    if node.get_view("oneOf") is .Some(alternatives) {
+        if alternatives.at_view(0) is .Some(first) { return sample(first) }
+    }
+    if node.get_view("const") is .Some(only) { return only.to_owned() }
+    if node.get_view("enum") is .Some(options) {
+        if options.at_view(0) is .Some(first) { return first.to_owned() }
+    }
+    if node.get_view("x-kubernetes-int-or-string").is_some() { return std.json.Value.from_i64(0) }
+    let kind = if node.get_view("type") is .Some(name) { name.as_str() ?? "" } else { "" }
+    match kind {
+        "object" => {
+            let out = std.json.object()
+            let names = required_names(node)
+            if node.get_view("properties") is .Some(props) {
+                for i in 0..names.len() {
+                    if props.get_view(names[i]) is .Some(prop) { out.push(names[i], sample(prop)) }
+                }
+            }
+            std.json.ObjectBuilder.finish(move out)
+        }
+        "array" => .List { items: std.buf.new() }
+        "string" => {
+            let text: str = ""
+            for _ in 0..number_at(node, "minLength", 0) { text.push("a") }
+            text_value(text)
+        }
+        "integer" => {
+            let lo = number_at(node, "minimum", std.i64.MIN)
+            let hi = number_at(node, "maximum", std.i64.MAX)
+            std.json.Value.from_i64(std.num.clamp(0, lo, std.num.max(lo, hi)))
+        }
+        "number" => {
+            let lo = number_at(node, "minimum", -1_000_000).to_f64()
+            let hi = number_at(node, "maximum", 1_000_000).to_f64()
+            std.json.Value.from_f64(lo + (hi - lo) / 2.0)
+        }
+        "boolean" => .Bool { value: false }
+        _ => std.json.Value.Null
+    }
+}
+
+priv fn number_at(node: std.json.Value, key: str, otherwise: i64) -> i64 {
+    if node.get_view(key) is .Some(value) { value.as_i64() ?? otherwise } else { otherwise }
+}
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+/// A copy of the object `node` in which `key` has `value`.
+priv fn with_key(node: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let done = false
+    if node is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let here = keys[i] == key
+            out.push(keys[i], if here { value } else { values[i] })
+            done = done || here
+        }
+    }
+    if !done { out.push(key, value) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn without_key(node: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if node is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+        }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// Reads the text of an OpenAPI schema, for a handwritten [[marrow.schema.TypeSchema]].
+/// `Schema.validate` reports text that is not JSON.
+pub fn json_node(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch {
+        err => with_key(
+            with_key(std.json.Value.Null, PROBLEM_KEY, text_value("invalid JSON: ${err.format()}")),
+            HINT_KEY,
+            text_value("correct the text given to json_node"),
+        )
+    }
+}
+
+impl TypeSchema for bool { fn json_schema() -> std.json.Value { json_node(r#"{"type":"boolean"}"#) } }
+impl TypeSchema for str { fn json_schema() -> std.json.Value { json_node(r#"{"type":"string"}"#) } }
+impl TypeSchema for f32 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"number","format":"float"}"#) } }
+impl TypeSchema for f64 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"number"}"#) } }
+impl TypeSchema for u8 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","minimum":0,"maximum":255}"#) } }
+impl TypeSchema for u16 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","minimum":0,"maximum":65535}"#) } }
+impl TypeSchema for u32 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","minimum":0,"maximum":4294967295}"#) } }
+impl TypeSchema for u64 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","minimum":0}"#) } }
+impl TypeSchema for i8 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","minimum":-128,"maximum":127}"#) } }
+impl TypeSchema for i16 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","minimum":-32768,"maximum":32767}"#) } }
+// The API server enforces the format, so these need no bounds.
+impl TypeSchema for i32 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","format":"int32"}"#) } }
+impl TypeSchema for i64 { fn json_schema() -> std.json.Value { json_node(r#"{"type":"integer","format":"int64"}"#) } }
+impl TypeSchema for std.json.Number { fn json_schema() -> std.json.Value { json_node(r#"{"type":"number"}"#) } }
+impl TypeSchema for std.json.Value {
+    fn json_schema() -> std.json.Value { json_node(r#"{"x-kubernetes-preserve-unknown-fields":true}"#) }
+}
+
+/// Without `omit_empty`, `.None` is written as `null`, so the API server has to accept it.
+impl<T: TypeSchema> TypeSchema for Option<T> {
+    fn json_schema() -> std.json.Value { with_key(TypeSchema.json_schema<T>(), "nullable", .Bool { value: true }) }
+}
+
+impl<T: TypeSchema> TypeSchema for Vec<T> {
+    fn json_schema() -> std.json.Value {
+        let item = TypeSchema.json_schema<T>()
+        let list = with_key(json_node(r#"{"type":"array"}"#), "items", item)
+        // Some types can only be listed by a key, for example conditions.
+        if item.get_view(LIST_KEYS_KEY) is .Some(keys) {
+            list = with_key(with_key(list, "x-kubernetes-list-type", text_value("map")), "x-kubernetes-list-map-keys", keys)
+        }
+        list
+    }
+}
+
+priv const LIST_KEYS_KEY: str = "x-marrow-list-keys"
+
+impl<T: TypeSchema> TypeSchema for Map<str, T> {
+    fn json_schema() -> std.json.Value {
+        with_key(json_node(r#"{"type":"object"}"#), "additionalProperties", TypeSchema.json_schema<T>())
+    }
+}
+
+// These types belong to another package, so an operator cannot write the impls itself.
+
+impl TypeSchema for marrow.core.StringMap {
+    fn json_schema() -> std.json.Value { json_node(r#"{"type":"object","additionalProperties":{"type":"string"}}"#) }
+}
+
+impl TypeSchema for marrow.core.ConditionStatus {
+    fn json_schema() -> std.json.Value { json_node(r#"{"type":"string","enum":["True","False","Unknown"]}"#) }
+}
+
+impl TypeSchema for marrow.core.Condition {
+    fn json_schema() -> std.json.Value {
+        json_node(r#"{"type":"object","x-marrow-list-keys":["type"],
+            "required":["type","status","lastTransitionTime","reason","message"],
+            "properties":{
+                "type":{"type":"string","minLength":1,"maxLength":316},
+                "status":{"type":"string","enum":["True","False","Unknown"]},
+                "observedGeneration":{"type":"integer","format":"int64","minimum":0},
+                "lastTransitionTime":{"type":"string","format":"date-time"},
+                "reason":{"type":"string","minLength":1,"maxLength":1024},
+                "message":{"type":"string","maxLength":32768}}}"#)
+    }
+}
+
+impl TypeSchema for marrow.core.Gvk {
+    fn json_schema() -> std.json.Value { strings_node(["group", "version", "kind"]) }
+}
+
+impl TypeSchema for marrow.core.Gvr {
+    fn json_schema() -> std.json.Value { strings_node(["group", "version", "resource"]) }
+}
+
+impl TypeSchema for marrow.core.NamespacedName {
+    fn json_schema() -> std.json.Value { strings_node(["namespace", "name"]) }
+}
+
+impl TypeSchema for marrow.core.TypeMeta {
+    fn json_schema() -> std.json.Value { without_key(strings_node(["apiVersion", "kind"]), "required") }
+}
+
+priv fn strings_node(names: Vec<str>) -> std.json.Value {
+    let quoted = names.map { n => "\"${n}\"" }
+    let props = names.map { n => "\"${n}\":{\"type\":\"string\"}" }
+    json_node("{\"type\":\"object\",\"required\":[${std.text.join(quoted, ",")}],\"properties\":{${std.text.join(props, ",")}}}")
+}
+
+impl TypeSchema for marrow.core.OwnerReference {
+    fn json_schema() -> std.json.Value {
+        json_node(r#"{"type":"object","x-kubernetes-map-type":"atomic","x-marrow-list-keys":["uid"],
+            "required":["apiVersion","kind","name","uid"],
+            "properties":{
+                "apiVersion":{"type":"string"},"kind":{"type":"string"},"name":{"type":"string"},"uid":{"type":"string"},
+                "controller":{"type":"boolean"},"blockOwnerDeletion":{"type":"boolean"}}}"#)
+    }
+}
+
+/// The metadata of an object inside a spec, for example of a pod template. It has the fields that a
+/// user can set there. The others belong to the API server, which sets them on real objects only.
+impl TypeSchema for marrow.core.ObjectMeta {
+    fn json_schema() -> std.json.Value {
+        let labels = TypeSchema.json_schema<marrow.core.StringMap>()
+        let props = json_node(r#"{"name":{"type":"string"},"generateName":{"type":"string"},"namespace":{"type":"string"}}"#)
+        props = with_key(props, "labels", labels)
+        props = with_key(props, "annotations", labels)
+        props = with_key(props, "finalizers", json_node(r#"{"type":"array","x-kubernetes-list-type":"set","items":{"type":"string"}}"#))
+        props = with_key(props, "ownerReferences", TypeSchema.json_schema<Vec<marrow.core.OwnerReference>>())
+        with_key(json_node(r#"{"type":"object"}"#), "properties", props)
+    }
+}

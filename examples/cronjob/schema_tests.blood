@@ -1,14 +1,20 @@
 namespace examples.cronjob
 
-test "CronJobSpec matches its CRD schema" {
-    marrow.schema.check_type<CronJobSpec>(crd_spec().versions[0].spec_schema) catch {
-        err => std.test.fail_msg("${err}")
-    }
+test "the CRD is valid" {
+    crd_spec().validate() catch { err => std.test.fail_msg("${err}") }
 }
 
-test "CronJobStatus matches its CRD schema" {
-    let .Some(status) = crd_spec().versions[0].status_schema else { assert false; return }
-    marrow.schema.check_type<CronJobStatus>(status) catch {
-        err => std.test.fail_msg("${err}")
+test "the CRD and decoding refuse the same values" {
+    let schema = crd_spec().versions[0].spec_schema
+    for (spec, accepted) in [
+        ("{\"schedule\":\"@hourly\",\"successfulJobsHistoryLimit\":100}", true),
+        ("{\"schedule\":\"@hourly\",\"successfulJobsHistoryLimit\":101}", false),
+        ("{\"schedule\":\"@hourly\",\"concurrencyPolicy\":\"Never\"}", false),
+        ("{\"schedule\":\"\"}", false),
+        ("{\"suspend\":true}", false),
+    ] {
+        let findings = marrow.webhook.validate_against_schema(schema, spec, .None)?
+        std.test.assert_msg(findings.is_empty() == accepted, "schema: ${spec}")
+        std.test.assert_msg((try std.json.decode<CronJobSpec>(spec)).is_ok() == accepted, "decoding: ${spec}")
     }
 }

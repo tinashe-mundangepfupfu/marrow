@@ -39,7 +39,7 @@ pub shareable service HarnessControl {
     /// Forgets the recorded API calls of the operator. They otherwise add up over trials.
     fn reset_api_uses();
     /// Refuses calls of the operator that `rules` do not allow, or stops doing so with `.None`.
-    fn set_role(rules: Option<Vec<marrow.schema.PolicyRule>>, primary: marrow.core.Gvr, child: Option<marrow.core.Gvr>);
+    fn set_role(rules: Option<Vec<marrow.schema.PolicyRule>>, watches: Vec<marrow.core.Gvr>, child: Option<marrow.core.Gvr>);
     /// Returns the rights that the operator lacked in the current or last trial.
     fn missing_rights() -> Vec<str>;
     /// Returns the rights of the role that neither the operator nor its manager used since `set_role`.
@@ -430,9 +430,9 @@ pub layer Runtime: marrow.kube.Api, marrow.ctrl.EventRecorder, HarnessControl {
         state.with_mutex { mut inner => inner.api_uses = [] }
     }
 
-    fn set_role(rules: Option<Vec<marrow.schema.PolicyRule>>, primary: marrow.core.Gvr, child: Option<marrow.core.Gvr>) {
+    fn set_role(rules: Option<Vec<marrow.schema.PolicyRule>>, watches: Vec<marrow.core.Gvr>, child: Option<marrow.core.Gvr>) {
         let gate = match rules {
-            .Some(r) => new_role_gate(r, primary, child)
+            .Some(r) => new_role_gate(r, watches, child)
             .None => open_role_gate()
         }
         state.with_mutex { mut inner => inner.role = move gate }
@@ -991,6 +991,18 @@ priv fn run_trace_checks<T: marrow.kube.Resource + marrow.ctrl.StatusResource + 
         }
     }
 
+    for i in 0..spec.given.len() {
+        let given = spec.given[i]
+        if (try HarnessControl.seed_json(given.gvr, given.ns, given.json)) is .Err(err) {
+            return make_violation(
+                .Convergence,
+                "failed to create the ${given.gvr.resource} object from with_object: ${std.text.show(err)}",
+                actions,
+                config.seed,
+            )
+        }
+    }
+
     let expected_spec = extract_spec_json(seeded_json)
     let deleted = false
     let conflict_injected = false
@@ -1382,7 +1394,11 @@ priv fn run_trace_checks<T: marrow.kube.Resource + marrow.ctrl.StatusResource + 
 
 priv fn begin_proof(spec: ModelSpec, config: Config) needs { HarnessControl } {
     HarnessControl.reset_api_uses()
-    HarnessControl.set_role(spec.role, spec.gvr, effective_child_gvr(spec, config))
+    let watches: Vec<marrow.core.Gvr> = [spec.gvr.clone()]
+    watches.append_move(spec.watches.clone())
+    // Declared watches are complete, so a role that also lets the operator watch its child is too wide.
+    let child: Option<marrow.core.Gvr> = if spec.watches.is_empty() { effective_child_gvr(spec, config) } else { .None }
+    HarnessControl.set_role(spec.role, watches, child)
 }
 
 priv fn checked_invariants(spec: ModelSpec, config: Config) -> Vec<InvariantKind> {
@@ -1662,8 +1678,11 @@ priv fn build_canonical_scenarios(spec: ModelSpec, config: Config) -> Vec<Vec<Ac
     let scenarios: Vec<Vec<Action>> = []
     scenarios.push([Action.Reconcile])
     scenarios.push([Action.Reconcile, Action.UserDelete])
+    // The first reconcile of an object with a finalizer adds only that. A change is of interest once
+    // the second one has created the children.
     if !spec.spec_variants.is_empty() {
         scenarios.push([
+            Action.Reconcile,
             Action.Reconcile,
             Action.UserSpecUpdate { version: 0 },
             Action.Reconcile,
@@ -1678,6 +1697,7 @@ priv fn build_canonical_scenarios(spec: ModelSpec, config: Config) -> Vec<Vec<Ac
     scenarios.push([Action.Reconcile, Action.InjectTransient503])
     if effective_child_gvr(spec, config).is_some() {
         scenarios.push([
+            Action.Reconcile,
             Action.Reconcile,
             Action.ChildDeleted { index: 0 },
             Action.Reconcile,

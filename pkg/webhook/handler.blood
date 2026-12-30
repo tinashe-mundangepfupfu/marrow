@@ -66,9 +66,24 @@ priv fn require_admission_request(raw_json: str) -> AdmissionRequest fails { Err
     let .Some(req) = review.request else {
         fail Error.invalid_review("AdmissionReview is missing 'request'")
     }
-    if req.object_json is .Some(raw) { check_json_shape(raw, "request.object")? }
-    if req.old_object_json is .Some(raw) { check_json_shape(raw, "request.oldObject")? }
     req
+}
+
+/// Refuses the request with `message`. The API server shows the user the message of a review, but not
+/// the body of an HTTP error.
+priv fn refuse(uid: str, message: str) -> str {
+    encode_admission_review(AdmissionReview.for_response(AdmissionResponse.deny(uid, 422u16, "Invalid", message)))
+}
+
+/// Refuses a request whose objects are over the limits of `check_json_shape`.
+priv fn refuse_shape(req: AdmissionRequest) -> Option<str> {
+    if req.object_json is .Some(raw) {
+        if (try check_json_shape(raw, "request.object")) is .Err(err) { return .Some(refuse(req.uid, std.text.show(err))) }
+    }
+    if req.old_object_json is .Some(raw) {
+        if (try check_json_shape(raw, "request.oldObject")) is .Err(err) { return .Some(refuse(req.uid, std.text.show(err))) }
+    }
+    .None
 }
 
 priv fn format_findings(findings: [ValidationFinding]) -> str {
@@ -86,6 +101,7 @@ pub fn handle_validate_raw(
     validate: (AdmissionRequest) -> ValidationDecision fails E,
 ) -> str fails { Error, E } {
     let req = require_admission_request(req_json)?
+    if refuse_shape(req) is .Some(refusal) { return refusal.clone() }
     let uid = req.uid.clone()
     let decision = validate(req)?
     let resp = decision_to_response(uid, move decision)
@@ -95,11 +111,15 @@ pub fn handle_validate_raw(
 /// Processes a Kubernetes `AdmissionReview` JSON request by decoding `request.object` (and
 /// `request.oldObject` when present) into typed `T`, running `validate(obj, old_obj, operation)`,
 /// and returning the encoded `AdmissionReview` response JSON echoing `request.uid`.
+///
+/// An object that does not fit `T` is refused with the reason, without calling `validate`. So is every
+/// change to a stored object that does not fit `T`: use `handle_validate_raw` to let users repair one.
 pub fn handle_validate<T: std.Json>(
     req_json: str,
     validate: (T, Option<T>, Operation) -> ValidationDecision fails E,
 ) -> str fails { Error, E } {
     let req = require_admission_request(req_json)?
+    if refuse_shape(req) is .Some(refusal) { return refusal.clone() }
     let uid = req.uid.clone()
     let op = req.operation
 
@@ -112,11 +132,11 @@ pub fn handle_validate<T: std.Json>(
     }
 
     let obj = std.json.decode<T>(primary_raw) catch {
-        err => fail Error.decode("request.object", err.format())
+        err => return refuse(uid, "the object does not fit its type: ${err.format()}")
     }
     let old_obj: Option<T> = if secondary_raw is .Some(raw_old) {
         let decoded = std.json.decode<T>(raw_old) catch {
-            err => fail Error.decode("request.oldObject", err.format())
+            err => return refuse(uid, "the stored object does not fit its type: ${err.format()}")
         }
         .Some(move decoded)
     } else {
@@ -136,6 +156,7 @@ pub fn handle_validate_with_schema(
     schema: marrow.schema.Schema,
 ) -> str fails { Error } {
     let req = require_admission_request(req_json)?
+    if refuse_shape(req) is .Some(refusal) { return refusal.clone() }
     let uid = req.uid.clone()
 
     if req.operation == .Delete && req.object_json.is_none() {
@@ -185,6 +206,8 @@ pub fn handle_validate_with_schema(
 /// When the mutated object is semantically identical to `request.object`, `patch` and `patchType`
 /// are omitted from the response (zero-op mutation).
 ///
+/// An object that does not fit `T` is refused with the reason, without calling `mutate`.
+///
 /// A DELETE has no `request.object`, so there is nothing to default: it is allowed without calling
 /// `mutate`.
 pub fn handle_mutate<T: std.Json>(
@@ -192,6 +215,7 @@ pub fn handle_mutate<T: std.Json>(
     mutate: (T, Operation) -> T fails E,
 ) -> str fails { Error, E } {
     let req = require_admission_request(req_json)?
+    if refuse_shape(req) is .Some(refusal) { return refusal.clone() }
     let uid = req.uid.clone()
     if req.operation == .Delete && req.object_json.is_none() {
         return encode_admission_review(AdmissionReview.for_response(AdmissionResponse.allow(uid)))
@@ -200,7 +224,7 @@ pub fn handle_mutate<T: std.Json>(
         fail Error.invalid_review("AdmissionRequest '${uid}' is missing 'object' payload")
     }
     let obj = std.json.decode<T>(obj_raw) catch {
-        err => fail Error.decode("request.object", err.format())
+        err => return refuse(uid, "the object does not fit its type: ${err.format()}")
     }
     let known_json = std.json.encode(obj)
     let mutated = mutate(obj, req.operation)?

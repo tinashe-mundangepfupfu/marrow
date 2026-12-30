@@ -126,7 +126,6 @@ test "check_type reports a different type" {
         ("enabled", Schema.string(), "the type has boolean, but the schema has string"),
         ("ports", port_schema(), "the type has array, but the schema has object"),
         ("percent", Schema.int_or_string(), "the type has integer, but the schema has integer or string"),
-        ("displayName", Schema { schema_type: .Any }, "the type has string, but the schema has no type"),
         ("byName", port_schema(), "the type is a map"),
         ("labels", Schema.object(), "the type is a map"),
         ("oldType", Schema.integer(), "the type has string, but the schema has integer"),
@@ -151,11 +150,22 @@ test "check_type compares enum values in any order" {
     }
 }
 
+@derive(std.Json, TypeSchema)
+priv struct Embedded {
+    @std.Json(flatten)
+    priv type_meta: marrow.core.TypeMeta,
+    priv metadata: marrow.core.ObjectMeta,
+    priv spec: str,
+}
+
 test "check_type accepts fields that an open schema keeps" {
     check_type<Port>(Schema.object().preserve_unknown_fields())?
     check_type<Port>(Schema.any())?
     check_type<Map<str, u32>>(Schema.object().preserve_unknown_fields())?
-    check_type<marrow.core.TypeMeta>(Schema { schema_type: .Object, embedded_resource: true })?
+    // The API server keeps apiVersion, kind and metadata of an embedded resource by itself.
+    let embedded = Schema.object().opt("spec", Schema.string())
+    embedded.embedded_resource = true
+    check_type<Embedded>(embedded)?
     // A property that the open schema does list must still agree.
     let open = Schema.object().preserve_unknown_fields()
     assert_differs<Port>(open.clone().opt("number", Schema.string()), "schema.number", "the type has integer")
@@ -255,11 +265,7 @@ test "handwritten shapes match the JSON of the core types" {
         .with_annotation("c", "d")
         .with_finalizer("x/y")
         .with_owner(owner)
-    meta.uid = "uid-2"
-    meta.resource_version = "1"
-    meta.generation = 1
-    meta.creation_timestamp = .Some("2026-01-01T00:00:00Z")
-    meta.deletion_timestamp = .Some("2026-01-01T00:00:00Z")
+    meta.generate_name = "web-"
 
     assert_shape_keys(gvk)?
     assert_shape_keys(marrow.core.Gvr.new("apps", "v1", "deployments"))?

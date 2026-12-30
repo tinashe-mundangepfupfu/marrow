@@ -80,24 +80,27 @@ priv fn role_allows(
     allowed
 }
 
-/// Builds the gate for `rules`. The rights that the manager needs around the reconciler never show up
+/// Builds the gate for `rules`. `watches` starts with the primary resource. The rights that the manager needs around the reconciler never show up
 /// in a proof, so they are marked as used here: informers list and watch, events are recorded, one
 /// lease is held, and `/finalizers` guards owner references with `blockOwnerDeletion`.
 priv fn new_role_gate(
     rules: Vec<marrow.schema.PolicyRule>,
-    primary: marrow.core.Gvr,
+    watches: Vec<marrow.core.Gvr>,
     child: Option<marrow.core.Gvr>,
 ) -> RoleGate {
     let gate = RoleGate { enforced: true, rules: rules.clone(), used: [], denied_at_start: [], denied: [] }
     let informer: [marrow.schema.Verb; 2] = [.List, .Watch]
     for i in 0..2 {
-        // Without these the operator never sees an object. A child informer is optional.
-        if !role_allows(mut gate, primary.group, primary.resource, informer[i], .Some("")) {
-            gate.denied_at_start.push("${informer[i].as_str()} on ${resource_label(primary.group, primary.resource)}")
+        for w in 0..watches.len() {
+            // Without these the operator never starts to work.
+            if role_allows(mut gate, watches[w].group, watches[w].resource, informer[i], .Some("")) { continue }
+            let right = "${informer[i].as_str()} on ${resource_label(watches[w].group, watches[w].resource)}"
+            if !gate.denied_at_start.contains(right) { gate.denied_at_start.push(right) }
         }
+        // A child informer is optional.
         if child is .Some(c) { let _ = role_allows(mut gate, c.group, c.resource, informer[i], .None) }
     }
-    let _ = role_allows(mut gate, primary.group, "${primary.resource}/finalizers", .Update, .None)
+    let _ = role_allows(mut gate, watches[0].group, "${watches[0].resource}/finalizers", .Update, .None)
     let event_groups: [str; 2] = ["", "events.k8s.io"]
     for i in 0..2 {
         let _ = role_allows(mut gate, event_groups[i], "events", .Create, .None)

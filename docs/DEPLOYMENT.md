@@ -37,7 +37,7 @@ Remove custom resources while their manager can still process finalizers. Undepl
 
 ## Failures
 
-Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `marrow_reconcile_total{result="error"}` counts them. A cleared quota, permission or conflict needs no restart. After a burst of 100, all retries together run at 10 per second (`RateLimiterConfig`), so when an outage fails thousands of reconciles, the backlog takes minutes to clear.
+Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `controller_runtime_reconcile_errors_total` counts them. A cleared quota, permission or conflict needs no restart. After a burst of 100, all retries together run at 10 per second (`RateLimiterConfig`), so when an outage fails thousands of reconciles, the backlog takes minutes to clear.
 
 One reconcile may take 30 seconds (`--reconcile-timeout-secs`) and two run at the same time (`--concurrency`).
 
@@ -45,21 +45,27 @@ One reconcile may take 30 seconds (`--reconcile-timeout-secs`) and two run at th
 
 The manifests run two replicas with `--leader-elect`. One leads and does the work. The other has its data loaded and stands by.
 
-- **Ready** means that a replica has loaded its data and can take over. It does not mean that it leads. Readiness stays true through a later API outage. Look at `marrow_leader` to find the leader.
+- **Ready** means that a replica has loaded its data and can take over. It does not mean that it leads. Readiness stays true through a later API outage. Look at `leader_election_master_status` to find the leader.
 - **Handover.** A leader that is stopped finishes its work, for at most 25 seconds, and releases the lease. The next one takes over within a few seconds. After a crash it takes about 15 seconds, the lease duration.
 - **API outage.** A leader that cannot renew its lease for 10 seconds ends its process, and Kubernetes restarts the container. The standby keeps running. Expect one restart of the leader for each longer outage.
 - **Rolling update.** New replicas start before old ones stop. A version that cannot read the API never becomes ready, so its rollout stalls while the old replicas keep working.
 - **One replica** works too, with `replicaCount=1` in the chart. It still uses the lease, and the chart then leaves out the PodDisruptionBudget, which would block node drains. With Kustomize, remove the budget yourself.
 
-The lease is in the namespace given with `--ns`. An operator that watches all namespaces keeps it in the namespace of its own pod. Set `--leader-elect-namespace` for another one. To change it on a running operator, scale to zero first: replicas that use different namespaces do not see each other's lease, so two could lead.
+The lease is in the namespace given with `--ns`. An operator that watches several namespaces (`--ns a,b`) or all of them keeps it in the namespace of its own pod. Set `--leader-elect-namespace` for another one. To change it on a running operator, scale to zero first: replicas that use different namespaces do not see each other's lease, so two could lead.
 
-Scrape each pod, not the Service, which answers for a random replica.
+## Metrics
 
-| Metric | Meaning |
+`/metrics` on port 8081 has the metrics of controller-runtime under the same names, so dashboards and alerts for Kubebuilder operators work. [METRICS.md](METRICS.md) lists them all, with the differences and example alerts. Scrape each pod, not the Service, which answers for a random replica.
+
+| Metric | Watch for |
 |---|---|
-| `marrow_leader` | 1 on the leader, 0 on a standby. Alert when no pod, or more than one, reports 1 |
+| `leader_election_master_status` | 1 on the leader, 0 on a standby. Alert when no pod, or more than one, reports 1 |
 | `marrow_informer_last_contact_age_seconds` | Time since the API server last answered. Alert above 180 |
-| `marrow_reconcile_total` | Finished reconciles by result. An active CronJob ends with `requeue_after`, not `ok` |
+| `controller_runtime_reconcile_errors_total` | Failed reconciles. Alert when it keeps rising |
+| `controller_runtime_terminal_reconcile_errors_total` | Failures that are not retried. Someone has to act |
+| `workqueue_depth` | Objects that wait. Alert when it does not come down |
+
+An active CronJob ends its reconciles with the result `requeue_after`, not `success`.
 
 ## Memory
 
@@ -73,6 +79,8 @@ Every replica holds all CronJobs and Jobs of its namespace, the standby included
 
 Larger objects need more. Nothing above 5,000 CronJobs has been tested.
 
+Objects with a free-form field need much more than their size. An operator took about 50 MiB for each object of 1 MB that held hundreds of thousands of small values, and nine of them exceeded the limit of 512Mi. Limit who may create such objects, limit the size in the schema, or raise the memory limit.
+
 ## Webhooks
 
 Admission webhooks are optional and off by default. They run as a separate Deployment. See [WEBHOOKS.md](WEBHOOKS.md).
@@ -82,23 +90,36 @@ Admission webhooks are optional and off by default. They run as a separate Deplo
 - Run `make install CONTEXT=kind-marrow-dev` for just the CRD. Run `make run CONTEXT=kind-marrow-dev NAMESPACE=default` for a host process using your credentials. Use a supported kubeconfig and stop any other manager watching that namespace.
 - Edit the Blood schema and permissions in [types.blood](../examples/cronjob/types.blood), or the pod in [config/base](../config/base). Run `make manifests` and review the diff including the generated Helm templates. Use `scripts/manifests.sh --check` with an up-to-date bin/manager to detect drift.
 - Preview with `kubectl kustomize config/default` or `kubectl kustomize config/local`. The latter uses the local dev image. The installer targets marrow-system. Helm watches the release namespace.
-- For a registry you control, set `IMG` to an explicit repository and new tag. Run `make docker-build`, then `make docker-push` after authenticating. Local builds target the Docker host architecture.
+- For a registry you control, set `IMG` to an explicit repository and new tag. Run `make docker-build`, then `make docker-push` after authenticating. Local builds target the Docker host architecture. [Images for both architectures](SCAFFOLD_DEPLOYMENT.md#images-for-amd64-and-arm64) need another command.
 - Run `make bundle IMG="$IMG"` to generate dist/install.yaml and `make helm` for the chart archive. The bundle accepts a tag or digest. Pass your image separately through [Helm values](../charts/marrow-cronjob/README.md#values). Consumers can apply the reviewed bundle with `kubectl --context "$CONTEXT" apply -f dist/install.yaml` without Blood.
 - [Scaffold your own project](SCAFFOLD_DEPLOYMENT.md) after wiring its controller.
 
 ## Release and GitOps
 
-The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main, signed by GitHub, and passing CI. The tag itself may be unsigned. Follow the [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. The CI job needs package write permission, a signing OIDC token and release write permission only for publication.
+The following registry references are release targets. Check package availability before using them. The [release workflow](../.github/workflows/release.yml) validates a protected annotated version tag against a reviewed merge at the tip of main, signed by GitHub, and passing CI. The tag itself may be unsigned. Follow the [release integrity checks](../CONTRIBUTING.md#ci-and-release-integrity) before tagging. Only the last job, which publishes, has the signing token and may write releases. The jobs that build may write packages, and the jobs that test may only read the repository.
 
-The workflow pushes a Linux AMD64 image with provenance and SBOM by digest only, signs it, pulls it back and runs all kind scenarios with it. Only when they pass does it tag the image version, push and sign the OCI Helm chart and stage a draft marked as a pre-release. When the tests fail, the registry holds an untagged image and no new version. A failed run can be repeated from the Actions page as long as main has not moved and no draft exists. Delete an unpublished draft before you repeat it. ARM64 is only for local builds. Before announcing it, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
+The workflow builds one image for Linux AMD64 and one for ARM64, each on a runner of that architecture, and pushes them with provenance and SBOM by digest only. On both architectures it then pulls that digest and runs all kind scenarios with it. Only when both pass does it join the two images in one index, sign the index and each image, tag the version, push and sign the OCI Helm chart and stage a draft marked as a pre-release. When a test fails on one architecture, the registry holds untagged images and no new version. [Every step and what it protects](../CONTRIBUTING.md#the-release-chain)
+
+A failed run can be repeated from the Actions page as long as main has not moved and no draft exists. **Re-run failed jobs** continues with the images that already passed. **Re-run all jobs** builds and tests new ones. Delete an unpublished draft before you repeat a run.
+
+The version names the index, and each node pulls the image of its own architecture. The chart, `install.yaml` and `webhook.yaml` therefore need no node selector in a cluster with AMD64 and ARM64 nodes. Before announcing a release, review the draft, confirm the package visibility allows anonymous pulls, verify the checksums and test an install on a fresh cluster. Verify the signed checksum bundle from the downloaded assets directory:
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.4.1 \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.5.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
 sha256sum -c SHA256SUMS
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.4.1 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
+  --version 0.5.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
+```
+
+From v0.5.0 on, check the image with its version or with the digest from `oci-digests.txt`. Its first line is the index, then come the AMD64 image, the ARM64 image and the chart. The signature of the index also covers the SBOM and provenance of both images, because the index names them by digest.
+
+```sh
+IMAGE=ghcr.io/tinashe-mundangepfupfu/marrow-cronjob
+cosign verify "$IMAGE:0.5.0" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.5.0
+docker buildx imagetools inspect "$IMAGE:0.5.0"   # lists linux/amd64, linux/arm64 and an attestation for each
 ```
 
 Choose one deployment owner. [Flux](../config/gitops/flux.yaml) uses an OCIRepository and HelmRelease. [Argo CD](../config/gitops/argocd.yaml) requires the GHCR chart repository configured for Helm OCI, an existing CRD installed separately with `make install`, and a manual sync. Both examples pin the chart version. Review CRD changes separately on upgrade.

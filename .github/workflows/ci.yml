@@ -12,11 +12,37 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Every job with a compiler or a cluster runs on both released architectures. They run in parallel,
+# so the slowest job still sets the waiting time.
 jobs:
-  verify:
-    name: Build, Test, Lint & Audit (ubuntu-24.04)
-    timeout-minutes: 25
+  # Pull requests that change only text skip the long jobs.
+  scope:
+    name: Find out what changed
+    timeout-minutes: 5
     runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compare with the target branch
+        id: scope
+        run: |
+          set -euo pipefail
+          answer=$(python3 scripts/ci_gate.py scope)
+          echo "$answer" | tee -a "$GITHUB_OUTPUT"
+
+  verify:
+    name: Build, Test, Lint & Audit (${{ matrix.arch }})
+    timeout-minutes: 25
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
 
     steps:
       - name: Checkout repository
@@ -31,7 +57,7 @@ jobs:
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
           git fsck --strict --no-dangling
           git diff --exit-code HEAD --
-          # Keep the version and the Linux release digest in one reviewed change.
+          # Keep the version and the Linux release digests in one reviewed change.
           test "$(grep -Ec '^[[:space:]]*toolchain:' workspace.blood)" = 1
           grep -Eq '^[[:space:]]*toolchain:[[:space:]]*"0[.]0[.]26"[[:space:]]*$' workspace.blood
 
@@ -63,8 +89,14 @@ jobs:
 
       - name: Exercise the release checks with offline fixtures and fake tools
         run: |
+          python3 scripts/test_ci_gate.py
           python3 scripts/test_verify_release.py
           python3 scripts/test_release_order.py
+
+      - name: Check that pkg/k8s matches the pinned Kubernetes API definition
+        run: |
+          python3 scripts/test_k8s_types.py
+          python3 scripts/k8s_types.py --check
 
       - name: Check native HTTPS proxy handling
         run: python3 pkg/kube_ffitls/c/test_connect.py
@@ -79,6 +111,7 @@ jobs:
           blood test --engine vm pkg/core
           blood test --engine vm pkg/schema
           blood test --engine vm pkg/kube
+          blood test --engine vm pkg/k8s
           blood test --engine vm pkg/cron
           blood test --engine vm pkg/ctrl
           blood test --engine vm pkg/verify
@@ -126,10 +159,11 @@ jobs:
           trap 'rm -rf "$smoke_dir"' EXIT
           "$RUNNER_TEMP/marrow-ci" init --domain example.io --name smoke-op --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind CronJob --dir "$smoke_dir"
+          "$RUNNER_TEMP/marrow-ci" create api --group batch --version v1 --kind Report --dir "$smoke_dir"
           "$RUNNER_TEMP/marrow-ci" create webhook --group batch --version v1 --kind CronJob --defaulting --validating --dir "$smoke_dir"
           # Manifests come from the project's own code, so vendor and lock before generating them.
           mkdir -p "$smoke_dir/vendor"
-          grep -o 'vendor/[a-z_]*' "$smoke_dir/workspace.blood" | sort -u | while read -r package; do
+          grep -o 'vendor/[a-z0-9_]*' "$smoke_dir/workspace.blood" | sort -u | while read -r package; do
             cp -R "pkg/${package#vendor/}" "$smoke_dir/$package"
           done
           cp LICENSE "$smoke_dir/vendor/"
@@ -180,12 +214,15 @@ jobs:
 
   # The image is built inside Docker, so these jobs need no compiler on the runner.
   kind:
-    name: Kind end-to-end (${{ matrix.scenario }})
+    name: Kind end-to-end (${{ matrix.scenario }}, ${{ matrix.arch }})
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     timeout-minutes: 40
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
+        arch: [amd64, arm64]
         scenario: [installer, helm, webhook]
     env:
       IMG: marrow-cronjob:ci
@@ -204,9 +241,15 @@ jobs:
         run: scripts/e2e-kind.sh ${{ matrix.scenario }}
 
   webhook-tls:
-    name: Webhook TLS and sanitizers
+    name: Webhook TLS and sanitizers (${{ matrix.arch }})
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     timeout-minutes: 40
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -216,9 +259,15 @@ jobs:
         run: scripts/test-webhook-tls.sh all
 
   scaffold:
-    name: Scaffold end-to-end
+    name: Scaffold end-to-end (${{ matrix.arch }})
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     timeout-minutes: 40
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -228,8 +277,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev
-      - name: Install Blood, kind and Helm (SHA-256 verified)
-        run: scripts/ci-tools.sh blood kind helm
+      - name: Install Blood, kind, Helm and the cert-manager manifests (SHA-256 verified)
+        run: scripts/ci-tools.sh blood kind helm cert-manager
       - name: Fetch locked dependencies
         env:
           GIT_ALLOW_PROTOCOL: https
@@ -237,3 +286,20 @@ jobs:
         run: blood pkg fetch
       - name: From marrow init to a running operator
         run: scripts/e2e-scaffold.sh
+
+  # The one check that the rule for main has to require. It also runs when another job failed.
+  passed:
+    name: CI passed
+    needs: [scope, verify, kind, webhook-tls, scaffold]
+    if: always()
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require every needed job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_gate.py result

@@ -8,7 +8,7 @@ test "OperatorConfig defaults and fluent builders preserve every field accuratel
     let def = OperatorConfig.default()
     assert def.name == "marrow-operator"
     assert def.server.is_none()
-    assert def.ns == ""
+    assert def.namespaces.is_empty()
     assert def.probe_addr == "127.0.0.1:8081"
     assert def.concurrency == 2u64
     assert def.reconcile_timeout_secs == 30u64
@@ -24,7 +24,7 @@ test "OperatorConfig defaults and fluent builders preserve every field accuratel
 
     let built = OperatorConfig.new("cronjob-op")
         .with_server(.Some("https://10.0.0.5:6443"))
-        .with_ns("batch")
+        .with_namespaces(["batch", "web"])
         .with_probe_addr("0.0.0.0:9090")
         .with_concurrency(4u64)
         .with_reconcile_timeout_secs(90u64)
@@ -36,7 +36,7 @@ test "OperatorConfig defaults and fluent builders preserve every field accuratel
 
     assert built.name == "cronjob-op"
     assert built.server == .Some("https://10.0.0.5:6443")
-    assert built.ns == "batch"
+    assert built.namespaces == ["batch", "web"]
     assert built.probe_addr == "0.0.0.0:9090"
     assert built.concurrency == 4u64
     assert built.reconcile_timeout_secs == 90u64
@@ -121,7 +121,7 @@ test "build_manager_config and OperatorRuntime initialize and release cleanly" {
         std.sys.Env.TestControl.set("POD_NAME", "cronjob-pod-1")
 
         let op_cfg = OperatorConfig.new("marrow-cronjob")
-            .with_ns("jobs")
+            .with_namespaces(["jobs"])
             .with_rate_limit(15u64, 25u64)
             .with_leader_elect("", "", "")
             .with_server(.Some("http://10.0.0.9:8001"))
@@ -165,49 +165,21 @@ impl marrow.kube.Resource for FakeItem {
     fn meta(obj: FakeItem) -> view marrow.core.ObjectMeta { obj.metadata }
 }
 
-priv fn fake_item_is_active(item: FakeItem) -> bool { !item.suspended }
-
-test "run_smart_resync_loop enqueues only items matching should_resync predicate" {
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let _ = std.sys.Clock.now()
-
-        let store = marrow.ctrl.Store.new<FakeItem>()
-        let _ = store.upsert(FakeItem {
-            metadata: marrow.core.ObjectMeta.named("default", "active-1"),
-            suspended: false,
-        })
-        let _ = store.upsert(FakeItem {
-            metadata: marrow.core.ObjectMeta.named("default", "paused-1"),
-            suspended: true,
-        })
-        let reader = store.reader()
-        marrow.ctrl.Store.close(move store)
-        defer marrow.ctrl.StoreReader.close(move reader)
-
-        let queue = marrow.ctrl.WorkQueue.new<marrow.core.NamespacedName>(marrow.ctrl.RateLimiterConfig.default())
-        defer marrow.ctrl.WorkQueue.close(move queue)
-
-        let src = std.tasks.CancelSource.new()
-        defer src.close()
-        let tok = src.token()
-
-        scope {
-            let stopper = fork {
-                let s = src.share()
-                defer s.close()
-                let _ = try std.tasks.sleep(std.time.millis(1200))
-                s.cancel()
+test "The runtime labels API requests with the server that it talks to" {
+    provide { std.sys.Env.Empty, std.sys.Fs.Empty } {
+        let rt = OperatorRuntime.new(OperatorConfig.new("op").with_server(.Some("https://10.0.0.1:6443/")))?
+        defer OperatorRuntime.close(move rt)
+        let metrics = rt.metrics()
+        defer marrow.ctrl.MetricsRegistry.close(move metrics)
+        let script = marrow.kube.ScriptedTransport.new()
+        defer marrow.kube.ScriptedTransport.close(move script)
+        script.push_response(marrow.kube.HttpResponse.new(404, ""))
+        provide { marrow.kube.Transport.Scripted(script) } {
+            provide { marrow.kube.Api.Live, marrow.ctrl.ApiMetrics(metrics) } {
+                assert (try marrow.kube.get<marrow.ctrl.Lease>("default", "a")).is_err()
             }
-            run_smart_resync_loop<FakeItem>(reader, queue, 1u64, fake_item_is_active, tok)
-            stopper.join_ok()
         }
-
-        // Only active-1 was enqueued; paused-1 was skipped.
-        assert queue.len() == 1u64
-        let popped = queue.try_pop()
-        let .Some(ticket) = move popped else { assert false; return }
-        assert ticket.key().name == "active-1"
-        marrow.ctrl.WorkTicket.ack(move ticket)
-        assert queue.len() == 0u64
+        let read = marrow.core.MetricSamples.parse(metrics.render_prometheus())?
+        assert read.value("rest_client_requests_total{code=\"404\",method=\"GET\",host=\"10.0.0.1:6443\"}") == .Some(1.0)
     }
 }

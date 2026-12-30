@@ -245,12 +245,19 @@ priv fn effective_ns<T: Resource>(ns: str) -> str {
     if Resource.is_namespaced<T>() { ns.clone() } else { "" }
 }
 
-priv fn decode_list<T: Resource + std.Json>(raw: RawList, options: ListOptions) -> marrow.core.ObjectList<T> fails { Error } {
-    let decoded = raw.decode<T>()?
-    if !options.owner_uid.is_empty() {
-        decoded.items.retain { item => Resource.meta(item).is_owned_by(options.owner_uid) }
+priv fn decode_list<T: Resource + std.Json>(
+    raw: RawList,
+    owner_uid: str,
+) -> marrow.core.ObjectList<T> fails { Error } {
+    if owner_uid.is_empty() { return raw.decode<T>()? }
+    let whole = try std.json.decode<marrow.core.ObjectList<T>>(raw.raw_json)
+    match move whole {
+        .Ok(decoded) => {
+            decoded.items.retain { item => Resource.meta(item).is_owned_by(owner_uid) }
+            move decoded
+        }
+        .Err(_) => decode_each<T>(raw, owner_uid)?
     }
-    decoded
 }
 
 /// Fetches a typed resource `T` by namespace and name via `Api`.
@@ -283,9 +290,13 @@ pub fn get_opt<T: Resource + std.Json>(ns: str, name: str) -> Option<T> needs { 
 ///
 /// `options.owner_uid` is applied here to the decoded items, so every `Api` layer gives the same
 /// answer whether or not it can narrow the list itself.
+///
+/// Fails when an object of the list does not decode, because it would seem to be missing. With
+/// `owner_uid` only objects of that owner matter, so prefer it: nobody else's broken object can then
+/// fail the call.
 pub fn list<T: Resource + std.Json>(ns: str, options: ListOptions) -> marrow.core.ObjectList<T> needs { Api } fails { Error } {
     let raw = Api.list(Resource.gvr<T>(), effective_ns<T>(ns), options)?
-    decode_list<T>(raw, options)?
+    decode_list<T>(raw, options.owner_uid)?
 }
 
 /// Creates a typed resource `T` in `ns` via `Api`.
@@ -322,13 +333,14 @@ pub fn replace<T: Resource + std.Json>(obj: T) -> T needs { Api } fails { Error 
 ///
 /// When the object changed after it was read, fails with a conflict (`Error.is_conflict`) and
 /// changes nothing. It does not retry: let the reconciler return the error and run again. When
-/// `change` changes nothing, no write is sent. Needs the RBAC verbs `get` and `patch`, and `list` to
-/// change a list of objects: the stored items are then read once more, past any cache.
+/// `change` changes nothing, no write is sent. Needs the RBAC verbs `get` and `patch`.
 ///
 /// - Items of a changed list keep their undeclared fields too. Items are followed by `name` when each
 ///   has its own. Otherwise an equal item is the same one, and an item that differs is the edited one
 ///   at the same place. When that is unclear and an undeclared field could get lost, the call fails
 ///   before it writes. Removing items is fine, but not together with adding or renaming others.
+/// - A layer that answers `Api.get` must return the object as the API server sent it. Marrow's own
+///   cache does, apart from `metadata.managedFields`.
 /// - Clearing an optional field, or removing a map key, removes it with everything below it.
 /// - `change` must leave `apiVersion`, `kind` and the name, namespace, uid and resourceVersion in
 ///   `metadata` alone. Otherwise the call fails before it writes.
@@ -339,17 +351,39 @@ pub fn modify<T: Resource + std.Json>(
     name: str,
     change: (T) -> T fails E,
 ) -> T needs { Api } fails { Error, E } {
-    let current = get<T>(ns, name)?
+    let raw = Api.get(Resource.gvr<T>(), effective_ns<T>(ns), name)?
+    let current = decode_typed<T>(raw, "kube.modify")?
     let changed = change(current)?
-    let .Some(edit) = edit_between<T>(current, changed)? else { return current }
-    let raw = if changes_items(edit.known, edit.next) {
-        let found = Api.list(Resource.gvr<T>(), effective_ns<T>(ns), stored_object_query(name))?
-        stored_object(found, name, edit.version)?
-    } else {
-        JsonVal.Null
-    }
-    let body = patch_of_edit(edit, raw)?
+    let .Some(body) = modify_patch<T>(raw, current, changed)? else { return current }
     patch<T>(ns, name, .Merge, body)?
+}
+
+/// Creates an object, or changes the stored one, so that nothing is left for `change` to change.
+///
+/// `empty` names the object and is what `change` starts from when there is none. Otherwise this is
+/// `modify<T>`, and like it sends no write when nothing changes. Needs the RBAC verbs `get`,
+/// `create` and `patch`.
+///
+/// When the object appears or changes in the meantime, the call fails (`Error.is_already_exists`,
+/// `Error.is_conflict`). Let the reconciler return the error and run again.
+pub fn create_or_modify<T: Resource + std.Json>(
+    empty: T,
+    change: (T) -> T fails E,
+) -> T needs { Api } fails { Error, E } {
+    let meta = Resource.meta(empty)
+    let stored = try Api.get(Resource.gvr<T>(), effective_ns<T>(meta.ns), meta.name)
+    match stored {
+        .Ok(raw) => {
+            let current = decode_typed<T>(raw, "kube.create_or_modify")?
+            let changed = change(current)?
+            let .Some(body) = modify_patch<T>(raw, current, changed)? else { return current }
+            patch<T>(meta.ns, meta.name, .Merge, body)?
+        }
+        .Err(err) => {
+            if !err.is_not_found() { fail err.clone() }
+            create<T>(meta.ns, change(empty)?)?
+        }
+    }
 }
 
 /// Patches a typed resource `T` via `Api`.
@@ -428,7 +462,7 @@ pub fn read_get_opt<T: Resource + std.Json>(ns: str, name: str) -> Option<T> nee
 /// Lists typed resources `T` using only the narrow `ReadApi` capability.
 pub fn read_list<T: Resource + std.Json>(ns: str, options: ListOptions) -> marrow.core.ObjectList<T> needs { ReadApi } fails { Error } {
     let raw = ReadApi.list(Resource.gvr<T>(), effective_ns<T>(ns), options)?
-    decode_list<T>(raw, options)?
+    decode_list<T>(raw, options.owner_uid)?
 }
 
 /// Creates a typed resource `T` using only the narrow `WriteApi` capability.
@@ -463,16 +497,10 @@ pub fn write_modify<T: Resource + std.Json>(
     name: str,
     change: (T) -> T fails E,
 ) -> T needs { ReadApi, WriteApi } fails { Error, E } {
-    let current = read_get<T>(ns, name)?
+    let raw = ReadApi.get(Resource.gvr<T>(), effective_ns<T>(ns), name)?
+    let current = decode_typed<T>(raw, "kube.write_modify")?
     let changed = change(current)?
-    let .Some(edit) = edit_between<T>(current, changed)? else { return current }
-    let raw = if changes_items(edit.known, edit.next) {
-        let found = ReadApi.list(Resource.gvr<T>(), effective_ns<T>(ns), stored_object_query(name))?
-        stored_object(found, name, edit.version)?
-    } else {
-        JsonVal.Null
-    }
-    let body = patch_of_edit(edit, raw)?
+    let .Some(body) = modify_patch<T>(raw, current, changed)? else { return current }
     write_patch<T>(ns, name, .Merge, body)?
 }
 

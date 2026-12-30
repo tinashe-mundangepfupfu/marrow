@@ -2,27 +2,56 @@
 
 `marrow init` and `marrow create api` give you a complete operator: a manager, a Dockerfile, and a README with every command up to a running Pod on kind. Follow that README first. `scripts/e2e-scaffold.sh` runs the same commands in a disposable cluster.
 
-This page covers `scripts/scaffold-deployment.py`, the step that writes `deploy/config` (Kustomize) and `deploy/chart` (Helm). It supports namespaced APIs. The CRD and the permissions come from your own code through `marrow gen manifests`; the permissions of the CronJob example are left out.
+This page covers `scripts/scaffold-deployment.py`, the step that writes `deploy/config` (Kustomize) and `deploy/chart` (Helm). It supports namespaced APIs, one or more. The CRDs and the permissions come from your own code through `marrow gen manifests`; the permissions of the CronJob example are left out.
 
 Run it in a project whose `vendor/` and `package.lock` exist, with `MARROW` set to the Marrow checkout, `PROJECT` to your project, and `marrow` on your `PATH`:
 
 ```sh
 marrow gen manifests --dir "$PROJECT"
 python3 "$MARROW/scripts/scaffold-deployment.py" --dir "$PROJECT" \
-  --image registry.acme.test/widget:dev --leader-elect
+  --image registry.acme.test/widget:dev
 kubectl kustomize "$PROJECT/deploy/config"
 helm lint "$PROJECT/deploy/chart"
 ```
 
-`--leader-elect` runs two replicas, of which one reconciles while the other stands by with its data loaded.
+The operator runs two replicas, of which one reconciles while the other stands by with its data loaded.
 
-The generated permissions are a Role in the operator's own namespace. `get` and `update` on leases apply only to the lease `<name>-leader`. RBAC cannot limit `create` by name, so the operator may create other leases in that namespace. For a cluster-scoped API, `marrow gen manifests` writes a ClusterRole without lease rights to `config/rbac/role.yaml` and the lease rules as a Role to `config/rbac/leader-role.yaml`.
+The generated permissions are one Role in the operator's own namespace, which unites the rights of every API. `get` and `update` on leases apply only to the lease `<name>-leader`. RBAC cannot limit `create` by name, so the operator may create other leases in that namespace. If any API is cluster-scoped, `marrow gen manifests` writes a ClusterRole without lease rights to `config/rbac/role.yaml` and the lease rules as a Role to `config/rbac/leader-role.yaml`.
 
 The generator checks the manifests against your code before it writes. It refuses to overwrite an existing `deploy/`. After a change to the API, move `deploy/` aside, generate it again, and review the difference before you restore your own changes.
 
 The Deployment passes `--ffi-tls`, `--ns` and `--probe-addr`, runs as a non-root user, uses the mounted service account, and probes `/healthz` and `/readyz` on port 8081. The default namespace is the project name with `-system` appended. Helm uses the release namespace.
 
-If the project has admission webhooks, the image contains their server as `/webhook`, but the generator does not install it. See [Admission webhooks over HTTPS](WEBHOOKS.md).
+If the project has admission webhooks, also pass `--webhook-certs cert-manager` or `--webhook-certs secret`. The output then contains the webhook server, and `deploy/registration` with the webhook configurations. Install the server first and register the webhooks when it is ready. [Admission webhooks over HTTPS](WEBHOOKS.md#for-your-own-operator) has the commands and says what this order guarantees. The project name can have at most 55 characters, instead of 56 without webhooks.
+
+Two extras:
+
+- **Roles for people.** Each API gets the Roles `<name>-<plural>-admin`, `-editor` and `-viewer` in the operator's namespace. Nobody has them until you bind them, for example with `kubectl -n widget-op-system create rolebinding alice --role=widget-op-widgets-viewer --user=alice`.
+- **ServiceMonitor** for the metrics, if you run the Prometheus operator: `--service-monitor` for Kustomize, `serviceMonitor.enabled=true` for Helm. If your Prometheus selects monitors by label, add that label. The metrics are plain HTTP without authentication.
+
+## Images for AMD64 and ARM64
+
+The generated Dockerfile builds on both architectures. `docker build` makes an image for the machine it runs on, and `kind load` needs exactly that. For a registry, one command builds both and pushes them under one name, so nodes of either kind need no node selector:
+
+```sh
+docker buildx create --name multi --driver docker-container --use
+docker buildx build --platform linux/amd64,linux/arm64 --tag registry.acme.test/widget:0.1.0 --push .
+```
+
+The part for the other architecture runs under emulation (QEMU). Docker Desktop includes it, on Linux you install it first. The Blood compiler then runs many times slower, and a test under emulation says little about a real machine: Marrow's own images are not made this way.
+
+With a machine of each kind you avoid emulation. Build and test on each, then join the two:
+
+```sh
+docker build --tag registry.acme.test/widget:0.1.0-amd64 . && docker push registry.acme.test/widget:0.1.0-amd64   # AMD64
+docker build --tag registry.acme.test/widget:0.1.0-arm64 . && docker push registry.acme.test/widget:0.1.0-arm64   # ARM64
+docker buildx imagetools create --tag registry.acme.test/widget:0.1.0 \
+  registry.acme.test/widget:0.1.0-amd64 registry.acme.test/widget:0.1.0-arm64
+```
+
+On GitHub, `ubuntu-24.04-arm` is a native ARM64 runner, free for public repositories. Cross-compilation, one machine compiling for the other without emulation, is not set up: `blood build --target` exists, but the C code also needs libcurl and OpenSSL for the target, which the Dockerfile does not install.
+
+## Install
 
 After reviewing the manifests and pushing your image, choose **one** installation path and set `CONTEXT` to an explicit Kubernetes context.
 
@@ -37,4 +66,6 @@ helm upgrade --install widget "$PROJECT/deploy/chart" --kube-context "$CONTEXT" 
   --namespace widget-op-system --create-namespace --wait --timeout 3m
 ```
 
-The Kustomize directory includes a Namespace and CRDs. Deleting the entire directory's resources can remove unrelated workloads and custom resources. Remove only the Deployment, Service, RoleBinding, Role and ServiceAccount when retiring the operator. Helm keeps CRDs during upgrade and uninstall. Review schema upgrades separately.
+With webhooks, the chart also needs `webhook.register`.
+
+The Kustomize directory includes a Namespace and CRDs. Deleting the entire directory's resources can remove unrelated workloads and custom resources. To retire the operator, first delete `deploy/registration` if you have webhooks, then only the Deployments, Services, RoleBinding, Roles and ServiceAccount. Helm keeps CRDs during upgrade and uninstall. Review schema upgrades separately.

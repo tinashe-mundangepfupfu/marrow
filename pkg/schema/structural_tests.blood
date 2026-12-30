@@ -1,0 +1,69 @@
+namespace marrow.schema
+
+/// Items with one optional key property.
+priv fn keyed_items(move key: Schema) -> Schema {
+    Schema.array(Schema.object().opt("name", move key)).list_type(.Map).list_map_keys(["name"])
+}
+
+test "validate refuses what the API server refuses in a CRD" {
+    let text = Schema.string()
+    for (schema, path, message) in [
+        (Schema { schema_type: .Any }, "schema", "needs a type"),
+        (Schema.array(Schema { schema_type: .Any }), "schema[]", "needs a type"),
+        (Schema.int_or_string().preserve_unknown_fields(), "schema", "int-or-string cannot"),
+        (Schema.map_values(text.clone()).opt("a", text.clone()), "schema", "not both"),
+        (Schema.array(text.clone()).unique_items(), "schema.uniqueItems", "cannot contain uniqueItems"),
+        (Schema { schema_type: .Object, embedded_resource: true }, "schema", "loses all its fields"),
+        (Schema { schema_type: .String, embedded_resource: true }, "schema", "must be an object"),
+        (text.clone().min(1), "schema", "but this is string"),
+        (Schema.integer().max_len(1), "schema", "but this is integer"),
+        (Schema.object().max_items(1), "schema", "but this is object"),
+        (Schema.array(text.clone()).max_properties(1), "schema", "but this is array"),
+        (Schema.any().pattern("a"), "schema", "but this is any type"),
+        (Schema.array(text.clone()).list_map_keys(["name"]), "schema.x-kubernetes-list-map-keys", "need the list type 'map'"),
+        (Schema.array(text.clone()).list_type(.Map).list_map_keys(["name"]), "schema[]", "must be objects"),
+        (Schema.array(text.clone().nullable()).list_type(.Set), "schema[]", "cannot be nullable"),
+        (Schema.array(Schema.object().opt("a", text.clone())).list_type(.Set), "schema[]", "scalar or atomic"),
+        (Schema.array(Schema.array(text.clone()).list_type(.Set)).list_type(.Set), "schema[]", "scalar or atomic"),
+        (keyed_items(text.clone()), "schema.x-kubernetes-list-map-keys[0]", "optional and has no default"),
+        (keyed_items(Schema.object()), "schema.x-kubernetes-list-map-keys[0]", "must be a scalar"),
+        (keyed_items(text.clone().nullable()), "schema.x-kubernetes-list-map-keys[0]", "never null"),
+        (keyed_items(text.clone().default_str("x")).list_map_keys(["name", "name"]), "schema.x-kubernetes-list-map-keys[1]", "there twice"),
+        (keyed_items(text.clone()).list_map_keys(["nmae"]), "schema.x-kubernetes-list-map-keys[0]", "no property 'nmae'"),
+        (Schema.array(text.clone().immutable()), "schema[].x-kubernetes-validations[0].rule", "oldSelf is not available"),
+        (Schema.object().map_type(.Atomic).opt("a", text.clone().immutable()), "schema.a.x-kubernetes-validations[0].rule", "oldSelf is not available"),
+        (text.clone().cel("self != ''", "two\nlines"), "schema.x-kubernetes-validations[0].message", "one line"),
+        (text.clone().x_validation_optional_old_self("self != ''", "no", true), "schema.x-kubernetes-validations[0].optionalOldSelf", "does not use oldSelf"),
+        (text.clone().cel_rule(CelRule { rule: "self != ''", reason: "Bad" }), "schema.x-kubernetes-validations[0].reason", "unknown reason 'Bad'"),
+    ] {
+        assert_refused(schema, path, message)
+    }
+}
+
+test "validate accepts lists and rules that the API server accepts" {
+    keyed_items(Schema.string().default_str("x")).validate()?
+    Schema.array(Schema.object().opt("a", Schema.string()).map_type(.Atomic)).list_type(.Set).validate()?
+    let items = Schema.object().req("name", Schema.string()).opt("size", Schema.integer().immutable())
+    Schema.array(items).list_type(.Map).list_map_keys(["name"]).validate()?
+    Schema.int_or_string().pattern("^[0-9]+%?$").validate()?
+}
+
+priv fn crd_of(move spec: Schema) -> CrdSpec {
+    CrdSpec.new("example.com", "App", "apps").version(CrdVersion.new("v1", move spec))
+}
+
+test "a spec with required fields is itself required" {
+    let strict = crd_of(Schema.object().req("a", Schema.string())).to_yaml()?
+    assert strict.contains("              - spec\n") || strict.contains("            - spec\n")
+    let loose = crd_of(Schema.object().opt("a", Schema.string())).to_yaml()?
+    assert !loose.contains("- spec")
+}
+
+test "a CRD that etcd cannot store is refused" {
+    assert crd_json_size("a: b\n  c: 1") == 16
+    check_crd_size(1_400_000)?
+    match try check_crd_size(1_400_001) {
+        .Ok(_) => assert false
+        .Err(err) => assert err.message.contains("stores at most 1400 kB")
+    }
+}

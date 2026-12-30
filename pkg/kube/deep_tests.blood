@@ -1,0 +1,133 @@
+namespace marrow.kube
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct DeepItem {
+    metadata: marrow.core.ObjectMeta = marrow.core.ObjectMeta {},
+}
+
+impl Resource for DeepItem {
+    fn gvk() -> marrow.core.Gvk { marrow.core.Gvk.new("t.io", "v1", "DeepItem") }
+    fn gvr() -> marrow.core.Gvr { marrow.core.Gvr.new("t.io", "v1", "deepitems") }
+    fn is_namespaced() -> bool { true }
+    fn meta(obj: DeepItem) -> view marrow.core.ObjectMeta { obj.metadata }
+}
+
+/// An object that nests `levels` deep, the object itself included.
+priv fn deep_item(name: str, owner: str, levels: u64) -> str {
+    let spec = std.bytes.Bytes.new()
+    for _ in 0..levels - 1 { spec.push_byte('[') }
+    for _ in 0..levels - 1 { spec.push_byte(']') }
+    let text = spec.to_str() ?? ""
+    "{\"kind\":\"DeepItem\",\"metadata\":{\"name\":\"${name}\",\"namespace\":\"n\",\"ownerReferences\":[{\"apiVersion\":\"v1\",\"kind\":\"O\",\"name\":\"o\",\"uid\":\"${owner}\"}],\"resourceVersion\":\"5\"},\"spec\":${text}}"
+}
+
+priv fn page_of(items: Vec<str>) -> str {
+    "{\"apiVersion\":\"t.io/v1\",\"items\":[${std.text.join(items, ",")}],\"kind\":\"DeepItemList\",\"metadata\":{\"continue\":\"more\",\"resourceVersion\":\"11\"}}"
+}
+
+test "A LIST page is read around objects of any depth, up to its continue token" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+    script.push_response(HttpResponse.new(200, page_of([deep_item("a", "u", 2_000), deep_item("b", "u", 3)])))
+    script.push_response(HttpResponse.new(200, "{\"items\":[[[[],\"metadata\":{}}"))
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let page = Api.list(Resource.gvr<DeepItem>(), "n", ListOptions.new())?
+        assert page.metadata.resource_version == "11"
+        assert page.metadata.continue_token == "more"
+        assert (try Api.list(Resource.gvr<DeepItem>(), "n", ListOptions.new())) is .Err(.Decode { .. })
+    }
+}
+
+test "A typed list fails and names the object that does not decode" {
+    let list = RawList.from_json(page_of([deep_item("ok", "u", 3), deep_item("deep", "u", 129)]))?
+    let res = try list.decode<DeepItem>()
+    let .Err(err) = res else { assert false; return }
+    assert std.text.show(err).contains("object n/deep")
+}
+
+test "An object decodes the same way from a list as alone" {
+    // The list adds two levels around it.
+    for levels in [126u64, 127, 128] {
+        let item = deep_item("edge", "u", levels)
+        let alone = std.json.decode<DeepItem>(item)?
+        let list = RawList.from_json(page_of([item.clone()]))?.decode<DeepItem>()?
+        assert list.items == [alone.clone()]
+        assert list.type_meta.kind == "DeepItemList"
+        assert list.type_meta.api_version == "t.io/v1"
+        assert list.metadata.continue_token == "more"
+    }
+}
+
+test "A list by owner fails only for the owner of the broken object" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+    let page = page_of([deep_item("deep", "u1", 300), deep_item("fine", "u2", 3)])
+    for _ in 0..3 { script.push_response(HttpResponse.new(200, page)) }
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let mine = list<DeepItem>("n", ListOptions.new().with_owner("u2"))?
+        assert mine.items.len() == 1
+        assert mine.items[0].metadata.name == "fine"
+        assert (try list<DeepItem>("n", ListOptions.new().with_owner("u1"))) is .Err(.Decode { .. })
+        assert (try list<DeepItem>("n", ListOptions.new())) is .Err(.Decode { .. })
+    }
+}
+
+test "A deep object arrives whole from a watch, in many chunks and between others" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+    let deep = deep_item("deep", "u", 2_000)
+    let stream = "{\"type\":\"ADDED\",\"object\":${deep_item("a", "u", 3)}}\n{\"type\":\"MODIFIED\",\"object\": ${deep} }\r\n{\"type\":\"DELETED\",\"object\":${deep_item("b", "u", 3)}}"
+    let chunks: Vec<Vec<u8>> = []
+    let at = 0u64
+    while at < stream.len() {
+        let end = std.num.min<u64>(at + 7, stream.len())
+        chunks.push(std.bytes.of_str(stream[at..end]))
+        at = end
+    }
+    script.push_stream(200, [], chunks)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let handle = Api.watch(Resource.gvr<DeepItem>(), "n", WatchOptions.new())?
+        defer WatchHandle.close(move handle)
+        assert handle.next()? is .Some(first) && first.kind == .Added
+        let second = handle.next()?
+        let .Some(event) = second else { assert false; return }
+        assert event.kind == .Modified
+        assert event.object_json == deep
+        assert event.resource_version == "5"
+        assert handle.next()? is .Some(third) && third.kind == .Deleted
+        assert handle.next()? is .None
+    }
+}
+
+test "Short events after a long one are found in the same chunk" {
+    let script = ScriptedTransport.new()
+    defer script.close()
+    let long = "{\"type\":\"ADDED\",\"object\":${deep_item("long", "u", 500)}}\n"
+    let short = "{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"name\":\"s\"}}}\n"
+    let cut = long.len() - 5
+    script.push_stream(200, [], [
+        std.bytes.of_str(long[0..cut]),
+        std.bytes.of_str("${long[cut..long.len()]}${short}${short}"),
+    ])
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Transport.Scripted(script), Api.Live } {
+        let _ = std.sys.Clock.now()
+        let handle = Api.watch(Resource.gvr<DeepItem>(), "n", WatchOptions.new())?
+        defer WatchHandle.close(move handle)
+        for name in ["long", "s", "s"] {
+            let next = handle.next()?
+            assert next is .Some(event) && event.object_json.contains("\"name\":\"${name}\"")
+        }
+        assert handle.next()? is .None
+    }
+}
+
+test "A malformed watch frame is an error" {
+    let bad: Vec<str> = [
+        "", "{", "{\"type\":\"ADDED\"}", "{\"object\":{}}", "{\"type\":\"OTHER\",\"object\":{}}",
+        "{\"type\":\"ADDED\",\"object\":{}} x", "{\"type\":\"ADDED\",\"object\":{\"a\":[}}", "{\"type\":5,\"object\":{}}",
+    ]
+    for i in 0..bad.len() { assert (try peek_watch_frame(bad[i])) is .Err(.Decode { .. }) }
+}
