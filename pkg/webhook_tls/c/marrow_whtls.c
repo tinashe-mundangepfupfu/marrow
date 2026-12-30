@@ -54,6 +54,7 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -63,6 +64,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -124,11 +126,35 @@
 #define STACK_BYTES (256 * 1024)
 #endif
 
+/* Clang diagnoses a guarded field that is read or written without its mutex. */
+#if defined(__clang__)
+#define CAPABILITY(x) __attribute__((capability(x)))
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+#define REQUIRES(...) __attribute__((requires_capability(__VA_ARGS__)))
+#define ACQUIRE(...) __attribute__((acquire_capability(__VA_ARGS__)))
+#define RELEASE(...) __attribute__((release_capability(__VA_ARGS__)))
+#define NO_ANALYSIS __attribute__((no_thread_safety_analysis))
+#else
+#define CAPABILITY(x)
+#define GUARDED_BY(x)
+#define REQUIRES(...)
+#define ACQUIRE(...)
+#define RELEASE(...)
+#define NO_ANALYSIS
+#endif
+
 /* What a failure is about, so the caller can name the right file or address. Kept in step with
  * the SUBJECT_* constants in server.blood. */
-enum subject { SUBJECT_SYSTEM = 0, SUBJECT_CERT = 1, SUBJECT_KEY = 2, SUBJECT_PAIR = 3, SUBJECT_BIND = 4 };
+enum subject { SUBJECT_SYSTEM = 0, SUBJECT_CERT = 1, SUBJECT_KEY = 2, SUBJECT_PAIR = 3, SUBJECT_BIND = 4,
+               SUBJECT_CLIENT_CA = 5 };
 
 struct server;
+typedef struct conn conn_t;
+
+/* Clang treats this as the mutex capability. The native mutex stays inside. */
+typedef struct CAPABILITY("mutex") {
+    pthread_mutex_t native;
+} mutex_t;
 
 /* Follows a request far enough to tell when it has arrived completely. */
 typedef struct {
@@ -141,27 +167,8 @@ typedef struct {
     uint64_t length;     /* Content-Length, then the body bytes still missing */
 } framing_t;
 
-typedef struct conn {
-    struct server *server;
-    SSL_CTX *ctx; /* one reference, owned by the slot until the thread takes it over */
-    int fd;
-    uint32_t peer_ip; /* host byte order */
-    pthread_t thread;
-    struct conn *next; /* link in free_list or done_list; guarded by server->mu */
-    /* Guarded by server->mu, because the acceptor and other connections read them to evict. */
-    bool open;          /* fd is a live socket of a running thread */
-    int64_t accepted_at;
-    int64_t busy_since; /* when the request began, 0 before */
-    bool answered;      /* the answer is out; it only waits for the client to close */
-    bool complete;      /* the whole request has arrived, so the server owes the answer */
-    size_t charged;     /* bytes of the budget this connection holds */
-    int64_t large_since; /* when it reserved room for a large request, or 0 */
-    atomic_bool evicted;
-    /* Only used by the connection's own thread. */
-    bool established;
-    uint32_t post_handshake_messages;
-    framing_t framing;
-} conn_t;
+/* Defined after server_t, so the guarded fields can name server->mu. */
+struct conn;
 
 /* How many connections of one address could be evicted. Rebuilt for each decision. */
 typedef struct {
@@ -182,23 +189,23 @@ enum count {
 };
 
 typedef struct server {
-    pthread_mutex_t mu;
+    mutex_t mu;
     pthread_cond_t finished; /* a connection thread is done; CLOCK_MONOTONIC */
-    SSL_CTX *ctx;            /* guarded by mu; the handle owns one reference */
+    SSL_CTX *ctx GUARDED_BY(&mu); /* the handle owns one reference */
     conn_t *slots;           /* fixed array; a slot is running, in free_list, or in done_list */
     uint32_t slot_count;
     source_t *sources;       /* hash table for make_room; used by the acceptor only */
     uint32_t source_mask;    /* its size less one; the size is a power of 2, at least twice slot_count */
-    conn_t *free_list;       /* guarded by mu */
-    conn_t *done_list;       /* finished threads that still have to be joined; guarded by mu */
-    uint32_t active;         /* running connection threads; guarded by mu */
+    conn_t *free_list GUARDED_BY(&mu);
+    conn_t *done_list GUARDED_BY(&mu); /* finished threads that still have to be joined */
+    uint32_t active GUARDED_BY(&mu);   /* running connection threads */
     size_t budget;           /* bytes all connections together may be charged */
     size_t large_bytes;      /* reservation of one large request */
     uint32_t large_max;      /* how many may hold one at a time */
-    uint32_t large_active;   /* guarded by mu */
-    size_t charged;          /* sum over the slots; guarded by mu */
-    uint64_t counts[COUNTS]; /* guarded by mu */
-    char last_failure[96];   /* latest failed handshake; guarded by mu */
+    uint32_t large_active GUARDED_BY(&mu);
+    size_t charged GUARDED_BY(&mu);          /* sum over the slots */
+    uint64_t counts[COUNTS] GUARDED_BY(&mu);
+    char last_failure[96] GUARDED_BY(&mu);   /* latest failed handshake */
     atomic_int_least64_t acceptor_seen; /* now_ms() when the acceptor last did its work */
     atomic_bool killed;      /* same meaning as kill_ev, for loops that never have to wait */
     int listen_fd;
@@ -212,13 +219,47 @@ typedef struct server {
     int64_t first_byte_ms;
     pthread_t acceptor;
     bool accepting;
+    /* Set once before the acceptor starts, and read by connection threads without mu. */
+    bool require_client;
+    char *client_names; /* newline-separated; NULL or empty accepts any certificate from the CA */
 } server_t;
+
+struct conn {
+    struct server *server;
+    SSL_CTX *ctx; /* one reference, owned by the slot until the thread takes it over */
+    int fd;
+    uint32_t peer_ip; /* host byte order */
+    pthread_t thread;
+    struct conn *next GUARDED_BY(&server->mu); /* link in free_list or done_list */
+    /* The acceptor and other connections read them to evict. */
+    bool open GUARDED_BY(&server->mu);          /* fd is a live socket of a running thread */
+    int64_t accepted_at GUARDED_BY(&server->mu);
+    int64_t busy_since GUARDED_BY(&server->mu); /* when the request began, 0 before */
+    bool answered GUARDED_BY(&server->mu);      /* the answer is out; it only waits for the client to close */
+    bool complete GUARDED_BY(&server->mu);      /* the whole request has arrived, so the server owes the answer */
+    size_t charged GUARDED_BY(&server->mu);     /* bytes of the budget this connection holds */
+    int64_t large_since GUARDED_BY(&server->mu); /* when it reserved room for a large request, or 0 */
+    atomic_bool evicted;
+    /* Only used by the connection's own thread. */
+    bool established;
+    uint32_t post_handshake_messages;
+    framing_t framing;
+};
 
 typedef struct {
     uint8_t *text;
     size_t len;
     uint32_t *subject;
 } report_t;
+
+static void mu_lock(mutex_t *mu) ACQUIRE(mu) NO_ANALYSIS { pthread_mutex_lock(&mu->native); }
+static void mu_unlock(mutex_t *mu) RELEASE(mu) NO_ANALYSIS { pthread_mutex_unlock(&mu->native); }
+static int mu_cond_wait(pthread_cond_t *cond, mutex_t *mu) REQUIRES(mu) NO_ANALYSIS {
+    return pthread_cond_wait(cond, &mu->native);
+}
+static int mu_cond_timedwait(pthread_cond_t *cond, mutex_t *mu, const struct timespec *deadline) REQUIRES(mu) NO_ANALYSIS {
+    return pthread_cond_timedwait(cond, &mu->native, deadline);
+}
 
 static int64_t now_ms(void) {
     struct timespec t;
@@ -342,8 +383,102 @@ static bool add_chain(SSL_CTX *ctx, BIO *bio, const report_t *r) {
     }
 }
 
-/* Parses and checks a pair and wipes `key`. Returns a new reference, or NULL after a report. */
-static SSL_CTX *load_pair(const uint8_t *cert, size_t cert_len, uint8_t *key, size_t key_len, const report_t *r) {
+/* Loads every PEM certificate in `ca` as a trust anchor for client certificates. */
+static bool add_client_cas(SSL_CTX *ctx, const uint8_t *ca, size_t ca_len, const report_t *r) {
+    if (ca_len == 0 || ca_len > MAX_PEM) {
+        report(r, SUBJECT_CLIENT_CA, "client CA file is empty or larger than 1 MiB", NULL);
+        return false;
+    }
+    BIO *bio = BIO_new_mem_buf(ca, (int)ca_len);
+    if (bio == NULL) {
+        report_ssl(r, SUBJECT_SYSTEM, "OpenSSL could not be configured");
+        return false;
+    }
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    int loaded = 0;
+    bool ok = false;
+    for (;;) {
+        ERR_clear_error();
+        X509 *one = PEM_read_bio_X509(bio, NULL, refuse_passphrase, NULL);
+        if (one == NULL) {
+            unsigned long code = ERR_peek_last_error();
+            if (loaded > 0 && ERR_GET_LIB(code) == ERR_LIB_PEM && ERR_GET_REASON(code) == PEM_R_NO_START_LINE) {
+                ERR_clear_error();
+                ok = true;
+            } else {
+                report_ssl(r, SUBJECT_CLIENT_CA, "client CA is not valid PEM");
+            }
+            break;
+        }
+        int added = X509_STORE_add_cert(store, one);
+        X509_free(one);
+        if (added != 1) {
+            report_ssl(r, SUBJECT_CLIENT_CA, "client CA was rejected");
+            break;
+        }
+        loaded++;
+    }
+    BIO_free(bio);
+    if (!ok) return false;
+    X509_VERIFY_PARAM *param = SSL_CTX_get0_param(ctx);
+    if (X509_VERIFY_PARAM_set_purpose(param, X509_PURPOSE_SSL_CLIENT) != 1) {
+        report_ssl(r, SUBJECT_CLIENT_CA, "client certificates could not be required");
+        return false;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    SSL_CTX_set_verify_depth(ctx, 4);
+    return true;
+}
+
+/* True when the certificate carries `want` as its common name or as a DNS subject alternative name. */
+static bool cert_named(X509 *cert, const char *want) {
+    char cn[256];
+    int n = X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, cn, (int)sizeof cn);
+    if (n > 0 && strcasecmp(cn, want) == 0) return true;
+    GENERAL_NAMES *sans = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+    if (sans == NULL) return false;
+    bool found = false;
+    for (int i = 0; i < sk_GENERAL_NAME_num(sans) && !found; i++) {
+        const GENERAL_NAME *san = sk_GENERAL_NAME_value(sans, i);
+        if (san->type != GEN_DNS) continue;
+        const unsigned char *dns = ASN1_STRING_get0_data(san->d.dNSName);
+        int len = ASN1_STRING_length(san->d.dNSName);
+        if (dns != NULL && len == (int)strlen(want) && strncasecmp((const char *)dns, want, (size_t)len) == 0)
+            found = true;
+    }
+    GENERAL_NAMES_free(sans);
+    return found;
+}
+
+/* After the handshake: the certificate must allow client use, and match a listed name when there is one. */
+static bool client_allowed(server_t *s, SSL *ssl) {
+    if (!s->require_client) return true;
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+    if (peer == NULL) return false;
+    bool ok = (X509_get_extended_key_usage(peer) & XKU_SSL_CLIENT) != 0;
+    if (ok && s->client_names != NULL && s->client_names[0] != '\0') {
+        ok = false;
+        const char *at = s->client_names;
+        while (*at != '\0' && !ok) {
+            const char *end = strchr(at, '\n');
+            size_t len = end != NULL ? (size_t)(end - at) : strlen(at);
+            if (len > 0 && len < 256) {
+                char want[256];
+                memcpy(want, at, len);
+                want[len] = '\0';
+                if (cert_named(peer, want)) ok = true;
+            }
+            at = end != NULL ? end + 1 : at + len;
+        }
+    }
+    X509_free(peer);
+    return ok;
+}
+
+/* Parses and checks a pair and wipes `key`. Returns a new reference, or NULL after a report.
+ * A non-empty `ca` makes the context require a client certificate from that CA. */
+static SSL_CTX *load_pair(const uint8_t *cert, size_t cert_len, uint8_t *key, size_t key_len,
+                          const uint8_t *ca, size_t ca_len, const report_t *r) {
     SSL_CTX *ctx = NULL;
     BIO *cert_bio = NULL, *key_bio = NULL;
     X509 *leaf = NULL;
@@ -392,6 +527,7 @@ static SSL_CTX *load_pair(const uint8_t *cert, size_t cert_len, uint8_t *key, si
         report_ssl(r, SUBJECT_KEY, "private key was rejected");
         goto done;
     }
+    if (ca_len > 0 && !add_client_cas(ctx, ca, ca_len, r)) goto done;
     ok = true;
 done:
     X509_free(leaf);
@@ -458,14 +594,14 @@ static bool is_readable(int fd) {
 /* ---- Accounting and eviction ---------------------------------------------------------------- */
 
 static void add_count(server_t *s, enum count which) {
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     s->counts[which]++;
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 /* Ends `victim` from another thread; needs mu. Its thread sees the closed socket or the flag and
  * cleans up itself, so nothing is freed or closed here. */
-static void evict_locked(conn_t *victim) {
+static void evict_locked(conn_t *victim) REQUIRES(victim->server->mu) {
     atomic_store(&victim->evicted, true);
     if (victim->open) shutdown(victim->fd, SHUT_RDWR);
 }
@@ -475,9 +611,9 @@ static bool ending(conn_t *c) { return atomic_load(&c->server->killed) || atomic
 /* From now on the connection carries a request. */
 static void set_busy(conn_t *c) {
     server_t *s = c->server;
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     c->busy_since = now_ms();
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 enum charge_result { CHARGED, NO_ROOM, NO_LARGE_TURN };
@@ -485,33 +621,37 @@ enum charge_result { CHARGED, NO_ROOM, NO_LARGE_TURN };
 /* The answer is out, so nothing is lost when the connection has to make room. */
 static void set_finished(conn_t *c) {
     server_t *s = c->server;
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     c->answered = true;
     c->complete = false;
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 /* While `complete` is set, nothing may evict this connection for another. */
 static void set_complete(conn_t *c, bool complete) {
     server_t *s = c->server;
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     c->complete = complete;
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 /* Whether `c` may be closed to make room for others; needs mu. */
-static bool evictable(conn_t *c) { return c->open && !atomic_load(&c->evicted) && !c->complete; }
+static bool evictable(conn_t *c) REQUIRES(c->server->mu) {
+    return c->open && !atomic_load(&c->evicted) && !c->complete;
+}
 
 /* Charges `c` for `forwarded` request bytes, or says what it has to wait for. */
 static enum charge_result try_charge(conn_t *c, size_t forwarded) {
     server_t *s = c->server;
     size_t want = forwarded > FREE_BYTES ? forwarded - FREE_BYTES : 0;
-    /* Only this thread changes c->charged and c->large_since, so it may read them without mu. */
-    if (want <= c->charged) return CHARGED;
+    enum charge_result result = CHARGED;
+    mu_lock(&s->mu);
+    if (want <= c->charged) {
+        mu_unlock(&s->mu);
+        return CHARGED;
+    }
     bool becomes_large = want > MEDIUM_BYTES && c->large_since == 0;
     if (becomes_large && want < s->large_bytes) want = s->large_bytes;
-    enum charge_result result = CHARGED;
-    pthread_mutex_lock(&s->mu);
     if (becomes_large && s->large_active >= s->large_max) {
         result = NO_LARGE_TURN;
     } else if (want - c->charged > s->budget - s->charged) {
@@ -524,18 +664,18 @@ static enum charge_result try_charge(conn_t *c, size_t forwarded) {
             c->large_since = now_ms();
         }
     }
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
     return result;
 }
 
 static void release_charge(conn_t *c) {
     server_t *s = c->server;
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     s->charged -= c->charged;
     c->charged = 0;
     if (c->large_since != 0) s->large_active--;
     c->large_since = 0;
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 /*
@@ -546,7 +686,7 @@ static void release_charge(conn_t *c) {
  */
 static void evict_oldest_holder(server_t *s, enum charge_result reason) {
     int64_t now = now_ms();
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     conn_t *victim = NULL;
     bool one_is_leaving = false;
     for (uint32_t i = 0; i < s->slot_count; i++) {
@@ -560,7 +700,7 @@ static void evict_oldest_holder(server_t *s, enum charge_result reason) {
         s->counts[COUNT_EVICTED_BUDGET]++;
         evict_locked(victim);
     }
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 /* ---- Request framing ------------------------------------------------------------------------ */
@@ -658,11 +798,11 @@ static void note_handshake_failure(conn_t *c, SSL *ssl, const char *reason) {
     if (ending(c) || BIO_number_read(SSL_get_rbio(ssl)) == 0) return;
     unsigned long code = ERR_peek_error();
     const char *text = code != 0 ? ERR_reason_error_string(code) : NULL;
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     s->counts[COUNT_HANDSHAKE]++;
     snprintf(s->last_failure, sizeof s->last_failure, "%s from %u.%u.%u.%u", text != NULL ? text : reason,
              c->peer_ip >> 24, (c->peer_ip >> 16) & 255u, (c->peer_ip >> 8) & 255u, c->peer_ip & 255u);
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 /* poll events an unfinished SSL call is waiting for, or 0 when it failed for good. */
@@ -903,7 +1043,10 @@ static bool relay(conn_t *c, SSL *ssl, int fd, int up, uint8_t *in, size_t in_le
  * process grow past the budget whenever a handler keeps the server busy.
  */
 static void close_upstream(conn_t *c, int up, uint8_t *scratch) {
-    if (c->charged > 0) {
+    mu_lock(&c->server->mu);
+    bool charged = c->charged > 0;
+    mu_unlock(&c->server->mu);
+    if (charged) {
         int64_t deadline = now_ms() + REQUEST_MS;
         shutdown(up, SHUT_WR);
         for (;;) {
@@ -937,6 +1080,10 @@ static void serve_connection(conn_t *c, SSL *ssl, int fd) {
     SSL_set_msg_callback(ssl, count_message);
     SSL_set_msg_callback_arg(ssl, c);
     if (SSL_set_fd(ssl, fd) != 1 || !handshake(c, ssl, fd)) return;
+    if (!client_allowed(c->server, ssl)) {
+        note_handshake_failure(c, ssl, "client certificate refused");
+        return;
+    }
     uint8_t *buffers = malloc(2 * CHUNK);
     if (buffers == NULL) return;
     uint8_t *in = buffers, *out = buffers + CHUNK;
@@ -977,17 +1124,17 @@ static void *connection_main(void *arg) {
         SSL_free(ssl); /* does not close fd: SSL_set_fd uses BIO_NOCLOSE */
     }
     /* Another thread may be about to shut fd down. Once open is false it leaves it alone. */
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     c->open = false;
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
     close(fd);
     OPENSSL_thread_stop();
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     c->next = s->done_list;
     s->done_list = c;
     s->active--;
     pthread_cond_broadcast(&s->finished);
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
     return NULL;
 }
 
@@ -995,17 +1142,19 @@ static void *connection_main(void *arg) {
 
 /* Joins finished threads and frees their slots. They no longer hold or need the lock. */
 static void reap(server_t *s) {
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     conn_t *done = s->done_list;
     s->done_list = NULL;
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
     while (done != NULL) {
+        mu_lock(&s->mu);
         conn_t *next = done->next;
+        mu_unlock(&s->mu);
         pthread_join(done->thread, NULL);
-        pthread_mutex_lock(&s->mu);
+        mu_lock(&s->mu);
         done->next = s->free_list;
         s->free_list = done;
-        pthread_mutex_unlock(&s->mu);
+        mu_unlock(&s->mu);
         done = next;
     }
 }
@@ -1025,7 +1174,7 @@ static source_t *find_source(server_t *s, uint32_t ip) {
 }
 
 /* Counts the evictable connections of each address and returns the largest number; needs mu. */
-static uint32_t count_sources(server_t *s) {
+static uint32_t count_sources(server_t *s) REQUIRES(s->mu) {
     uint32_t most = 0;
     memset(s->sources, 0, ((size_t)s->source_mask + 1) * sizeof *s->sources);
     for (uint32_t i = 0; i < s->slot_count; i++) {
@@ -1045,7 +1194,7 @@ static uint32_t count_sources(server_t *s) {
  * within milliseconds, outlives the ones that stall. Whether a request has begun makes no difference:
  * an honest newcomer in its handshake must not go before an older one that stalls later on.
  */
-static conn_t *choose_victim(server_t *s) {
+static conn_t *choose_victim(server_t *s) REQUIRES(s->mu) {
     conn_t *victim = NULL;
     uint32_t most = count_sources(s);
     for (uint32_t i = 0; i < s->slot_count; i++) {
@@ -1062,20 +1211,20 @@ static conn_t *choose_victim(server_t *s) {
 static void make_room(server_t *s) {
     struct timespec deadline;
     deadline_after(EVICT_WAIT_MS, &deadline);
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     conn_t *victim = choose_victim(s);
     if (victim != NULL) {
         s->counts[victim->busy_since == 0 || victim->answered ? COUNT_EVICTED_IDLE : COUNT_EVICTED_SOURCE]++;
         evict_locked(victim);
-        while (s->done_list == NULL && pthread_cond_timedwait(&s->finished, &s->mu, &deadline) != ETIMEDOUT) {}
+        while (s->done_list == NULL && mu_cond_timedwait(&s->finished, &s->mu, &deadline) != ETIMEDOUT) {}
     }
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
     reap(s);
 }
 
 /* Takes a free slot for `fd`, or returns NULL. */
 static conn_t *take_slot(server_t *s, int fd, uint32_t peer_ip) {
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     conn_t *c = s->free_list;
     if (c != NULL) {
         s->free_list = c->next;
@@ -1098,7 +1247,7 @@ static conn_t *take_slot(server_t *s, int fd, uint32_t peer_ip) {
         c->post_handshake_messages = 0;
         atomic_store(&c->evicted, false);
     }
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
     return c;
 }
 
@@ -1120,13 +1269,13 @@ static void start_connection(server_t *s, const pthread_attr_t *attr, int fd, ui
     if (pthread_create(&c->thread, attr, connection_main, c) == 0) return;
     SSL_CTX_free(c->ctx);
     c->ctx = NULL;
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     c->open = false;
     c->next = s->free_list;
     s->free_list = c;
     s->active--;
     s->counts[COUNT_REFUSED]++;
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
     close(fd);
 }
 
@@ -1220,14 +1369,14 @@ static bool open_listener(server_t *s, uint32_t ip, uint16_t port, const report_
 
 static bool init_sync(server_t *s) {
     pthread_condattr_t attr;
-    if (pthread_mutex_init(&s->mu, NULL) != 0) return false;
+    if (pthread_mutex_init(&s->mu.native, NULL) != 0) return false;
     if (pthread_condattr_init(&attr) != 0) {
-        pthread_mutex_destroy(&s->mu);
+        pthread_mutex_destroy(&s->mu.native);
         return false;
     }
     bool ok = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 && pthread_cond_init(&s->finished, &attr) == 0;
     pthread_condattr_destroy(&attr);
-    if (!ok) pthread_mutex_destroy(&s->mu);
+    if (!ok) pthread_mutex_destroy(&s->mu.native);
     return ok;
 }
 
@@ -1241,11 +1390,16 @@ static void destroy(server_t *s) {
     close_if_open(s->stop_ev);
     close_if_open(s->quiesce_ev);
     close_if_open(s->kill_ev);
-    SSL_CTX_free(s->ctx);
+    mu_lock(&s->mu);
+    SSL_CTX *ctx = s->ctx;
+    s->ctx = NULL;
+    mu_unlock(&s->mu);
+    SSL_CTX_free(ctx);
     free(s->slots);
     free(s->sources);
     pthread_cond_destroy(&s->finished);
-    pthread_mutex_destroy(&s->mu);
+    pthread_mutex_destroy(&s->mu.native);
+    free(s->client_names);
     free(s);
 }
 
@@ -1257,6 +1411,8 @@ static server_t *from_handle(uint64_t handle) { return (server_t *)(uintptr_t)ha
  */
 uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
                             const uint8_t *cert, size_t cert_len, uint8_t *key, size_t key_len,
+                            const uint8_t *client_ca, size_t client_ca_len,
+                            const uint8_t *client_names, size_t client_names_len,
                             uint32_t max_connections, uint64_t budget_bytes, uint64_t large_bytes,
                             int64_t handshake_ms, int64_t first_byte_ms,
                             uint32_t *subject, uint8_t *text, size_t text_len) {
@@ -1264,8 +1420,18 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
     *subject = SUBJECT_SYSTEM;
     if (text_len > 0) text[0] = '\0';
 
-    SSL_CTX *ctx = load_pair(cert, cert_len, key, key_len, &r); /* first, so the key is always wiped */
+    SSL_CTX *ctx = load_pair(cert, cert_len, key, key_len, client_ca, client_ca_len, &r); /* first, so the key is always wiped */
     if (ctx == NULL) return 0;
+    if (client_ca_len == 0 && client_names_len > 0) {
+        report(&r, SUBJECT_CLIENT_CA, "client names need a client CA", NULL);
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+    if (client_names_len > 4096) {
+        report(&r, SUBJECT_CLIENT_CA, "client names are longer than 4096 bytes", NULL);
+        SSL_CTX_free(ctx);
+        return 0;
+    }
     if (port > UINT16_MAX || upstream_port == 0 || upstream_port > UINT16_MAX || max_connections == 0 ||
         max_connections > MAX_CONNECTIONS || large_bytes < 2 * CHUNK || budget_bytes < large_bytes || handshake_ms <= 0 || first_byte_ms <= 0) {
         report(&r, SUBJECT_SYSTEM, "invalid argument", NULL);
@@ -1285,7 +1451,24 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
         SSL_CTX_free(ctx);
         return 0;
     }
+    mu_lock(&s->mu);
     s->ctx = ctx;
+    mu_unlock(&s->mu);
+    s->listen_fd = -1;
+    s->stop_ev = -1;
+    s->quiesce_ev = -1;
+    s->kill_ev = -1;
+    s->require_client = client_ca_len > 0;
+    if (client_names_len > 0) {
+        s->client_names = malloc(client_names_len + 1);
+        if (s->client_names == NULL) {
+            report(&r, SUBJECT_SYSTEM, "out of memory", NULL);
+            destroy(s);
+            return 0;
+        }
+        memcpy(s->client_names, client_names, client_names_len);
+        s->client_names[client_names_len] = '\0';
+    }
     atomic_init(&s->killed, false);
     atomic_init(&s->acceptor_seen, now_ms());
     s->upstream_port = (uint16_t)upstream_port;
@@ -1311,10 +1494,13 @@ uint64_t marrow_whtls_start(uint32_t ip, uint32_t port, uint32_t upstream_port,
         return 0;
     }
     s->slot_count = slots;
+    mu_lock(&s->mu);
     for (uint32_t i = 0; i < slots; i++) {
+        s->slots[i].server = s;
         s->slots[i].next = s->free_list;
         s->free_list = &s->slots[i];
     }
+    mu_unlock(&s->mu);
     if (!open_listener(s, ip, (uint16_t)port, &r)) {
         destroy(s);
         return 0;
@@ -1346,21 +1532,32 @@ uint32_t marrow_whtls_port(uint64_t handle) {
  * active. Open connections keep the SSL_CTX they started with through their own reference.
  */
 uint32_t marrow_whtls_reload(uint64_t handle, const uint8_t *cert, size_t cert_len, uint8_t *key, size_t key_len,
+                             const uint8_t *client_ca, size_t client_ca_len,
                              uint32_t *subject, uint8_t *text, size_t text_len) {
     report_t r = {.text = text, .len = text_len, .subject = subject};
     *subject = SUBJECT_SYSTEM;
     if (text_len > 0) text[0] = '\0';
-    SSL_CTX *fresh = load_pair(cert, cert_len, key, key_len, &r);
-    if (fresh == NULL) return 0;
     if (handle == 0) {
-        SSL_CTX_free(fresh);
+        if (key_len > 0) OPENSSL_cleanse(key, key_len);
         return 0;
     }
     server_t *s = from_handle(handle);
-    pthread_mutex_lock(&s->mu);
+    if (s->require_client && client_ca_len == 0) {
+        report(&r, SUBJECT_CLIENT_CA, "client CA is missing", NULL);
+        if (key_len > 0) OPENSSL_cleanse(key, key_len);
+        return 0;
+    }
+    if (!s->require_client && client_ca_len > 0) {
+        report(&r, SUBJECT_CLIENT_CA, "client certificates were not required at startup", NULL);
+        if (key_len > 0) OPENSSL_cleanse(key, key_len);
+        return 0;
+    }
+    SSL_CTX *fresh = load_pair(cert, cert_len, key, key_len, client_ca, client_ca_len, &r);
+    if (fresh == NULL) return 0;
+    mu_lock(&s->mu);
     SSL_CTX *old = s->ctx;
     s->ctx = fresh;
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
     SSL_CTX_free(old);
     return 1;
 }
@@ -1374,10 +1571,10 @@ int64_t marrow_whtls_acceptor_age(uint64_t handle) {
 void marrow_whtls_counts(uint64_t handle, uint64_t *counts, size_t len, uint8_t *text, size_t text_len) {
     if (handle == 0) return;
     server_t *s = from_handle(handle);
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     for (size_t i = 0; i < len; i++) counts[i] = i < COUNTS ? s->counts[i] : 0;
     if (text_len > 0) snprintf((char *)text, text_len, "%s", s->last_failure);
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 static int64_t seconds_between(const ASN1_TIME *from, const ASN1_TIME *to) {
@@ -1392,11 +1589,11 @@ void marrow_whtls_expiry(uint64_t handle, int64_t *remaining, int64_t *lifetime)
     *lifetime = 0;
     if (handle == 0) return;
     server_t *s = from_handle(handle);
-    pthread_mutex_lock(&s->mu);
+    mu_lock(&s->mu);
     X509 *leaf = SSL_CTX_get0_certificate(s->ctx);
     *remaining = seconds_between(NULL, X509_get0_notAfter(leaf));
     *lifetime = seconds_between(X509_get0_notBefore(leaf), X509_get0_notAfter(leaf));
-    pthread_mutex_unlock(&s->mu);
+    mu_unlock(&s->mu);
 }
 
 /* Closes the listener. Accepted connections go on. Calling it again does nothing. */
@@ -1426,15 +1623,15 @@ void marrow_whtls_free(uint64_t handle, int64_t grace_ms) {
     if (grace_ms > 60000) grace_ms = 60000;
     struct timespec deadline;
     deadline_after(grace_ms, &deadline);
-    pthread_mutex_lock(&s->mu);
-    while (s->active > 0 && pthread_cond_timedwait(&s->finished, &s->mu, &deadline) != ETIMEDOUT) {}
-    pthread_mutex_unlock(&s->mu);
+    mu_lock(&s->mu);
+    while (s->active > 0 && mu_cond_timedwait(&s->finished, &s->mu, &deadline) != ETIMEDOUT) {}
+    mu_unlock(&s->mu);
 
     atomic_store(&s->killed, true);
     raise_event(s->kill_ev);
-    pthread_mutex_lock(&s->mu);
-    while (s->active > 0) pthread_cond_wait(&s->finished, &s->mu);
-    pthread_mutex_unlock(&s->mu);
+    mu_lock(&s->mu);
+    while (s->active > 0) mu_cond_wait(&s->finished, &s->mu);
+    mu_unlock(&s->mu);
     reap(s);
     destroy(s);
 }

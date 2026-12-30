@@ -24,6 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 BINARY, MODE = sys.argv[1], sys.argv[2]
+CLIENT_AUTH = False  # set while the flood tests run again with client certificates required
 KEY_UPDATE_FLOOD = "/key_update_flood"  # built from key_update_flood.c by the script
 HOST = "127.0.0.1"
 OTHER = "127.0.0.2"  # a second client address
@@ -44,6 +45,23 @@ def path(name):
 def make_pair(name, *extra, key=("-newkey", "rsa:2048")):
     sh("openssl", "req", "-x509", *key, "-noenc", "-keyout", path(name + ".key"), "-out", path(name + ".crt"),
        "-subj", "/CN=" + name, "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", *(extra or ("-days", "2")))
+
+
+def make_ca(name):
+    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-keyout", path(name + ".key"),
+       "-out", path(name + ".crt"), "-subj", "/CN=" + name, "-days", "2",
+       "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+
+
+def sign_client(name, ca, common_name, usage="clientAuth", dates=("-days", "2")):
+    """A certificate for `common_name`, signed by `ca`, with the given extended key usage."""
+    sh("openssl", "req", "-new", "-newkey", "rsa:2048", "-noenc", "-keyout", path(name + ".key"),
+       "-out", path(name + ".csr"), "-subj", "/CN=" + common_name)
+    ext = path(name + ".ext")
+    with open(ext, "w") as f:
+        f.write("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=" + usage + "\n")
+    sh("openssl", "x509", "-req", "-in", path(name + ".csr"), "-CA", path(ca + ".crt"), "-CAkey", path(ca + ".key"),
+       "-CAcreateserial", "-out", path(name + ".crt"), "-extfile", ext, *dates)
 
 
 def install(directory, cert, key):
@@ -82,14 +100,18 @@ def refused_start(*args):
 
 
 class Server:
-    def __init__(self, cert="a.crt", key="a.key", preexec=None):
+    def __init__(self, cert="a.crt", key="a.key", preexec=None, extra=()):
         self.dir = tempfile.mkdtemp(dir=TMP)
         install(self.dir, cert, key)
         self.log_path = os.path.join(self.dir, "log")
         self.log_file = open(self.log_path, "wb")
+        args = [BINARY, "--cert-path", self.dir + "/tls.crt", "--key-path", self.dir + "/tls.key",
+                "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0", *extra]
+        if CLIENT_AUTH and "--client-ca-path" not in extra:
+            shutil.copy(path("client-ca.crt"), self.dir + "/client-ca.crt")
+            args += ["--client-ca-path", self.dir + "/client-ca.crt", "--client-names", "apiserver"]
         self.process = subprocess.Popen(
-            [BINARY, "--cert-path", self.dir + "/tls.crt", "--key-path", self.dir + "/tls.key",
-             "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0"], stdout=self.log_file, stderr=self.log_file, preexec_fn=preexec)
+            args, stdout=self.log_file, stderr=self.log_file, preexec_fn=preexec)
         try:
             self.port, self.health_port = map(int, wait_for(self._ports, 60 if MODE == "tsan" else 15, "the listening log line"))
         except AssertionError as error:
@@ -173,6 +195,8 @@ def client_context(ca="a.crt", version=None, alpn=("h2", "http/1.1")):
         context.minimum_version = context.maximum_version = version
     if alpn:
         context.set_alpn_protocols(list(alpn))
+    if CLIENT_AUTH:
+        context.load_cert_chain(path("apiserver.crt"), path("apiserver.key"))
     return context
 
 
@@ -363,6 +387,153 @@ def admission():
         answer = json.loads(body)["response"]
         assert status == 200 and answer["allowed"] and answer["patchType"] == "JSONPatch", answer
         assert "busybox" in base64.b64decode(answer["patch"]).decode()
+
+
+def deep_review():
+    """A review nested past what the JSON parser reads still gets a refusal with a reason."""
+    nested = "[" * 200 + "0" + "]" * 200
+    body = ('{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"deep",'
+            '"operation":"CREATE","object":{"spec":' + nested + "}}}").encode()
+    with Server() as server:
+        for target in (VALIDATE, MUTATE):
+            status, answer = post(server, body, target)
+            refused = json.loads(answer)["response"]
+            assert status == 200 and refused["allowed"] is False and refused["uid"] == "deep", (status, answer[:300])
+            assert "nesting exceeds maximum depth" in refused["status"]["message"], refused
+
+
+def handshake_refused(server, context):
+    """The TLS handshake fails, and the server sends no HTTP answer."""
+    try:
+        with connect(server, context) as sock:
+            sock.sendall(request_bytes(review("refused-client")))
+            answer = b""
+            try:
+                while chunk := sock.recv(4096):
+                    answer += chunk
+            except (ConnectionError, ssl.SSLError, TimeoutError):
+                pass
+            assert b"HTTP" not in answer and b"deep" not in answer and b"refused-client" not in answer, answer
+    except (ssl.SSLError, ConnectionError, TimeoutError, OSError):
+        pass
+
+
+def client_context_with(cert, key, ca="a.crt"):
+    context = client_context(ca)
+    context.load_cert_chain(path(cert), path(key))
+    return context
+
+
+def client_certificates():
+    make_ca("client-ca")
+    make_ca("other-ca")
+    sign_client("apiserver", "client-ca", "apiserver")
+    sign_client("stranger", "other-ca", "apiserver")
+    sign_client("expired-client", "client-ca", "apiserver",
+                dates=("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"))
+    sign_client("server-only", "client-ca", "apiserver", usage="serverAuth")
+    sign_client("other-name", "client-ca", "someone-else")
+    with open(path("junk-ca"), "w") as f:
+        f.write("junk\n")
+
+    directory = tempfile.mkdtemp(dir=TMP)
+    install(directory, "a.crt", "a.key")
+    output = refused_start("--cert-path", directory + "/tls.crt", "--key-path", directory + "/tls.key",
+                           "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0",
+                           "--client-ca-path", path("junk-ca"))
+    assert "client" in output.lower() or "PEM" in output, output
+
+    ca_copy = tempfile.mkdtemp(dir=TMP)
+    shutil.copy(path("client-ca.crt"), ca_copy + "/client-ca.crt")
+    metrics_port = free_port()
+    with Server(extra=("--client-ca-path", ca_copy + "/client-ca.crt", "--client-names", "apiserver",
+                       "--metrics-addr", f"{HOST}:{metrics_port}")) as server:
+        wait_for(lambda: server.health() == 200, 2, "health without a client certificate")
+        good = client_context_with("apiserver.crt", "apiserver.key")
+        check_review(server, "with-cert", context=good)
+
+        handshake_refused(server, client_context())  # no certificate
+        handshake_refused(server, client_context_with("stranger.crt", "stranger.key"))
+        handshake_refused(server, client_context_with("expired-client.crt", "expired-client.key"))
+        handshake_refused(server, client_context_with("server-only.crt", "server-only.key"))
+        handshake_refused(server, client_context_with("other-name.crt", "other-name.key"))
+        check_review(server, "still-good", context=good)
+
+        # A CA the server cannot read leaves the previous one in service and is counted.
+        before = metric(metrics_port, "certwatcher_read_certificate_errors_total")
+        with open(ca_copy + "/client-ca.crt", "w") as f:
+            f.write("not a certificate\n")
+        wait_for(lambda: metric(metrics_port, "certwatcher_read_certificate_errors_total") > before, 25,
+                 "the bad CA counted as a read error")
+        check_review(server, "after-bad-ca", context=good)
+
+        # The same clients stay valid when the CA file grows by another CA.
+        with open(path("client-ca.crt")) as first, open(path("other-ca.crt")) as second:
+            bundle = first.read() + second.read()
+        stop = threading.Event()
+        failed = []
+
+        def load():
+            while not stop.is_set():
+                try:
+                    check_review(server, "during-ca", context=good, timeout=10)
+                except Exception as error:
+                    failed.append(error)
+                    return
+
+        worker = threading.Thread(target=load)
+        worker.start()
+        with open(ca_copy + "/client-ca.crt", "w") as f:
+            f.write(bundle)
+        time.sleep(12)
+        stop.set()
+        worker.join()
+        assert not failed, failed
+        check_review(server, "after-ca", context=good)
+        # The other CA is trusted now, and a name that is not listed still is not.
+        sign_client("from-other", "other-ca", "apiserver")
+        wait_for(lambda: review_allowed(server, client_context_with("from-other.crt", "from-other.key")), 20,
+                 "a client of the added CA")
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def metric(port, name):
+    with socket.create_connection((HOST, port), timeout=5) as sock:
+        sock.sendall(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        body = b""
+        while chunk := sock.recv(65536):
+            body += chunk
+    text = body.decode()
+    found = re.search(rf"^{re.escape(name)} ([0-9.]+)$", text, re.M)
+    assert found, text[-500:]
+    return float(found.group(1))
+
+
+def review_allowed(server, context):
+    try:
+        status, body = post(server, review("named"), context=context, timeout=5)
+    except (ssl.SSLError, OSError):
+        return False
+    return status == 200 and json.loads(body)["response"]["allowed"] is True
+
+
+def floods_with_client_certificates():
+    """The flood tests, again, with every client presenting the certificate the server requires."""
+    global CLIENT_AUTH
+    if not os.path.exists(path("apiserver.crt")):
+        make_ca("client-ca")
+        sign_client("apiserver", "client-ca", "apiserver")
+    CLIENT_AUTH = True
+    try:
+        for test in (key_update_flood, idle_clients_make_room, one_source_fills_the_connections, request_budget):
+            test()
+    finally:
+        CLIENT_AUTH = False
 
 
 class Frozen:
@@ -837,7 +1008,11 @@ def expiry_is_logged():
 def key_update_flood():
     for first_byte in ("0", "1"):
         with Server() as server:
-            floods = [subprocess.Popen([KEY_UPDATE_FLOOD, str(server.port), "20", first_byte],
+            env = os.environ.copy()
+            if CLIENT_AUTH:
+                env["WHTLS_CLIENT_CERT"] = path("apiserver.crt")
+                env["WHTLS_CLIENT_KEY"] = path("apiserver.key")
+            floods = [subprocess.Popen([KEY_UPDATE_FLOOD, str(server.port), "20", first_byte], env=env,
                                        stdout=subprocess.PIPE, text=True) for _ in range(8)]
             lived = [int(flood.communicate(timeout=30)[0]) for flood in floods]
             assert max(lived) <= 2, f"floods lived {lived} s"
@@ -1133,11 +1308,11 @@ def main():
     for name in ("a", "b"):
         make_pair(name)
     make_pair("ec", key=("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"))
-    tests = [startup_refusals, protocol, admission, health_port, bodies, clients_that_reuse_connections, backpressure, hung_up_upstream, request_budget,
+    tests = [startup_refusals, protocol, admission, deep_review, client_certificates, health_port, bodies, clients_that_reuse_connections, backpressure, hung_up_upstream, request_budget,
              idle_clients_make_room, one_source_fills_the_connections, finished_requests_are_never_evicted,
              the_busiest_address_pays, nothing_holds_a_place_for_free, handshake_failures_are_logged, expiry_is_logged, key_update_flood,
              private_key_is_wiped, rotation, stalled_clients, load,
-             low_descriptor_limit, drain, first_connections, concurrent_reloads]
+             low_descriptor_limit, drain, first_connections, concurrent_reloads, floods_with_client_certificates]
     chosen = sys.argv[3:]
     if chosen:
         tests = [test for test in tests if test.__name__ in chosen]

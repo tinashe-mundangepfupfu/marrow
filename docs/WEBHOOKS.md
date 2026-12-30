@@ -144,7 +144,7 @@ The metrics contain the paths of your webhooks and no data from reviews. They ar
 | Whole request until the answer starts, whole answer | 30 s each |
 | Request body | 16 MiB (`ServerConfig.with_max_body_bytes`). Larger ones get 413 |
 | Buffered requests | 64 MiB for all connections (`ServerConfig.with_max_buffered_bytes`), plus 32 KiB for each |
-| One object | 150,000 JSON values, 10,000 members per object, 64 levels. Beyond that the object is refused, and the user sees why. From about 125 levels the review gets 400 instead, without a reason for the user |
+| One object | 150,000 JSON values, 10,000 members per object, 64 levels. Beyond that the object is refused, and the user sees why. A review nested deeper than the JSON parser reads is refused the same way |
 | Answer | 100 violations, an 8 MiB patch |
 | Shutdown | stops accepting, then up to 5 s for requests in flight |
 
@@ -159,9 +159,10 @@ The metrics contain the paths of your webhooks and no data from reviews. They ar
 - Defaulting allows a DELETE without calling your function, because the review has no object. To guard deletion, use `handle_validate` and register DELETE.
 - An object that does not fit your type, such as a number above its limit, is refused, and the user sees why. With `handle_validate`, so is every change to a stored object that does not fit. Use `handle_validate_raw` or `handle_validate_with_schema` if users must be able to repair one. No handler allows a change to a stored object over the size and nesting limits.
 - If you register DELETE, a stored object that `handle_validate` cannot decode, or that is over the limits, cannot be deleted while the webhook is registered. That also holds up deleting its namespace. The generated webhooks do not register DELETE.
-- `failurePolicy: Ignore` is no protection: whatever makes the call fail lets the object pass, such as more than about 125 levels of nesting. Keep the default, `Fail`, for rules that must hold.
+- `failurePolicy: Ignore` is no protection: whatever makes the call fail lets the object pass. A review the webhook refuses, including one nested too deeply, does not pass. Keep the default, `Fail`, for rules that must hold.
 - Defaulting leaves fields alone that your type does not declare. List items are matched by position, so do not reorder or remove items that can carry such fields.
 - In a two-minute attack from one address with 1,200 clients that never finished their requests, all small reviews from another address were answered. When both shared one address, 95% were. 1,200 clients spread over six addresses did not block reviews or health checks either. Larger attacks are untested.
-- The server does not authenticate its callers. Set `webhook.allowFrom` to limit who can connect.
+- The server does not authenticate its callers unless `--client-ca-path` names a PEM file of CAs. Then it accepts a connection only with a certificate from one of those CAs, valid now, and allowed to be a client certificate. `--client-names` is a comma-separated list; when it is set, the certificate's common name or a DNS subject alternative name must be one of those names. The CA file is re-read with the server certificate. A CA the server cannot use stops startup, and a later unusable CA leaves the previous one in service and counts `certwatcher_read_certificate_errors_total`. The health port stays plain HTTP. Session resumption stays off, so a client cannot skip the check after the CA changes.
+- Only a cluster whose API server can be given a kubeconfig for admission webhooks can present a client certificate. Many managed clusters do not allow that, so the option is off by default. A conversion webhook is called without a client certificate. Do not require client certificates on a port that also serves conversion.
 
 `scripts/test-webhook-tls.sh` checks this behaviour in Linux containers, including under the address, undefined behaviour and thread sanitizers.

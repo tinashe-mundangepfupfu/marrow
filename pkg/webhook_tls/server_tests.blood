@@ -185,7 +185,7 @@ test "the metrics port is off until it gets an address, and a taken port fails t
 }
 
 test "startup errors name the file they are about and never its content" {
-    let at = Endpoint { cert_path: CERT_PATH, key_path: KEY_PATH, bind_addr: "0.0.0.0:9443" }
+    let at = Endpoint { cert_path: CERT_PATH, key_path: KEY_PATH, ca_path: "/certs/ca.crt", bind_addr: "0.0.0.0:9443" }
     let cert = std.text.show(native_error(SUBJECT_CERT, "certificate has expired", at))
     assert cert.contains(CERT_PATH) && cert.contains("expired") && !cert.contains(KEY_PATH)
     let key = std.text.show(native_error(SUBJECT_KEY, "not PEM", at))

@@ -17,6 +17,10 @@ pub struct WebhookArgs {
     pub health_addr: str = "0.0.0.0:8081",
     /// IPv4 address and TCP port that answer /metrics over plain HTTP, such as 0.0.0.0:8080 (empty turns it off).
     pub metrics_addr: str = "",
+    /// PEM file of CAs for client certificates. Empty leaves client certificates off. Re-read every 10 seconds.
+    pub client_ca_path: str = "",
+    /// Comma-separated names a client certificate may carry. Empty accepts any certificate from the CA.
+    pub client_names: str = "",
 }
 
 priv fn mutate(review: str) -> Result<str, marrow.webhook.Error> { try examples.cronjob.handle_defaulting(review) }
@@ -38,6 +42,10 @@ priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) ->
         .with_tls_files(args.cert_path, args.key_path)
         .with_health_addr(args.health_addr)
     if !args.metrics_addr.is_empty() { config = config.with_metrics_addr(args.metrics_addr) }
+    if !args.client_ca_path.is_empty() {
+        config = config.with_client_ca(args.client_ca_path)
+        if !args.client_names.is_empty() { config = config.with_client_names(args.client_names.split(",")) }
+    }
     let source = std.tasks.CancelSource.new()
     defer source.close()
     let finished = std.sync.Atomic.new<bool>(false)

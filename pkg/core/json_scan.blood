@@ -107,6 +107,47 @@ pub fn JsonScan.skip(mut s: JsonScan, raw: [u8]) -> ByteSpan fails { MetaParseEr
     ByteSpan { start: start, end: end }
 }
 
+/// How many containers enclose the deepest value. The outermost object or array counts as 1, and a
+/// document that is only a scalar is 0. Walks without recursing, so a document deeper than `std.json`
+/// reads still gets a number.
+pub fn json_nesting_depth(raw: [u8]) -> u64 fails { MetaParseError } {
+    let s = JsonScan.new()
+    let start = std.json.skip_ws(raw, 0u64)
+    if start >= raw.len { fail scan_error(start, "expected a JSON value") }
+    if raw[start] != '{' && raw[start] != '[' {
+        let _ = s.skip(raw)?
+        s.finish(raw)?
+        return 0u64
+    }
+    let open = std.bytes.Bytes.new()
+    let deepest = 0u64
+    s.at = start
+    while true {
+        let first = s.peek(raw)
+        if first == '{' {
+            s.enter_object(raw)?
+            open.push_byte('{')
+        } else if first == '[' {
+            s.enter_array(raw)?
+            open.push_byte('[')
+        } else {
+            let _ = skip_scalar(mut s, raw)?
+        }
+        if open.len() > deepest { deepest = open.len() }
+        while true {
+            let depth = open.len()
+            if depth == 0 {
+                s.finish(raw)?
+                return deepest
+            }
+            let more = if open.view_of()[depth - 1] == '{' { next_scalar_key(mut s, raw)? } else { s.next_item(raw)? }
+            if more { break }
+            open.truncate(depth - 1)
+        }
+    }
+    deepest
+}
+
 /// Fails when anything but white space follows.
 pub fn JsonScan.finish(s: JsonScan, raw: [u8]) fails { MetaParseError } {
     let at = std.json.skip_ws(raw, s.at)

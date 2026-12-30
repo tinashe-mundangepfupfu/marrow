@@ -10,7 +10,7 @@ Package {
         symbols: ["marrow_whtls_*"]
         linux: Link {
             c_sources: ["c/marrow_whtls.c"]
-            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-D_FORTIFY_SOURCE=2"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-D_FORTIFY_SOURCE=2", "-Wthread-safety", "-Wno-thread-safety-precise"]
             libs: ["ssl", "crypto"]
             ld_flags: ["-pthread"]
         }

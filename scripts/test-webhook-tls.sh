@@ -58,8 +58,29 @@ run_suite() {
         "$image" bash -euo pipefail -s "$1" <<'EOF'
 mode=$1
 # The source has to stay free of warnings under stricter flags than the package manifest allows.
+# Thread-safety warnings are errors. Clang's precise mode rejects a lock of s->mu for a field
+# guarded by the same mutex through c->server, so that one diagnostic stays off.
+thread_flags=(-Wthread-safety -Wno-thread-safety-precise)
 clang -std=c11 -O2 -D_FORTIFY_SOURCE=2 -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion -Werror \
-    -c pkg/webhook_tls/c/marrow_whtls.c -o /dev/null
+    "${thread_flags[@]}" -c pkg/webhook_tls/c/marrow_whtls.c -o /dev/null
+python3 - <<'PY'
+from pathlib import Path
+text = Path("pkg/webhook_tls/c/marrow_whtls.c").read_text()
+old = """    mu_lock(&s->mu);
+    SSL_CTX *old = s->ctx;
+    s->ctx = fresh;
+    mu_unlock(&s->mu);
+"""
+if old not in text:
+    raise SystemExit("the reload path no longer takes the lock the planted check removes")
+Path("/tmp/planted_whtls.c").write_text(text.replace(old, """    SSL_CTX *old = s->ctx;
+    s->ctx = fresh;
+""", 1))
+PY
+if clang -std=c11 -O2 -Wall -Wextra -Werror "${thread_flags[@]}" -c /tmp/planted_whtls.c -o /dev/null; then
+    echo "a missing lock planted in marrow_whtls.c did not fail the build" >&2
+    exit 1
+fi
 clang -Wall -Wextra -Werror -O2 /key_update_flood.c -lssl -lcrypto -o /key_update_flood
 flags=()
 [ "$mode" = plain ] || flags=("--$mode" --symbols)
