@@ -41,6 +41,10 @@ Each failed reconcile is written to the container log with its key and the API s
 
 One reconcile may take 30 seconds (`--reconcile-timeout-secs`, which a request that gets no answer can overrun until its own limit of 30 seconds) and two run at the same time (`--concurrency`).
 
+A request that gets no answer also delays the shutdown, by up to 30 seconds. Set `terminationGracePeriodSeconds` above that if a reconcile must never be cut off.
+
+An answer of the API server may have 64 MiB. The manager loads 500 objects at a time, so a watched type whose objects average more than about 130 kB never finishes loading. The log then says `the answer is larger than 64 MiB`. Watch fewer of them, by namespace or label.
+
 ## Replicas and leader election
 
 The manifests run two replicas with `--leader-elect`. One leads and does the work. The other has its data loaded and stands by.
