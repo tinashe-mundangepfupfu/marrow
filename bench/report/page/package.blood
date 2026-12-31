@@ -1,0 +1,8 @@
+/// Writes the report as one HTML file.
+Package {
+    name: "bench_report"
+    src: "."
+    entry: "bench.report.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "bench_view", caps: [] }]
+}

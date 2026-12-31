@@ -1,6 +1,6 @@
 # Benchmark: Marrow and Kubebuilder
 
-[Results of 31 December 2026](RESULTS.md) · [raw data](RESULTS.json)
+[Results of 31 December 2026](RESULTS.md) · [raw data](RESULTS.json) · [interactive report](../docs/benchmark-report.html)
 
 The same operator, a CronJob controller, written once with Marrow ([`examples/cronjob`](../examples/cronjob)) and once with Kubebuilder's libraries ([`go`](go)). Prometheus, Loki and Grafana record both on one kind cluster.
 
@@ -14,6 +14,18 @@ bench/bench.py down
 Keep the computer awake and on mains power. On a Mac, start it with `caffeinate -ims bench/bench.py run`.
 
 For a quick look: `bench/bench.py run --repeats 1 --objects 200 --rates 50 --secs 15`.
+
+## The report
+
+`bench/report/make.py` turns the results into one HTML file. Blood draws its views: natively for the finished page, and as WebAssembly for the clicks in it.
+
+```sh
+bench/report/make.py series bench/results/<time>/results.json    # before bench.py down
+cp bench/results/<time>/results.json bench/RESULTS.json
+bench/report/make.py page bench/RESULTS.json docs/benchmark-report.html
+```
+
+Take the screenshots in `report/shots` from Grafana again, and check the words and marks in `report/text.json`. They belong to one run.
 
 ## What it measures
 
@@ -31,7 +43,7 @@ For a quick look: `bench/bench.py run --repeats 1 --objects 200 --rates 50 --sec
 
 - Both run with the same manifests, except for the Role that each client needs, with the same limits, probes and node, 2 reconciles at a time, leader election, and without a limit on API requests. Only one runs at a time, and they take turns at going first.
 - The Go operator looks up the Jobs of a CronJob through an index, as the CronJob tutorial of Kubebuilder does. Marrow's cache has one built in.
-- Two settings that Kubebuilder leaves to you are on, because Marrow always works that way: the cache drops `managedFields`, and an operator's own status update does not reconcile the object again. In an earlier run without them, the Go operator took 68 MiB instead of the figure in the results and 0.65 s of CPU for 1,000 changes.
+- Two settings that Kubebuilder leaves to you are on, because Marrow always works that way: the cache drops `managedFields`, and an operator's own status update does not reconcile the object again. In an earlier run without them, the Go operator took 68 MiB instead of 60 MiB, and 0.65 s of CPU for 1,000 changes instead of 0.63 s.
 - Neither reconciles periodically.
 - The Jobs are suspended, so no other pods compete for the CPU.
 

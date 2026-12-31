@@ -165,8 +165,10 @@ def measure(operator, start, end, before, after, required):
     grown = {key: value - before.get(key, 0.0) for key, value in after.items()}
     count = lambda metric: sum(value for (name, _), value in grown.items() if name == metric)
     time.sleep(max(0.0, end + 6 - time.time()))  # Prometheus scrapes every 2 s and 5 s.
-    # The kubelet updates the figures of a container only every 10 to 15 s, and an increase needs two.
     span = "[%ds]" % max(30, round(end - start))
+    # The kubelet updates the figures of a container only every 10 to 20 s, and an increase needs two. The
+    # operator rests before each phase, so looking back further adds nothing.
+    longer = "[%ds]" % (round(end - start) + 45)
     peak = lambda metric: number(PROMETHEUS + "/api/v1/query", 'max(max_over_time(%s{operator="%s"}%s))' % (metric, operator, span), end + 2, required)
     return {
         "reconciles": count("controller_runtime_reconcile_total"),
@@ -175,7 +177,7 @@ def measure(operator, start, end, before, after, required):
         "queue_peak": peak("workqueue_depth"),
         "api_requests": count("rest_client_requests_total"),
         "cpu_secs": count("process_cpu_seconds_total"),
-        "throttled_secs": number(PROMETHEUS + "/api/v1/query", 'sum(increase(container_cpu_cfs_throttled_seconds_total{operator="%s"}%s))' % (operator, span), end + 2, required),
+        "throttled_secs": number(PROMETHEUS + "/api/v1/query", 'sum(increase(container_cpu_cfs_throttled_seconds_total{operator="%s"}%s))' % (operator, longer), end + 2, required),
         "memory_peak_mb": peak("container_memory_working_set_bytes") / 2**20,
         "rss_peak_mb": max(peak("process_resident_memory_bytes"), after.get(("process_resident_memory_bytes", ""), 0)) / 2**20,
         "log_lines": number(LOKI + "/loki/api/v1/query", 'sum(count_over_time({operator="%s"}%s))' % (operator, span), end + 3, False),  # No lines, no result.

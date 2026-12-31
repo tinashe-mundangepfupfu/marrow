@@ -252,22 +252,22 @@ This builds the Linux image, loads it directly into kind and checks the Kustomiz
 
 ## Benchmarks
 
-The same CronJob operator, written with Marrow and with Kubebuilder, on one kind cluster: 1,000 CronJobs with 2 Jobs each, a limit of 0.5 CPU, 2 reconciles at a time. Medians of three runs on 31 December 2026. Bold marks the better result.
+The same CronJob operator, written with Marrow and with Kubebuilder, on one kind cluster: 1,000 CronJobs with 2 Jobs each, a limit of 0.5 CPU, 2 reconciles at a time. Medians of three runs on 31 December 2026. Bold marks a clear difference.
 
 | | Marrow | Kubebuilder |
 |:--|--:|--:|
-| Start until all 1,000 are Ready | **1.9 s** | 2.3 s |
-| 400 changes per second: live after, p50 / p99 | 3 / 26 ms | 3 / 24 ms |
-| CPU time per 1,000 changes, at 400 per second | **0.47 s** | 0.65 s |
-| Peak memory of the process, at 400 per second | **34 MB** | 68 MB |
-| 15 s of failing writes: live again after | 11.0 s | **10.2 s** |
-| Idle: CPU, in thousandths of one | 11 | **3** |
+| Start until all 1,000 are Ready | **2.0 s** | 2.3 s |
+| Peak memory of the process, at 400 changes per second | **30 MiB** | 60 MiB |
+| CPU time per 1,000 changes, at 400 per second | **0.54 s** | 0.63 s |
+| CPU time per 1,000 changes, at 50 per second | 0.83 s | 0.85 s |
+| 99% of the changes are live after, at 400 per second | 28 ms | 29 ms |
+| Idle: CPU, in thousandths of one | 16 | **3** |
 | Idle: API requests per minute | 60 | **30** |
-| Image | 177 MB | **47 MB** |
+| Image to download, for ARM64 | **9.6 MB** | 10.8 MB |
 
-Both kept up with every rate, so this shows no upper limit. Part of the difference in CPU time comes from Kubebuilder's default setup, which reconciles an object again after its own status update.
+Both kept up with every rate, so this shows no upper limit. The Kubebuilder operator is tuned: its cache drops `managedFields`, and its own status updates do not reconcile an object again.
 
-[All results](bench/RESULTS.md) · [How it is measured, what it does not show, and how to run it](bench/README.md)
+[Interactive report with Grafana screenshots](docs/benchmark-report.html), drawn by Blood; download it and open it in a browser · [All results](bench/RESULTS.md) · [How it is measured, what it does not show, and how to run it](bench/README.md)
 
 ## Packages
 

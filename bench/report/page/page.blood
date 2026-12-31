@@ -1,0 +1,119 @@
+namespace bench.report
+
+/// A headline figure.
+@derive(std.Json)
+pub struct Stamp {
+    pub value: str,
+    pub who: str,
+    pub text: str,
+}
+
+/// A question about the method and its answer.
+@derive(std.Json)
+pub struct Note {
+    pub title: str,
+    pub text: str,
+}
+
+/// All text and data of the page. `bench.py` writes it from the results.
+@derive(std.Json)
+pub struct Page {
+    pub title: str,
+    pub made: str,
+    pub lead: str,
+    pub stamps: Vec<Stamp>,
+    pub fair: Vec<Note>,
+    pub limits: Vec<Note>,
+    pub data: bench.view.Data,
+}
+
+priv fn notes(list: Vec<Note>) -> str {
+    let out = "<dl>"
+    for i in 0..list.len() {
+        out.push("<dt>${bench.view.escape(list[i].title)}</dt><dd>${bench.view.escape(list[i].text)}</dd>")
+    }
+    out.push("</dl>")
+    out
+}
+
+/// A part of the page with an interactive view.
+priv struct Section {
+    priv id: str,
+    priv title: str,
+    priv about: str,
+    priv body: str,
+}
+
+priv fn section(s: Section) -> str {
+    "<section><header><h2>${s.title}</h2><p>${s.about}</p></header><div id='${s.id}' class='view'>${s.body}</div></section>"
+}
+
+/// The whole page. `wasm` is the module with the views, and `pictures` are the screenshots by id.
+pub fn render(page: Page, data_json: str, css: str, script: str, wasm: Vec<u8>, pictures: Vec<(str, Vec<u8>)>) -> str {
+    let out = "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    out.push("<title>${bench.view.escape(page.title)}</title><style>$css</style><main><div class='hero'><p class='made'>${bench.view.escape(page.made)}</p>")
+    out.push("<h1>${bench.view.escape(page.title)}</h1><p class='intro'>${bench.view.escape(page.lead)}</p><ul class='stamps'>")
+    for i in 0..page.stamps.len() {
+        let s: view Stamp = page.stamps[i]
+        out.push("<li class='${s.who}'><b>${bench.view.escape(s.value)}</b> ${bench.view.escape(s.text)}</li>")
+    }
+    out.push("</ul></div>")
+    out.push(section(Section { id: "groups", title: "Results", about: "Medians of three runs. The small print shows the lowest and the highest.", body: bench.view.groups(page.data, 0) }))
+    out.push(section(Section { id: "timeline", title: "The whole run", about: "Both operators laid over each other. Move over the chart, or use the arrow keys.", body: bench.view.timeline(page.data, 0, -1) }))
+    out.push(section(Section { id: "shots", title: "In Grafana", about: "What Prometheus and Loki recorded in the last run. Choose a number.", body: bench.view.shots(page.data, 0, 0) }))
+    out.push("<section><header><h2>What makes it fair</h2></header><div>${notes(page.fair)}</div></section>")
+    out.push("<section><header><h2>What it does not show</h2></header><div>${notes(page.limits)}</div></section>")
+    out.push("<footer>Drawn by Blood, here in your browser. The page needs no network.</footer></main>")
+    // "<" would end the script element early.
+    out.push("<script type='application/json' id='data'>${data_json.replace("<", "\\u003c")}</script><script type='application/json' id='pictures'>{")
+    for i in 0..pictures.len() {
+        let (id, bytes) = pictures[i]
+        if i > 0 { out.push(",") }
+        out.push("\"$id\":\"data:image/png;base64,${std.enc.base64_str(bytes, .Standard)}\"")
+    }
+    out.push("}</script><script id='wasm' type='text/plain'>${std.enc.base64_str(wasm, .Standard)}</script><script type='module'>$script</script></html>\n")
+    out
+}
+
+priv fn build(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let page = std.json.decode<Page>(std.sys.Fs.read_text("$from/page.json")?)?
+    let pictures: Vec<(str, Vec<u8>)> = []
+    for i in 0..page.data.shots.len() {
+        let id = page.data.shots[i].id.clone()
+        let bytes = std.sys.Fs.read("$from/$id.png")?
+        pictures.push((id, bytes))
+    }
+    let html = render(
+        page,
+        std.json.encode(page.data),
+        std.sys.Fs.read_text("$from/style.css")?,
+        std.sys.Fs.read_text("$from/glue.js")?,
+        std.sys.Fs.read("$from/view.wasm")?,
+        pictures,
+    )
+    std.sys.Fs.write(to, std.bytes.of_str(html))?
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: report DIRECTORY FILE")
+    2
+}
+
+/// `report DIRECTORY FILE` makes FILE from the page.json, style.css, glue.js, view.wasm and pictures in DIRECTORY.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(from) = std.sys.Env.arg(0) else { return usage() }
+        let .Some(to) = std.sys.Env.arg(1) else { return usage() }
+        let problem = try {
+            build(from, to)?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => "cannot read or write a file: ${kind.message()}"
+            std.Malformed { .. } => "a text file is not UTF-8"
+            std.json.Bad { .. } => "page.json does not have the expected fields"
+        }
+        if problem.is_empty() { return 0 }
+        std.sys.Stdio.eprintln("report: $problem")
+        1
+    }
+}
