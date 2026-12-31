@@ -40,14 +40,24 @@ mkdir -p /out/etc/ssl/certs /out/var/lib/dpkg/status.d
 cp "$@" /out/
 cp -L /etc/os-release /out/etc/
 cp /etc/ssl/certs/ca-certificates.crt /out/etc/ssl/certs/
-loaded=$(ldd "$@")
+loaded=
+for program in "$@"; do
+    # A static program loads nothing, and ldd calls that an error.
+    loaded="$loaded$(ldd "$program" 2>&1 || true)
+"
+done
 case "$loaded" in *"not found"*) echo "$loaded" >&2; exit 1 ;; esac
+system=/lib/$(dpkg-architecture -q DEB_HOST_MULTIARCH)
 packages=ca-certificates
 for library in $(echo "$loaded" | sed -nE 's/^[[:space:]]+([^ ]+ => )?(\/[^ ]+) \(.*/\2/p' | sort -u); do
     file=$(readlink -f "$library")
-    install -D "$file" "/out$library"
-    owner=$(dpkg -S "$file")
-    packages="$packages ${owner%%:*}"
+    if owner=$(dpkg -S "$file" 2>/dev/null); then
+        install -D "$file" "/out$library"
+        packages="$packages ${owner%%:*}"
+    else
+        # A library of your own. Without ld.so.cache, only the folder of the system is searched.
+        install -D "$file" "/out$system/$(basename "$library")"
+    fi
 done
 for package in $packages; do
     dpkg-query -s "$package" > "/out/var/lib/dpkg/status.d/$package"
