@@ -252,21 +252,22 @@ This builds the Linux image, loads it directly into kind and checks the Kustomiz
 
 ## Benchmarks
 
-The [v0.2 benchmark](docs/benchmark-report-v0.2.html) ran 50 CronJobs on a local `kind` cluster. Marrow and Go passed all nine functional checks over direct mTLS. Marrow used less memory in steady state. Go brought the 50 CronJobs to Ready sooner and had a lower mean reconcile time. Bold marks the better result between Marrow v0.2 and Go.
+The same CronJob operator, written with Marrow and with Kubebuilder, on one kind cluster: 1,000 CronJobs with 2 Jobs each, a limit of 0.5 CPU, 2 reconciles at a time. Medians of three runs on 31 December 2026. Bold marks the better result.
 
-![Animated benchmark comparing Marrow and Go memory and readiness, then Marrow v0.1 and v0.2 API requests and idle reconciles](docs/assets/marrow-benchmarks.gif)
+| | Marrow | Kubebuilder |
+|:--|--:|--:|
+| Start until all 1,000 are Ready | **1.9 s** | 2.3 s |
+| 400 changes per second: live after, p50 / p99 | 3 / 26 ms | 3 / 24 ms |
+| CPU time per 1,000 changes, at 400 per second | **0.47 s** | 0.65 s |
+| Peak memory of the process, at 400 per second | **34 MB** | 68 MB |
+| 15 s of failing writes: live again after | 11.0 s | **10.2 s** |
+| Idle: CPU, in thousandths of one | 11 | **3** |
+| Idle: API requests per minute | 60 | **30** |
+| Image | 177 MB | **47 MB** |
 
-Individual charts · [Marrow vs Go](docs/assets/marrow-vs-go.gif) · [API requests and idle reconciles](docs/assets/marrow-api.gif)
+Both kept up with every rate, so this shows no upper limit. Part of the difference in CPU time comes from Kubebuilder's default setup, which reconciles an object again after its own status update.
 
-| Measurement | Marrow v0.2 | Go | Marrow v0.1 |
-|:--|--:|--:|--:|
-| Steady memory | **14.95 MiB** | 48.58 MiB | 8.25 MiB |
-| Time to 50 ready | 512.90 ms | **307.90 ms** | 2,738.60 ms |
-| Mean reconcile time | 5.07 ms | **1.11 ms** | 12.30 ms |
-
-The v0.1 column is a historical baseline. The v0.2 run recorded **202 API requests** across the workload, including two initial lists and four watch opens. Neither Marrow v0.2 nor Go wrote to the API during the 20-second quiet window.
-
-[Raw measurements](docs/benchmark-v0.2.json) · [Test conditions and limitations](docs/REQUIREMENTS.md#64-v02-implementation-and-acceptance) · [Original v0.1 report](docs/benchmark-report.html)
+[All results](bench/RESULTS.md) · [How it is measured, what it does not show, and how to run it](bench/README.md)
 
 ## Packages
 
