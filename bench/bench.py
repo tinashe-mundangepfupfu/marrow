@@ -12,6 +12,7 @@ leader election, and only one runs at a time. See bench/README.md.
 import argparse
 import collections
 import datetime
+import gzip
 import json
 from pathlib import Path
 import platform
@@ -19,6 +20,7 @@ import re
 import statistics
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.parse
 import urllib.request
@@ -123,8 +125,10 @@ def get(url, **query):
         return json.load(reply)["data"]["result"]
 
 
-def number(url, query, at):
+def number(url, query, at, required=True):
     result = get(url, query=query, time=at)
+    if not result and required:
+        sys.exit("no data for " + query)
     return float(result[0]["value"][1]) if result else 0.0
 
 
@@ -156,13 +160,14 @@ def quantile(grown, metric, q):
     return 0.0
 
 
-def measure(operator, start, end, before, after):
+def measure(operator, start, end, before, after, required):
     """What the operator, Prometheus and Loki recorded between two times and two scrapes."""
     grown = {key: value - before.get(key, 0.0) for key, value in after.items()}
     count = lambda metric: sum(value for (name, _), value in grown.items() if name == metric)
     time.sleep(max(0.0, end + 6 - time.time()))  # Prometheus scrapes every 2 s and 5 s.
-    span = "[%ds]" % max(10, round(end - start))
-    peak = lambda metric: number(PROMETHEUS + "/api/v1/query", 'max(max_over_time(%s{operator="%s"}%s))' % (metric, operator, span), end + 2)
+    # The kubelet updates the figures of a container only every 10 to 15 s, and an increase needs two.
+    span = "[%ds]" % max(30, round(end - start))
+    peak = lambda metric: number(PROMETHEUS + "/api/v1/query", 'max(max_over_time(%s{operator="%s"}%s))' % (metric, operator, span), end + 2, required)
     return {
         "reconciles": count("controller_runtime_reconcile_total"),
         "reconcile_errors": count("controller_runtime_reconcile_errors_total"),
@@ -170,16 +175,17 @@ def measure(operator, start, end, before, after):
         "queue_peak": peak("workqueue_depth"),
         "api_requests": count("rest_client_requests_total"),
         "cpu_secs": count("process_cpu_seconds_total"),
-        "throttled_secs": number(PROMETHEUS + "/api/v1/query", 'sum(increase(container_cpu_cfs_throttled_seconds_total{operator="%s"}%s))' % (operator, span), end + 2),
+        "throttled_secs": number(PROMETHEUS + "/api/v1/query", 'sum(increase(container_cpu_cfs_throttled_seconds_total{operator="%s"}%s))' % (operator, span), end + 2, required),
         "memory_peak_mb": peak("container_memory_working_set_bytes") / 2**20,
         "rss_peak_mb": max(peak("process_resident_memory_bytes"), after.get(("process_resident_memory_bytes", ""), 0)) / 2**20,
-        "log_lines": number(LOKI + "/loki/api/v1/query", 'sum(count_over_time({operator="%s"}%s))' % (operator, span), end + 3),
+        "log_lines": number(LOKI + "/loki/api/v1/query", 'sum(count_over_time({operator="%s"}%s))' % (operator, span), end + 3, False),  # No lines, no result.
     }
 
 
 class Run:
     def __init__(self, operator, args):
         self.operator, self.args, self.phases, self.before = operator, args, {}, {}
+        self.clocks = time.time() - time.monotonic()
 
     def loadgen(self, phase, *flags):
         done = subprocess.Popen([str(WORK / "loadgen"), phase, "-kubeconfig", str(KUBECONFIG), "-ns", namespace(self.operator),
@@ -190,14 +196,21 @@ class Run:
         text = process.communicate()[0]
         if process.returncode:
             sys.exit("the load generator failed")
-        return json.loads(text)
+        result = json.loads(text)
+        if result.get("errors") or result.get("rate_reached", 1e9) < 0.95 * result.get("rate", 0):
+            sys.exit("the load generator could not make all changes in time: %s" % text)
+        return result
 
     def keep(self, name, result):
+        # The monotonic clock of macOS and Linux stands still while the computer sleeps.
+        if abs((time.time() - time.monotonic()) - self.clocks) > 2:
+            sys.exit("the computer slept during %s" % name)
         after = scrape(self.operator)
         cpu = ("process_cpu_seconds_total", "")
         if after.get(cpu, 0) < self.before.get(cpu, 0):
             sys.exit("%s restarted during %s, so its counts mean nothing" % (self.operator, name))
-        result.update(measure(self.operator, result["start"], result["end"], self.before, after))
+        result.update(measure(self.operator, result["start"], result["end"], self.before, after,
+                              required=name != "start"))  # That is too short for Prometheus. The report uses none of it.
         self.before = scrape(self.operator)  # Not `after`: waiting for Prometheus belongs to no phase.
         self.phases[name] = result
         latency = result.get("latency") or {}
@@ -281,20 +294,19 @@ class Run:
 ROWS = [  # phase, what, value, format, better: -1 lower, 1 higher
     ("start", "From start until all objects are Ready", lambda p: p["end"] - p["start"], "%.1f s"),
     ("start", "CPU time for that", lambda p: p["cpu_secs"], "%.2f s"),
-    ("start", "Peak memory", lambda p: p["rss_peak_mb"], "%.0f MB"),
+    ("start", "Peak memory", lambda p: p["rss_peak_mb"], "%.0f MiB"),
     ("idle", "CPU, in thousandths of one", lambda p: 1000 * p["cpu_secs"] / (p["end"] - p["start"]), "%.1f"),
-    ("idle", "Memory", lambda p: p["rss_peak_mb"], "%.0f MB"),
+    ("idle", "Memory", lambda p: p["rss_peak_mb"], "%.0f MiB"),
     ("idle", "API requests per minute", lambda p: 60 * p["api_requests"] / (p["end"] - p["start"]), "%.0f"),
 ]
 LOADED = [
     ("Change is live, p50", lambda p: 1000 * p["latency"]["p50"], "%.0f ms"),
     ("Change is live, p99", lambda p: 1000 * p["latency"]["p99"], "%.0f ms"),
     ("Changes left behind", lambda p: p["never_done"], "%.0f"),
-    ("Wait in the queue, p99", lambda p: 1000 * p["queue_p99_secs"], "%.0f ms"),
     ("API requests per change", lambda p: p["api_requests"] / max(1, p["latency"]["count"]), "%.1f"),
     ("CPU time per 1,000 changes", lambda p: 1000 * p["cpu_secs"] / max(1, p["latency"]["count"]), "%.2f s"),
-    ("Peak memory", lambda p: p["rss_peak_mb"], "%.0f MB"),
-    ("Peak memory of the container", lambda p: p["memory_peak_mb"], "%.0f MB"),
+    ("Peak memory", lambda p: p["rss_peak_mb"], "%.0f MiB"),
+    ("Peak memory of the container", lambda p: p["memory_peak_mb"], "%.0f MiB"),
     ("CPU throttled", lambda p: p["throttled_secs"], "%.1f s"),
 ]
 
@@ -335,12 +347,29 @@ def report(results, directory):
                      ("outage", "API requests", lambda p: p["api_requests"], "%.0f"),
                      ("outage", "Log lines", lambda p: p["log_lines"], "%.0f"),
                      ("outage", "CPU time", lambda p: p["cpu_secs"], "%.2f s"),
-                     ("outage", "Peak memory", lambda p: p["rss_peak_mb"], "%.0f MB")],
-          "All writes of the operator fail for %d seconds while %d changes per second go on." % (info["secs"] / 2, info["churn_rate"]))
-    lines += ["Image size: Marrow %(size_marrow)s, Kubebuilder %(size_kubebuilder)s." % info,
+                     ("outage", "Peak memory", lambda p: p["rss_peak_mb"], "%.0f MiB")],
+          "All writes of the operator fail for %d seconds while %d changes per second go on. Both retry an object after 5 ms, "
+          "then after twice as long each time, so the last retry comes about 10 s after the outage, and Marrow's up to 10%% later. "
+          "Kubebuilder's logger drops repeated lines, Marrow's does not." % (info["secs"] / 2, info["churn_rate"]))
+    lines += ["Image: Marrow %(size_marrow)s. Kubebuilder %(size_kubebuilder)s." % info,
               "Restarts: Marrow %d, Kubebuilder %d." % tuple(sum(r["restarts"] for r in runs[o]) for o in OPERATORS), ""]
     (directory / "report.md").write_text("\n".join(lines))
     print("\n".join(lines))
+
+
+def image_size(image):
+    """What a node downloads and what it then stores. `docker image inspect` can give the sum of both."""
+    container = sh("docker", "create", image, "-", capture=True).strip()
+    count = lambda *args: subprocess.run(["sh", "-c", '"$@" | wc -c', "sh", *args], check=True, capture_output=True, text=True).stdout
+    unpacked = int(count("docker", "export", container))
+    sh("docker", "rm", container, capture=True)
+    download = 0
+    with subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE) as saved:
+        for member in (archive := tarfile.open(fileobj=saved.stdout, mode="r|")):
+            data = archive.extractfile(member).read() if member.isfile() else b""
+            # Older Docker versions save the layers without compression.
+            download += len(data if data[:2] == b"\x1f\x8b" else gzip.compress(data))
+    return "%.1f MB to download, %.0f MB unpacked" % (download / 1e6, unpacked / 1e6)
 
 
 def run(args):
@@ -356,7 +385,7 @@ def run(args):
         "go": sh("go", "env", "GOVERSION", capture=True).strip(),
         "kubernetes": json.loads(kubectl("version", "-o", "json", capture=True))["serverVersion"]["gitVersion"],
         "machine": "%s, %s CPUs for Docker" % (platform.machine(), sh("docker", "info", "--format", "{{.NCPU}}", capture=True).strip()),
-        **{"size_" + o: "%.0f MB" % (int(sh("docker", "image", "inspect", IMAGES[o], "--format", "{{.Size}}", capture=True)) / 1e6) for o in OPERATORS},
+        **{"size_" + o: image_size(IMAGES[o]) for o in OPERATORS},
     }, "runs": {o: [] for o in OPERATORS}}
     for operator in OPERATORS:  # With this run's limits.
         kubectl("apply", "-f", "-", stdin=manifests(operator, args), capture=True)

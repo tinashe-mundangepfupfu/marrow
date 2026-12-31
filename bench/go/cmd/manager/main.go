@@ -83,12 +83,10 @@ func main() {
 		LeaderElection:         leaderElect,
 		LeaderElectionID:       "cronjob-go.batch.example.io",
 	}
+	// Marrow's cache drops managedFields too. Without this, they take about a quarter of the memory.
+	mgrOpts.Cache.DefaultTransform = cache.TransformStripManagedFields()
 	if namespace != "" {
-		mgrOpts.Cache = cache.Options{
-			DefaultNamespaces: map[string]cache.Config{
-				namespace: {},
-			},
-		}
+		mgrOpts.Cache.DefaultNamespaces = map[string]cache.Config{namespace: {}}
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, mgrOpts)

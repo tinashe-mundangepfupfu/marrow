@@ -370,6 +370,7 @@ func main() {
 			liveMu.Unlock()
 			l.update(ctx, name, 61+(stamp+i)%1_000_000)
 		})
+		out["rate"] = *rate
 		out["rate_reached"] = float64(steps) / time.Since(begin).Seconds()
 		written := time.Now()
 		out["backlog_at_end"] = l.track.open()

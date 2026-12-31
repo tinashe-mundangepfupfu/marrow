@@ -158,7 +158,8 @@ func TestReconcile_AllowPolicyAndIdempotency(t *testing.T) {
 		ResyncInterval: 2 * time.Second,
 	}
 
-	// Pass 1: attaches finalizer before first reconcile.
+	// Pass 1: attaches the finalizer, creates the Job for the 12:00:00Z tick and updates the status. A change
+	// of metadata alone brings no second reconcile.
 	reconcileOnce(t, r, "bench", "every-min")
 	var fetched cronjobv1.CronJob
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "bench", Name: "every-min"}, &fetched); err != nil {
@@ -167,11 +168,11 @@ func TestReconcile_AllowPolicyAndIdempotency(t *testing.T) {
 	if !controllerutil.ContainsFinalizer(&fetched, FinalizerName) {
 		t.Fatalf("expected finalizer %q to be attached", FinalizerName)
 	}
-	if statusWrites != 0 {
-		t.Fatalf("expected 0 status writes during finalizer attachment, got %d", statusWrites)
+	if statusWrites != 1 {
+		t.Fatalf("expected 1 status write in the first reconcile, got %d", statusWrites)
 	}
 
-	// Pass 2: creates Job for 12:00:00Z tick and updates status.
+	// Pass 2: finds nothing to do.
 	reconcileOnce(t, r, "bench", "every-min")
 	if statusWrites != 1 {
 		t.Fatalf("expected 1 status write after first schedule, got %d", statusWrites)

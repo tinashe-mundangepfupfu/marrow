@@ -60,7 +60,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -75,7 +75,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -83,7 +83,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -162,7 +162,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -177,7 +177,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -185,7 +185,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -264,7 +264,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -279,7 +279,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -287,7 +287,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -375,7 +375,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -390,7 +390,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -398,7 +398,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -486,7 +486,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -501,7 +501,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -509,7 +509,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -588,7 +588,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -603,7 +603,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -611,7 +611,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -690,7 +690,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -705,7 +705,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -713,7 +713,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -747,7 +747,7 @@
   {
    "id": 8,
    "title": "Memory",
-   "description": "Working set of the container, which the memory limit applies to.",
+   "description": "Solid: the process. Dashed: the container, which the memory limit applies to and which also counts cached files.",
    "type": "timeseries",
    "datasource": {
     "type": "prometheus",
@@ -762,8 +762,17 @@
    "targets": [
     {
      "refId": "A",
+     "expr": "sum by (operator) (process_resident_memory_bytes{job=\"operators\"})",
+     "legendFormat": "{{operator}} process",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     }
+    },
+    {
+     "refId": "B",
      "expr": "sum by (operator) (container_memory_working_set_bytes)",
-     "legendFormat": "{{operator}}",
+     "legendFormat": "{{operator}} container",
      "datasource": {
       "type": "prometheus",
       "uid": "prometheus"
@@ -792,7 +801,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -807,7 +816,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -815,7 +824,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -881,7 +890,8 @@
       "fillOpacity": 8,
       "showPoints": "never",
       "spanNulls": false
-     }
+     },
+     "max": 1
     },
     "overrides": [
      {
@@ -894,7 +904,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -909,7 +919,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -917,7 +927,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {
@@ -996,7 +1006,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#C4162A"
+         "fixedColor": "#E5384F"
         }
        }
       ]
@@ -1011,7 +1021,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#1F78C1"
+         "fixedColor": "#5B8DEF"
         }
        }
       ]
@@ -1019,7 +1029,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": ".*p50$"
+       "options": ".*(p50|container)$"
       },
       "properties": [
        {

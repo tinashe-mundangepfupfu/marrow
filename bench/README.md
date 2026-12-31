@@ -7,9 +7,11 @@ The same operator, a CronJob controller, written once with Marrow ([`examples/cr
 ```sh
 bench/bench.py up       # about 5 minutes; needs Docker with 8 GB, kind, kubectl and Go
 bench/bench.py run      # about 35 minutes; writes bench/results/<time>/report.md and results.json
-open http://127.0.0.1:13000   # Grafana, while it runs or after
+# Grafana is at http://127.0.0.1:13000, while it runs and after
 bench/bench.py down
 ```
+
+Keep the computer awake and on mains power. On a Mac, start it with `caffeinate -ims bench/bench.py run`.
 
 For a quick look: `bench/bench.py run --repeats 1 --objects 200 --rates 50 --secs 15`.
 
@@ -27,15 +29,18 @@ For a quick look: `bench/bench.py run --repeats 1 --objects 200 --rates 50 --sec
 
 ## What makes it fair
 
-- Both run with the same manifests, limits, probes and node, 2 reconciles at a time, leader election, and without a limit on API requests. Only one runs at a time, and they take turns at going first.
+- Both run with the same manifests, except for the Role that each client needs, with the same limits, probes and node, 2 reconciles at a time, leader election, and without a limit on API requests. Only one runs at a time, and they take turns at going first.
 - The Go operator looks up the Jobs of a CronJob through an index, as the CronJob tutorial of Kubebuilder does. Marrow's cache has one built in.
+- Two settings that Kubebuilder leaves to you are on, because Marrow always works that way: the cache drops `managedFields`, and an operator's own status update does not reconcile the object again. In an earlier run without them, the Go operator took 68 MiB instead of the figure in the results and 0.65 s of CPU for 1,000 changes.
 - Neither reconciles periodically.
 - The Jobs are suspended, so no other pods compete for the CPU.
 
 ## What it does not show
 
 - kind runs the API server, etcd and the operators on one computer. At high rates the API server can be the limit. Compare the two columns, and not the numbers with those of a real cluster.
+- The operators take turns, but with three runs one of them goes first twice.
+- The time until everything is live after an outage. Both use the same retry delays, and these decide it.
+- Peak memory during the start is read every 2 seconds, so a shorter peak can be missed.
 - One controller with small objects. Nothing about large objects, many controllers or webhooks.
 - The two programs do the same work, but not with the same requests: Marrow patches where client-go updates.
 - Kubebuilder's operator updates from its cache. When the object has changed or gone meanwhile, the update fails and is retried. These are the failed reconciles while objects come and go. They do no harm.
-- Kubebuilder's operator reconciles an object a second time after its own status update, as Kubebuilder sets it up by default. Marrow does not. A predicate in the Go operator could save part of that CPU time.
