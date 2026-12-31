@@ -42,10 +42,9 @@ priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) ->
         .with_tls_files(args.cert_path, args.key_path)
         .with_health_addr(args.health_addr)
     if !args.metrics_addr.is_empty() { config = config.with_metrics_addr(args.metrics_addr) }
-    if !args.client_ca_path.is_empty() {
-        config = config.with_client_ca(args.client_ca_path)
-        if !args.client_names.is_empty() { config = config.with_client_names(args.client_names.split(",")) }
-    }
+    if !args.client_ca_path.is_empty() { config = config.with_client_ca(args.client_ca_path) }
+    // Also without a CA, so that the server refuses to start instead of checking nobody.
+    if !args.client_names.is_empty() { config = config.with_client_names(args.client_names.split(",")) }
     let source = std.tasks.CancelSource.new()
     defer source.close()
     let finished = std.sync.Atomic.new<bool>(false)

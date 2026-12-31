@@ -34,6 +34,9 @@ test "serve_webhooks refuses a configured certificate instead of serving it as p
         let refused = try serve_webhooks(config, echo_router(), src.token())
         let .Err(err) = refused else { assert false; return }
         assert std.text.show(err).contains("marrow.webhook.tls")
+        // Plain HTTP cannot ask for a client certificate either, so it must not seem to.
+        let checked = ServerConfig.new("127.0.0.1:0").with_client_ca("/certs/ca.crt")
+        assert (try serve_webhooks(checked, echo_router(), src.token())).is_err()
         // The same address without certificate files still serves plain HTTP for local tests.
         serve_webhooks(ServerConfig.new("127.0.0.1:0"), echo_router(), src.token())?
     }

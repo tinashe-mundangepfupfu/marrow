@@ -108,11 +108,12 @@ priv fn native_error(subject: u32, detail: str, at: Endpoint) -> marrow.webhook.
     } else {
         return marrow.webhook.Error.invalid_config("tls", detail, "check the resources of this process")
     }
-    marrow.webhook.Error.invalid_config(
-        field,
-        "${files}: ${detail}",
-        "provide a current PEM certificate chain, leaf first, and its unencrypted private key",
-    )
+    let hint = if subject == SUBJECT_CLIENT_CA {
+        "provide a PEM file of current CA certificates that issue the client certificates"
+    } else {
+        "provide a current PEM certificate chain, leaf first, and its unencrypted private key"
+    }
+    marrow.webhook.Error.invalid_config(field, "${files}: ${detail}", hint)
 }
 
 /// What the rotation watcher remembers between two looks at the files.
@@ -125,7 +126,7 @@ priv struct Rotation {
 priv fn warn_once(mut r: Rotation, problem: str) needs { std.Log } {
     if r.reported == problem { return }
     r.reported = problem.clone()
-    std.Log.warn("webhook certificate not reloaded, still serving the previous one", [
+    std.Log.warn("webhook certificates not reloaded, still using the previous certificate, key and client CA", [
         std.log.Field.Str("error", problem),
     ])
 }
@@ -389,6 +390,7 @@ priv layer OpenSslServer: Server needs {
         std.Log.info("webhook server listening", [
             std.log.Field.Uint("port", Native.port(handle).to_u64()),
             std.log.Field.Uint("health_port", bound_health_port.to_u64()),
+            std.log.Field.Str("client_certificates", if config.client_ca_path.is_some() { "required" } else { "off" }),
         ])
 
         // Set to end the HTTP side; `finished` ends the watcher if the HTTP side ended by itself.

@@ -383,7 +383,12 @@ static bool add_chain(SSL_CTX *ctx, BIO *bio, const report_t *r) {
     }
 }
 
-/* Loads every PEM certificate in `ca` as a trust anchor for client certificates. */
+static bool valid_now(X509 *cert) {
+    return X509_cmp_current_time(X509_get0_notBefore(cert)) < 0 && X509_cmp_current_time(X509_get0_notAfter(cert)) > 0;
+}
+
+/* Loads every PEM certificate in `ca` as a trust anchor for client certificates. Refuses a file that
+ * could verify no client, because the server would then lock out every caller. */
 static bool add_client_cas(SSL_CTX *ctx, const uint8_t *ca, size_t ca_len, const report_t *r) {
     if (ca_len == 0 || ca_len > MAX_PEM) {
         report(r, SUBJECT_CLIENT_CA, "client CA file is empty or larger than 1 MiB", NULL);
@@ -396,7 +401,7 @@ static bool add_client_cas(SSL_CTX *ctx, const uint8_t *ca, size_t ca_len, const
     }
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
     int loaded = 0;
-    bool ok = false;
+    bool ok = false, usable = false;
     for (;;) {
         ERR_clear_error();
         X509 *one = PEM_read_bio_X509(bio, NULL, refuse_passphrase, NULL);
@@ -410,6 +415,13 @@ static bool add_client_cas(SSL_CTX *ctx, const uint8_t *ca, size_t ca_len, const
             }
             break;
         }
+        /* Needed for the partial chains below: without it, any certificate in the file would vouch for itself. */
+        if (X509_check_ca(one) == 0) {
+            X509_free(one);
+            report(r, SUBJECT_CLIENT_CA, "client CA file holds a certificate that is not a CA", NULL);
+            break;
+        }
+        usable = usable || valid_now(one);
         int added = X509_STORE_add_cert(store, one);
         X509_free(one);
         if (added != 1) {
@@ -420,8 +432,14 @@ static bool add_client_cas(SSL_CTX *ctx, const uint8_t *ca, size_t ca_len, const
     }
     BIO_free(bio);
     if (!ok) return false;
+    if (!usable) {
+        report(r, SUBJECT_CLIENT_CA, "client CA has expired or is not valid yet", NULL);
+        return false;
+    }
     X509_VERIFY_PARAM *param = SSL_CTX_get0_param(ctx);
-    if (X509_VERIFY_PARAM_set_purpose(param, X509_PURPOSE_SSL_CLIENT) != 1) {
+    /* An intermediate CA in the file is trusted without its root, as in Go and so in Kubernetes. */
+    if (X509_VERIFY_PARAM_set_purpose(param, X509_PURPOSE_SSL_CLIENT) != 1 ||
+        X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_PARTIAL_CHAIN) != 1) {
         report_ssl(r, SUBJECT_CLIENT_CA, "client certificates could not be required");
         return false;
     }
@@ -432,9 +450,11 @@ static bool add_client_cas(SSL_CTX *ctx, const uint8_t *ca, size_t ca_len, const
 
 /* True when the certificate carries `want` as its common name or as a DNS subject alternative name. */
 static bool cert_named(X509 *cert, const char *want) {
-    char cn[256];
+    /* `want` has at most 255 bytes, so a longer name that was cut to 256 never has the same length.
+     * The length also rules out a name that only looks equal because a NUL byte ends it early. */
+    char cn[257];
     int n = X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, cn, (int)sizeof cn);
-    if (n > 0 && strcasecmp(cn, want) == 0) return true;
+    if (n > 0 && (size_t)n == strlen(want) && strncasecmp(cn, want, (size_t)n) == 0) return true;
     GENERAL_NAMES *sans = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
     if (sans == NULL) return false;
     bool found = false;

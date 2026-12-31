@@ -285,14 +285,18 @@ spec:
   schedule: "*/5 * * * *"
   jobCommand: ["true"]
 EOF
+# TLS 1.3 refuses a client only after its side of the handshake is done. Closing the input at once can
+# end s_client before the alert arrives, so keep it open for a moment.
 address=$(kubectl -n webhooks get service webhook -o jsonpath='{.spec.clusterIP}')
 kubectl -n webhooks run probe --image="$PROBE_IMG" --image-pull-policy=Never --restart=Never --command -- \
-    /bin/sh -c "openssl s_client -connect ${address}:443 -servername webhook.webhooks.svc </dev/null"
+    /bin/sh -c "sleep 3 | openssl s_client -connect ${address}:443 -servername webhook.webhooks.svc"
 kubectl -n webhooks wait --for=jsonpath='{.status.containerStatuses[0].state.terminated}' pod/probe --timeout=40s >/dev/null
 probe_log=$(kubectl -n webhooks logs probe || true)
 if grep -E 'HTTP/|allowed' <<< "$probe_log" >/dev/null; then
     die "a Pod without a client certificate reached the webhook: $probe_log"
 fi
+# Without a connection, nothing was refused.
+grep -q '^CONNECTED' <<< "$probe_log" || die "the Pod could not connect to the webhook: $probe_log"
 if ! grep -Eiq 'alert|handshake failure|certificate required|errno' <<< "$probe_log"; then
     die "a Pod without a client certificate did not fail the handshake: $probe_log"
 fi

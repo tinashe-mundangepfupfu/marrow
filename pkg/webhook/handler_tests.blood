@@ -259,6 +259,13 @@ test "An admission review nested past what the parser reads is refused with the 
     assert refusal_of(handle_validate_raw(review) { _req => ValidationDecision.allow() }?)?.contains("nesting exceeds maximum depth")
     assert refusal_of(handle_validate_with_schema(review, marrow.schema.Schema.object())?)?.contains("nesting exceeds maximum depth")
 
+    // Around the depth where the parser gives up, no level may fall between the two checks.
+    for levels in 110..150 {
+        let near = "{\"spec\":${std.text.repeat("[", levels)}${std.text.repeat("]", levels)}}"
+        let edge = make_review_json("uid-bad", "CREATE", near, .None)
+        assert refusal_of(handle_validate_raw(edge) { _req => ValidationDecision.allow() }?)?.contains("nesting exceeds maximum depth")
+    }
+
     let stored = make_review_json("uid-bad", "UPDATE", "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx\"}}", .Some(deep))
     assert refusal_of(allow_widget(stored)?)?.contains("nesting exceeds maximum depth")
 }

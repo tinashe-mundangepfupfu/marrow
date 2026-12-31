@@ -47,21 +47,45 @@ def make_pair(name, *extra, key=("-newkey", "rsa:2048")):
        "-subj", "/CN=" + name, "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", *(extra or ("-days", "2")))
 
 
-def make_ca(name):
+def make_ca(name, *extra):
     sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-keyout", path(name + ".key"),
-       "-out", path(name + ".crt"), "-subj", "/CN=" + name, "-days", "2",
+       "-out", path(name + ".crt"), "-subj", "/CN=" + name, *(extra or ("-days", "2")),
        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
 
 
-def sign_client(name, ca, common_name, usage="clientAuth", dates=("-days", "2")):
-    """A certificate for `common_name`, signed by `ca`, with the given extended key usage."""
+def sign_client(name, ca, common_name, usage="clientAuth", dates=("-days", "2"), names=""):
+    """A certificate for `common_name`, signed by `ca`, with the given extended key usage and alternative names."""
     sh("openssl", "req", "-new", "-newkey", "rsa:2048", "-noenc", "-keyout", path(name + ".key"),
        "-out", path(name + ".csr"), "-subj", "/CN=" + common_name)
     ext = path(name + ".ext")
     with open(ext, "w") as f:
         f.write("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=" + usage + "\n")
+        if names:
+            f.write("subjectAltName=" + names + "\n")
     sh("openssl", "x509", "-req", "-in", path(name + ".csr"), "-CA", path(ca + ".crt"), "-CAkey", path(ca + ".key"),
        "-CAcreateserial", "-out", path(name + ".crt"), "-extfile", ext, *dates)
+
+
+def with_nul(name, source, common_name, ca):
+    """Copies the certificate `source` with the "@" of its common name turned into a NUL byte, signed again by `ca`."""
+    sh("openssl", "x509", "-in", path(source + ".crt"), "-outform", "DER", "-out", path(name + ".der"))
+    with open(path(name + ".der"), "rb") as f:
+        der = f.read()
+    # SEQUENCE { tbsCertificate, algorithm, signature }, each with a two-byte length. RSA-2048 signs with 256 bytes.
+    assert der[:2] == b"\x30\x82" and der[4:6] == b"\x30\x82"
+    end = 8 + int.from_bytes(der[6:8], "big")
+    name_bytes = common_name.encode()
+    assert der[4:end].count(name_bytes) == 1
+    tbs = der[4:end].replace(name_bytes, name_bytes.replace(b"@", b"\0"))
+    with open(path(name + ".tbs"), "wb") as f:
+        f.write(tbs)
+    sh("openssl", "dgst", "-sha256", "-sign", path(ca + ".key"), "-out", path(name + ".sig"), path(name + ".tbs"))
+    with open(path(name + ".sig"), "rb") as f:
+        signature = f.read()
+    with open(path(name + ".der"), "wb") as f:
+        f.write(der[:4] + tbs + der[end:-256] + signature)
+    sh("openssl", "x509", "-inform", "DER", "-in", path(name + ".der"), "-out", path(name + ".crt"))
+    shutil.copy(path(source + ".key"), path(name + ".key"))
 
 
 def install(directory, cert, key):
@@ -433,6 +457,12 @@ def client_certificates():
                 dates=("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"))
     sign_client("server-only", "client-ca", "apiserver", usage="serverAuth")
     sign_client("other-name", "client-ca", "someone-else")
+    # C reads this name as "apiserver", because a NUL byte ends a string there.
+    sign_client("cut-source", "client-ca", "apiserver@evil.example")
+    with_nul("cut-name", "cut-source", "apiserver@evil.example", "client-ca")
+    sign_client("dns-name", "client-ca", "someone-else", names="DNS:api.example,DNS:apiserver")
+    sign_client("second-name", "client-ca", "front-proxy")
+    sign_client("email-name", "client-ca", "someone-else", names="email:apiserver,URI:apiserver")
     with open(path("junk-ca"), "w") as f:
         f.write("junk\n")
 
@@ -442,21 +472,46 @@ def client_certificates():
                            "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0",
                            "--client-ca-path", path("junk-ca"))
     assert "client" in output.lower() or "PEM" in output, output
+    # A file that could verify nobody would lock out every caller.
+    make_ca("expired-ca", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z")
+    with open(path("client-ca.crt")) as f:
+        whole = f.read()
+    lines = whole.splitlines(keepends=True)
+    with open(path("half-broken-ca.crt"), "w") as f:
+        f.write(whole + "".join(lines[:2] + lines[4:]))  # the second certificate lacks two lines
+    for unusable, reason in (("expired-ca.crt", "has expired"), ("apiserver.crt", "not a CA"),
+                             ("half-broken-ca.crt", "not valid PEM")):
+        output = refused_start("--cert-path", directory + "/tls.crt", "--key-path", directory + "/tls.key",
+                               "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0",
+                               "--client-ca-path", path(unusable))
+        assert reason in output and "CA certificates that issue" in output, output
+    # Names alone check nobody, so the server must not start as if they did.
+    output = refused_start("--cert-path", directory + "/tls.crt", "--key-path", directory + "/tls.key",
+                           "--bind-addr", HOST + ":0", "--health-addr", HOST + ":0",
+                           "--client-names", "apiserver")
+    assert "client names need a client CA" in output, output
 
     ca_copy = tempfile.mkdtemp(dir=TMP)
     shutil.copy(path("client-ca.crt"), ca_copy + "/client-ca.crt")
     metrics_port = free_port()
-    with Server(extra=("--client-ca-path", ca_copy + "/client-ca.crt", "--client-names", "apiserver",
+    with Server(extra=("--client-ca-path", ca_copy + "/client-ca.crt", "--client-names", "apiserver, front-proxy",
                        "--metrics-addr", f"{HOST}:{metrics_port}")) as server:
+        assert "client_certificates=\"required\"" in server.log(), server.log()
         wait_for(lambda: server.health() == 200, 2, "health without a client certificate")
         good = client_context_with("apiserver.crt", "apiserver.key")
         check_review(server, "with-cert", context=good)
+        for name in ("dns-name", "second-name"):
+            check_review(server, name, context=client_context_with(name + ".crt", name + ".key"))
 
         handshake_refused(server, client_context())  # no certificate
         handshake_refused(server, client_context_with("stranger.crt", "stranger.key"))
         handshake_refused(server, client_context_with("expired-client.crt", "expired-client.key"))
         handshake_refused(server, client_context_with("server-only.crt", "server-only.key"))
         handshake_refused(server, client_context_with("other-name.crt", "other-name.key"))
+        handshake_refused(server, client_context_with("cut-name.crt", "cut-name.key"))
+        handshake_refused(server, client_context_with("email-name.crt", "email-name.key"))
+        # A refusal by name happens after the handshake, and has to show up all the same.
+        wait_for(lambda: "client certificate refused from 127.0.0.1" in server.log(), 25, "the refusal in the log")
         check_review(server, "still-good", context=good)
 
         # A CA the server cannot read leaves the previous one in service and is counted.
@@ -466,6 +521,12 @@ def client_certificates():
         wait_for(lambda: metric(metrics_port, "certwatcher_read_certificate_errors_total") > before, 25,
                  "the bad CA counted as a read error")
         check_review(server, "after-bad-ca", context=good)
+        # An expired CA parses, but in place of the working one it would shut out the API server.
+        before = metric(metrics_port, "certwatcher_read_certificate_errors_total")
+        shutil.copy(path("expired-ca.crt"), ca_copy + "/client-ca.crt")
+        wait_for(lambda: "client CA has expired" in server.log(), 25, "the expired CA in the log")
+        assert metric(metrics_port, "certwatcher_read_certificate_errors_total") > before
+        check_review(server, "after-expired-ca", context=good)
 
         # The same clients stay valid when the CA file grows by another CA.
         with open(path("client-ca.crt")) as first, open(path("other-ca.crt")) as second:
@@ -490,10 +551,28 @@ def client_certificates():
         worker.join()
         assert not failed, failed
         check_review(server, "after-ca", context=good)
-        # The other CA is trusted now, and a name that is not listed still is not.
         sign_client("from-other", "other-ca", "apiserver")
-        wait_for(lambda: review_allowed(server, client_context_with("from-other.crt", "from-other.key")), 20,
-                 "a client of the added CA")
+        other = client_context_with("from-other.crt", "from-other.key")
+        wait_for(lambda: review_allowed(server, other), 20, "a client of the added CA")
+        handshake_refused(server, client_context_with("other-name.crt", "other-name.key"))
+
+        # A CA that is taken out of the file is no longer trusted. That is how a leaked one is revoked.
+        shutil.copy(path("other-ca.crt"), ca_copy + "/client-ca.crt")
+        wait_for(lambda: not review_allowed(server, good), 20, "the removed CA to be refused")
+        handshake_refused(server, good)
+        check_review(server, "after-removal", context=other)
+
+    # An intermediate CA alone is enough, and trusts nothing else that its root issued.
+    sh("openssl", "req", "-new", "-newkey", "rsa:2048", "-noenc", "-keyout", path("middle.key"),
+       "-out", path("middle.csr"), "-subj", "/CN=middle")
+    with open(path("middle.ext"), "w") as f:
+        f.write("basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n")
+    sh("openssl", "x509", "-req", "-in", path("middle.csr"), "-CA", path("client-ca.crt"), "-CAkey", path("client-ca.key"),
+       "-CAcreateserial", "-out", path("middle.crt"), "-extfile", path("middle.ext"), "-days", "2")
+    sign_client("from-middle", "middle", "apiserver")
+    with Server(extra=("--client-ca-path", path("middle.crt"))) as server:
+        check_review(server, "from-middle", context=client_context_with("from-middle.crt", "from-middle.key"))
+        handshake_refused(server, good)
 
 
 def free_port():
