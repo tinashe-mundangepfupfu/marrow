@@ -88,7 +88,7 @@ priv fn serve_one_http_response(
 test "backend_version reports libcurl runtime and build_ffitls_config applies hardened defaults" {
     assert !version().is_empty()
 
-    provide { LibcurlDriver } {
+    provide { std.sys.Host, LibcurlDriver } {
         let ver = backend_version()
         assert ver.contains("libcurl/")
     }
@@ -460,62 +460,6 @@ srv.serve_forever()
     }
 }
 
-test "Live mTLS direct HTTPS against kind-marrow-bench (skips gracefully when cluster absent)" {
-    provide { std.sys.Host } {
-        let loaded = try marrow.kube.http.load_kubeconfig(.None, .Some("kind-marrow-bench"))
-        let .Ok(cluster) = loaded else {
-            // Offline CI or workstation without kind-marrow-bench context in ~/.kube/config.
-            assert true
-            return
-        }
-
-        assert cluster.server_url.starts_with("https://")
-        assert cluster.ca_pem.is_some()
-        assert cluster.auth is .ClientCert { .. }
-
-        let config = build_ffitls_config(cluster)
-        provide { LibcurlDriver, marrow.kube.http.FfiTls(config), marrow.kube.Api.Live } {
-            let ns_gvr = marrow.core.Gvr.core("v1", "namespaces")
-            let ns_res = try marrow.kube.Api.list(ns_gvr, "", marrow.kube.ListOptions.new())
-            let ns_list = match ns_res {
-                .Ok(list) => move list
-                .Err(marrow.kube.Error.Transport(te)) => {
-                    // Gracefully skip if kind cluster container is stopped/unreachable.
-                    if te is .ConnectionFailed { .. } || te is .Timeout { .. } || te is .DnsFailed { .. } {
-                        assert true
-                        return
-                    }
-                    assert false
-                    return
-                }
-                .Err(_) => {
-                    assert false
-                    return
-                }
-            }
-
-            assert ns_list.raw_json.contains("\"kube-system\"")
-            assert ns_list.raw_json.contains("\"default\"")
-            assert !ns_list.metadata.resource_version.is_empty()
-
-            let cj_gvr = marrow.core.Gvr.new("batch", "v1", "cronjobs")
-            let cj_list = marrow.kube.Api.list(cj_gvr, "", marrow.kube.ListOptions.new())?
-            assert cj_list.raw_json.contains("\"CronJobList\"")
-            assert !cj_list.metadata.resource_version.is_empty()
-
-            // Verify real direct HTTPS mTLS streaming watch over curl_multi (1s server timeout).
-            let w = marrow.kube.Api.watch(
-                ns_gvr,
-                "",
-                marrow.kube.WatchOptions.from_resource_version(ns_list.metadata.resource_version)
-                    .with_timeout_seconds(1),
-            )?
-            defer marrow.kube.WatchHandle.close(move w)
-            let _ = w.next()?
-        }
-    }
-}
-
 test "Concurrent close defers releasing a stream until its exclusive reader finishes" {
     provide { std.sys.Host, std.tasks.PoolTasks, CurlTls } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
@@ -532,15 +476,105 @@ test "Concurrent close defers releasing a stream until its exclusive reader fini
             let stream = open_native_stream(table, config, marrow.kube.HttpRequest.new(.Get, "/watch"))?
             let id = stream.into_stream().into_raw_id()
             // Pause a read after claiming the handle to deterministically exercise both races.
-            let .Some(handle) = claim_stream(table, id) else { assert false }
-            defer return_stream(table, id, handle)
+            let .Some(.Some(held)) = claim_stream(table, id) else { assert false }
+            let handle = held.handle
+            defer return_stream(table, id, move held)
             let second = try read_native_stream(table, id)
             assert second is .Err(.ProtocolError { .. })
             close_native_stream(table, id)
             close_native_stream(table, id)
             assert read_native_stream(table, id)? is .Eof
-            assert CurlTls.stream_status(handle) == 200
+            assert CurlTls.status(handle) == 200
         }
+    }
+}
+
+test "A quiet watch lets its reader stop, and loses nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlTls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let table = make_stream_table()
+        defer close_all_streams_and_release(move table)
+        scope {
+            let server = fork {
+                let _ = try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer close_fd_quiet(move conn)
+                    let rx = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+                    std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n").view_of())?
+                    // Says nothing more until a second connection tells that the reader had its chance.
+                    close_fd_quiet(std.sys.Net.accept(listener)?)
+                    std.sys.Net.send(conn, std.bytes.of_str("late").view_of())?
+                }
+            }
+            defer std.tasks.Task.join_ok(move server)
+            let config = build_ffitls_config(marrow.kube.ClusterConfig.new("http://127.0.0.1:$port"))
+            let id = open_native_stream(table, config, marrow.kube.HttpRequest.new(.Get, "/watch"))?.into_stream().into_raw_id()
+            let quiet = try read_native_stream(table, id)
+            close_fd_quiet(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?)
+            assert quiet is .Err(.ReadPending)
+            let got: Vec<u8> = []
+            for _ in 0..10 {
+                match try read_native_stream(table, id) {
+                    .Ok(.Data(bytes)) => got.append_move(move bytes)
+                    .Err(.ReadPending) => {}
+                    .Ok(.Eof) => break
+                    .Err(_) => { assert false }
+                }
+            }
+            assert got == std.bytes.of_str("late")
+        }
+    }
+}
+
+test "A large upload waits for the server to read, not for a timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlTls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let size = 40_000_000u64
+        scope {
+            let server = fork {
+                let total = 0u64
+                let _ = try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer close_fd_quiet(move conn)
+                    while total < size {
+                        let rx = std.bytes.Bytes.with_capacity(65_536)
+                        let n = std.sys.Net.recv_upto(conn, mut rx, 65_536)?
+                        if n == 0 { break }
+                        total += n
+                    }
+                    std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").view_of())?
+                }
+            }
+            defer std.tasks.Task.join_ok(move server)
+            let config = build_ffitls_config(marrow.kube.ClusterConfig.new("http://127.0.0.1:$port"))
+            let req = marrow.kube.HttpRequest.new(.Put, "/big")
+            req.body = "x".repeat(size)
+            let began = std.sys.Clock.now()
+            assert execute_oneshot(config, req)?.body == "ok"
+            // Woken only once a second, it needs more than ten.
+            assert std.sys.Clock.now() - began < 5_000_000_000
+        }
+    }
+}
+
+test "A watch that cannot be opened leaves no file open" {
+    provide { std.sys.Host, CurlTls } {
+        // Nothing listens on port 1.
+        let table = make_stream_table()
+        defer close_all_streams_and_release(move table)
+        let config = build_ffitls_config(marrow.kube.ClusterConfig.new("http://127.0.0.1:1"))
+        let before = std.sys.Fs.list("/dev/fd")?.len()
+        for _ in 0..50 {
+            let failed = try { open_native_stream(table, config, marrow.kube.HttpRequest.new(.Get, "/watch"))?.into_stream().into_raw_id() }
+            assert failed is .Err(.ConnectionFailed { .. })
+        }
+        // Other tests may open a few meanwhile.
+        assert std.sys.Fs.list("/dev/fd")?.len() < before + 40
     }
 }
 

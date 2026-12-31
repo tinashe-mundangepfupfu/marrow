@@ -103,6 +103,22 @@ class GrowthTest(unittest.TestCase):
         steady[-1] = 22
         self.assertEqual(self.problems([20] * 12, steady), [])
         self.assertEqual(len(self.problems([20] * 12, [21] * 6 + [22] * 6)), 1)
+
+    def test_requests_in_flight_do_not_hide_or_fake_a_leak(self):
+        def sampled(open_files):
+            busy = iter([6, 0, 3, 6, 1, 4, 2, 5] * 12)
+            read = lambda leaked: 15 + leaked + next(busy)
+            return [run.idle_descriptors(lambda: read(leaked), read(leaked)) for leaked in open_files]
+
+        self.assertEqual(sampled([0] * 12), [15] * 12)
+        self.assertEqual(self.problems([20] * 12, sampled([0] * 12)), [])
+        self.assertEqual(len(self.problems([20] * 12, sampled([0] * 9 + [1] * 3))), 1)
+
+    def test_a_different_mix_of_the_same_readings_is_no_growth(self):
+        self.assertEqual(self.problems([20] * 8, [17, 17, 13, 21, 21, 13, 21, 19]), [])
+        self.assertEqual(len(self.problems([20] * 8, [17, 17, 13, 21, 21, 13, 22, 20])), 1)
+
+    def test_a_short_run_takes_more_samples(self):
         self.assertEqual(run.soak_sample_secs(1, 10), 5)
         self.assertEqual(run.soak_sample_secs(5, 10), 10)
 

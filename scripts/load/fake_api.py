@@ -407,18 +407,26 @@ class Server(http.server.ThreadingHTTPServer):
         self.cluster.count("connection errors")
 
 
-def write_certificate(directory):
-    """Create a throwaway self-signed certificate for 127.0.0.1. Returns (cert, key) paths."""
-    cert, key, conf = directory / "ca.crt", directory / "tls.key", directory / "openssl.cnf"
+def write_certificate(directory, address="127.0.0.1", days=2, ca_name="marrow-fake-api"):
+    """Create a throwaway CA and a server certificate from it. Returns the server's (cert, key) paths.
+    With 0 `days` it expires at once."""
+    ca, ca_key, cert, key = (directory / name for name in ("ca.crt", "ca.key", "tls.crt", "tls.key"))
+    request, conf = directory / "tls.csr", directory / "openssl.cnf"
     conf.write_text(
-        "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=marrow-fake-api\n"
-        "[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n"
+        "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=%s\n"
+        "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\n"
+        "[server]\nsubjectAltName=IP:%s\nbasicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n" % (ca_name, address)
     )
-    subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-         "-config", str(conf), "-keyout", str(key), "-out", str(cert)],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+
+    def openssl(*args):
+        subprocess.run(["openssl", *map(str, args)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", 2, "-config", conf, "-extensions", "ca",
+            "-keyout", ca_key, "-out", ca)
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-config", conf, "-keyout", key, "-out", request)
+    openssl("x509", "-req", "-in", request, "-CA", ca, "-CAkey", ca_key, "-set_serial", secrets.randbits(63),
+            "-days", days, "-extfile", conf, "-extensions", "server", "-out", cert)
     key.chmod(0o600)
     return cert, key
 
@@ -469,9 +477,9 @@ def create_cronjob(cluster, name, jobs, ns="default"):
         })
 
 
-def start(directory, latency=0.0, port=0):
+def start(directory, latency=0.0, port=0, **certificate):
     """Start a server thread. Returns (cluster, server, kubeconfig path)."""
-    cert, key = write_certificate(directory)
+    cert, key = write_certificate(directory, **certificate)
     token = secrets.token_hex(16)
     write_token(directory, token)
     cluster = Cluster(token, latency)
