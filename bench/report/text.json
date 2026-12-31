@@ -30,7 +30,7 @@
   },
   {
    "title": "Kubebuilder is tuned",
-   "text": "Its cache drops managedFields, and its own status updates do not reconcile an object again. Marrow always works that way, Kubebuilder leaves it to you. With its defaults, Kubebuilder took 68 MiB and 0.65 s of CPU for 1,000 changes in an earlier run."
+   "text": "Its cache drops managedFields, and its own status updates do not reconcile an object again. Marrow always works that way, Kubebuilder leaves it to you. With its defaults, Kubebuilder took 68 MiB in an earlier run."
   },
   {
    "title": "Measured from outside",
@@ -67,7 +67,7 @@
   {
    "id": "memory",
    "tab": "Memory",
-   "title": "Memory. Solid is the process, dashed is the container with its cached files.",
+   "title": "Memory. Solid is the process, dashed is the container, which the limit applies to.",
    "marks": [
     {
      "x": 489,
@@ -84,18 +84,18 @@
      "text": "About twice as much for the same objects."
     },
     {
-     "x": 256,
-     "y": 225,
+     "x": 489,
+     "y": 560,
      "who": "marrow",
-     "title": "50 MiB for the container.",
-     "text": "Early on it holds cached files as well, and is above Kubebuilder's container. The kernel takes that memory back when something needs it, here at 22:43. Then about 23 MiB remain."
+     "title": "About 30 MiB for the container, then 23.",
+     "text": "It counts other things than the process does, so it can be lower."
     },
     {
-     "x": 653,
-     "y": 405,
-     "who": "both",
-     "title": "Marrow has already stopped here.",
-     "text": "Prometheus repeats the last value for some minutes."
+     "x": 795,
+     "y": 425,
+     "who": "kubebuilder",
+     "title": "38 to 49 MiB for the container.",
+     "text": "By this figure the gap is smaller: 31 against 40 MiB at 400 changes per second."
     }
    ]
   },
@@ -137,7 +137,7 @@
      "y": 440,
      "who": "marrow",
      "title": "The outage.",
-     "text": "Marrow uses 8% more CPU, and writes five times as many log lines meanwhile."
+     "text": "Marrow uses 9% more CPU, and writes five times as many log lines meanwhile."
     }
    ]
   },

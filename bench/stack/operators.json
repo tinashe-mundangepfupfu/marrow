@@ -771,7 +771,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum by (operator) (container_memory_working_set_bytes)",
+     "expr": "max by (operator) (max_over_time(container_memory_working_set_bytes[20s]))",
      "legendFormat": "{{operator}} container",
      "datasource": {
       "type": "prometheus",

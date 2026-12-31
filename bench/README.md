@@ -43,7 +43,7 @@ Take the screenshots in `report/shots` from Grafana again, and check the words a
 
 - Both run with the same manifests, except for the Role that each client needs, with the same limits, probes and node, 2 reconciles at a time, leader election, and without a limit on API requests. Only one runs at a time, and they take turns at going first.
 - The Go operator looks up the Jobs of a CronJob through an index, as the CronJob tutorial of Kubebuilder does. Marrow's cache has one built in.
-- Two settings that Kubebuilder leaves to you are on, because Marrow always works that way: the cache drops `managedFields`, and an operator's own status update does not reconcile the object again. In an earlier run without them, the Go operator took 68 MiB instead of 60 MiB, and 0.65 s of CPU for 1,000 changes instead of 0.63 s.
+- Two settings that Kubebuilder leaves to you are on, because Marrow always works that way: the cache drops `managedFields`, and an operator's own status update does not reconcile the object again. In an earlier run without them, the Go operator took 68 MiB instead of 60 MiB. CPU time cannot be compared between the two runs, because the computer was slower in the second one: Marrow needed 15% more for the same work.
 - Neither reconciles periodically.
 - The Jobs are suspended, so no other pods compete for the CPU.
 

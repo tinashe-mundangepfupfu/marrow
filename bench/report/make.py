@@ -23,10 +23,11 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 OPERATORS = ("marrow", "kubebuilder")
 STEP = 2  # seconds, as often as Prometheus reads the operators
+# Prometheus repeats the last value of a stopped container for 5 minutes, but not in max_over_time.
 LINES = [  # tab, title, unit, decimals, query, divisor
     ("CPU", "CPUs in use by the operator. The limit is half a CPU.", "CPU", 3, 'sum(rate(process_cpu_seconds_total{job="operators",operator="%s"}[8s]))', 1),
     ("Memory", "Memory of the process", "MiB", 0, 'max(process_resident_memory_bytes{job="operators",operator="%s"})', 2**20),
-    ("Container", "Memory of the container, which also counts cached files", "MiB", 0, 'max(container_memory_working_set_bytes{operator="%s"})', 2**20),
+    ("Container", "Memory of the container, which also counts cached files", "MiB", 0, 'max(max_over_time(container_memory_working_set_bytes{operator="%s"}[20s]))', 2**20),
     ("Reconciles", "Reconciles per second", "per second", 0, 'sum(rate(controller_runtime_reconcile_total{operator="%s"}[8s]))', 1),
     ("API requests", "Requests to the Kubernetes API per second", "per second", 0, 'sum(rate(rest_client_requests_total{operator="%s"}[8s]))', 1),
 ]

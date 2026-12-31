@@ -4,6 +4,8 @@ The same CronJob operator, 3 runs each, with 500m CPU, 512Mi memory and 2 reconc
 
 Marrow `v0.5.0-12-gf0f6399`, Blood 0.0.28, controller-runtime v0.25.3, go1.27.5, Kubernetes v1.37.0 on kind, arm64, 15 CPUs for Docker.
 
+Rounds 2 and 3 ran after a pause of 5 minutes, with a script that calls the same functions. A check of the benchmark itself had stopped the run, because it looked for CPU throttling in too short a time.
+
 ## Start
 
 | | Marrow | Kubebuilder |

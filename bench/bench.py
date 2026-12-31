@@ -330,6 +330,9 @@ def report(results, directory):
              "%(objects)d CronJobs with %(jobs)d Jobs each. Every number is the median, with the smallest and largest in brackets." % info, "",
              "Marrow `%(commit)s`, Blood %(blood)s, controller-runtime %(controller_runtime)s, %(go)s, Kubernetes %(kubernetes)s on kind, %(machine)s." % info, ""]
 
+    if info.get("note"):
+        lines += [info["note"], ""]
+
     def table(title, rows, note=""):
         lines.extend(["## " + title, ""] + ([note, ""] if note else []) + ["| | Marrow | Kubebuilder |", "|---|--:|--:|"])
         for phase, what, value, form in rows:
