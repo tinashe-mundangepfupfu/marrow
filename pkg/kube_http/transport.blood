@@ -81,7 +81,7 @@ priv fn build_client_request(
     req: marrow.kube.HttpRequest,
     streaming: bool,
 ) -> http.ClientRequest fails { marrow.kube.TransportError } {
-    validate_blood_http_config(cfg)?
+    if cfg.server_url.starts_with("https://") { validate_awslc_config(cfg)? } else { validate_plain_http_config(cfg)? }
     let full_url = join_server_url(cfg.server_url, req.path_and_query)
     let out = http.ClientRequest.new(map_http_method(req.method), full_url)
 
@@ -116,7 +116,7 @@ priv fn build_client_request(
                 }
             }
             .ClientCert { .. } => {
-                // Already rejected by `validate_blood_http_config`.
+                // Refused above.
             }
         }
     }
@@ -480,7 +480,7 @@ priv fn reactor_close_body(
     mut core: http.ClientReactorCore,
     move body: http.BodyHandle,
     mode: http.ClientReactorCore.CloseMode,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let _ = core.submit_close(move body, mode, std.sys.Clock.now()) catch {
         http.ClientError.Request { .. } | http.ClientError.Response { .. } => http.ClientReactorCore.Close.Closed
     }
@@ -489,7 +489,7 @@ priv fn reactor_close_body(
 priv fn reactor_discard_event(
     mut core: http.ClientReactorCore,
     move ev: http.ReactorEvent,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     match move ev {
         .Opened { response, .. } => {
             let (_, _, body) = http.OpenedResponse.into_parts(move response)
@@ -505,7 +505,7 @@ priv fn reactor_discard_event(
 priv fn reactor_discard_events(
     mut core: http.ClientReactorCore,
     move events: Vec<http.ReactorEvent>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     while !events.is_empty_linear() {
         let ev_res = try events.pop_linear()
         if move ev_res is .Ok(ev) {
@@ -520,7 +520,7 @@ priv fn reactor_discard_events(
 priv fn reactor_drive_open(
     mut core: http.ClientReactorCore,
     move prep: http.PreparedOpen,
-) -> http.OpenedResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { marrow.kube.TransportError } {
+) -> http.OpenedResponse needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { marrow.kube.TransportError } {
     let _ticket = core.submit_open(move prep, std.sys.Clock.now()) catch {
         err => fail map_client_error(err)
     }
@@ -561,7 +561,7 @@ priv fn reactor_drive_read(
     handle: http.BodyHandle,
     streaming: bool,
     resume: bool,
-) -> http.ClientBodyChunk needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { marrow.kube.TransportError } {
+) -> http.ClientBodyChunk needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { marrow.kube.TransportError } {
     if !resume {
         core.submit_read(handle, STREAM_READ_CHUNK_BYTES, std.sys.Clock.now()) catch {
             err => fail map_client_error(err)
@@ -616,7 +616,7 @@ priv linear struct LiveReactorStream {
 
 priv fn close_live_reactor_stream(
     move st: LiveReactorStream,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let LiveReactorStream { core, handle, pending: _ } = move st
     match move handle {
         .Some(h) => {
@@ -629,7 +629,7 @@ priv fn close_live_reactor_stream(
 
 priv fn close_opt_live_stream(
     move opt: Option<LiveReactorStream>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     match move opt {
         .Some(st) => close_live_reactor_stream(move st)
         .None => {}
@@ -650,7 +650,7 @@ priv fn live_stream_table_new() -> LiveStreamTable {
 
 priv fn drain_live_stream_table(
     move table: LiveStreamTable,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let LiveStreamTable { streams, closed: _ } = move table
     Vec.drain_with<Option<LiveReactorStream>>(move streams, { move opt =>
         close_opt_live_stream(move opt)
@@ -659,7 +659,7 @@ priv fn drain_live_stream_table(
 
 priv fn release_live_stream_table(
     move shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     std.sync.Shared.release_mutex_with<LiveStreamTable>(move shared, { move tbl =>
         drain_live_stream_table(move tbl)
     })
@@ -736,7 +736,7 @@ priv fn live_table_mark_closed(
 priv fn live_execute_request(
     cfg: marrow.kube.ClusterConfig,
     req: marrow.kube.HttpRequest,
-) -> marrow.kube.HttpResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+) -> marrow.kube.HttpResponse needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
     let reactor_cfg = build_reactor_config(cfg)
     let core = try { http.ClientReactorCore.open(reactor_cfg)? } catch {
         std.sys.IoError { kind, path } => fail marrow.kube.TransportError.IoFailed {
@@ -805,7 +805,7 @@ priv fn live_open_stream(
     cfg: marrow.kube.ClusterConfig,
     shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
     req: marrow.kube.HttpRequest,
-) -> marrow.kube.OpenedStream needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+) -> marrow.kube.OpenedStream needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
     let reactor_cfg = build_reactor_config(cfg)
     let core = try { http.ClientReactorCore.open(reactor_cfg)? } catch {
         std.sys.IoError { kind, path } => fail marrow.kube.TransportError.IoFailed {
@@ -841,7 +841,7 @@ priv fn live_open_stream(
 priv fn live_read_stream(
     shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
     id: u64,
-) -> marrow.kube.StreamChunk needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { marrow.kube.TransportError } {
+) -> marrow.kube.StreamChunk needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { marrow.kube.TransportError } {
     if !live_table_is_known(shared, id) {
         fail marrow.kube.TransportError.StreamClosed {
             detail: "unknown live HTTP stream id $id",
@@ -908,47 +908,100 @@ priv fn live_read_stream(
 priv fn live_close_stream(
     shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
     id: u64,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
     let opt = live_table_mark_closed(shared, id)
     close_opt_live_stream(move opt)
 }
 
-/// Live `marrow.kube.Transport` layer backed by Blood's `pkg/http` + `pkg/http/tls` reactor
-/// configured from `config` (`FR-221`, `DX-203`).
+/// The TLS service these functions need cannot be used by a plain-HTTP request, so give them the
+/// one that refuses everything.
+priv fn plain_request(
+    cfg: marrow.kube.ClusterConfig,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.HttpResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+    provide { tls.Disabled } { live_execute_request(cfg, req)? }
+}
+
+priv fn plain_open_stream(
+    cfg: marrow.kube.ClusterConfig,
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.OpenedStream needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
+    provide { tls.Disabled } { live_open_stream(cfg, shared, req)? }
+}
+
+priv fn plain_read_stream(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    id: u64,
+) -> marrow.kube.StreamChunk needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { marrow.kube.TransportError } {
+    provide { tls.Disabled } { live_read_stream(shared, id)? }
+}
+
+priv fn plain_close_stream(
+    shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+    id: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    provide { tls.Disabled } { live_close_stream(shared, id) }
+}
+
+priv fn plain_release_streams(
+    move shared: std.sync.Shared<std.sync.Mutex<LiveStreamTable>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { tls.Disabled } { release_live_stream_table(move shared) }
+}
+
+/// `marrow.kube.Transport` over plain HTTP, for `kubectl proxy` and tests. It refuses an `https://`
+/// server when it is provided: use `FfiTls` with a driver for that.
 ///
-/// Validates `config` eagerly via `validate_blood_http_config`, permits private IPs (for `kubectl
-/// proxy` and in-cluster Service IPs), enables plain HTTP only when `config.server_url` starts
-/// with `http://`, and automatically trusts `config.ca_pem` when `.Some(...)` (falling back to
-/// `std.sys.TlsRoots` when `.None`).
-///
-/// Exposes zero `http.*` or `tls.*` types in its public signature (`AC-UPG-01`).
-///
-/// Refreshes a bearer token from `config.token_file` the same way as `FfiTls`.
-///
-/// Note (`DEBT-004`): Blood `v0.0.26` `pkg/tls` is pre-alpha and unaudited; use `kubectl proxy`
-/// or Phase 6 `Transport.FfiTls` when audited production TLS is required.
+/// Permits private IPs, and refreshes a bearer token from `config.token_file` the same way as
+/// `FfiTls`.
 pub layer BloodHttp(
     config: marrow.kube.ClusterConfig,
 ): marrow.kube.Transport needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { marrow.kube.TransportError } {
-    let validated: () = validate_blood_http_config(config)?
+    let validated: () = validate_plain_http_config(config)?
     let token: TokenSource = token_source_new(config)
     defer token_source_close(move token)
     let streams: std.sync.Shared<std.sync.Mutex<LiveStreamTable>> = std.sync.Shared.new_mutex<LiveStreamTable>(live_stream_table_new())
-    defer release_live_stream_table(move streams)
+    defer plain_release_streams(move streams)
 
     fn request(req: marrow.kube.HttpRequest) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
         let sent = authorize(token, req)
-        let resp = live_execute_request(config, sent.req)?
+        let resp = plain_request(config, sent.req)?
         if !should_retry_auth(token, sent, resp.status) { return resp }
-        live_execute_request(config, authorize(token, req).req)?
+        plain_request(config, authorize(token, req).req)?
     }
 
     fn open_stream(req: marrow.kube.HttpRequest) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
         let sent = authorize(token, req)
-        let opened = live_open_stream(config, streams, sent.req)?
+        let opened = plain_open_stream(config, streams, sent.req)?
         if !should_retry_auth(token, sent, opened.status()) { return move opened }
-        live_close_stream(streams, opened.into_stream().into_raw_id())
-        live_open_stream(config, streams, authorize(token, req).req)?
+        plain_close_stream(streams, opened.into_stream().into_raw_id())
+        plain_open_stream(config, streams, authorize(token, req).req)?
+    }
+
+    fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
+        plain_read_stream(streams, id)?
+    }
+
+    fn close_stream(id: u64) {
+        plain_close_stream(streams, id)
+    }
+}
+
+priv layer AwsLcDriverImpl: FfiTlsDriver needs {
+    tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+} {
+    let streams: std.sync.Shared<std.sync.Mutex<LiveStreamTable>> = std.sync.Shared.new_mutex<LiveStreamTable>(live_stream_table_new())
+    defer release_live_stream_table(move streams)
+
+    fn execute(config: FfiTlsConfig, req: marrow.kube.HttpRequest) -> marrow.kube.HttpResponse fails { marrow.kube.TransportError } {
+        validate_awslc_config(config.cluster)?
+        live_execute_request(config.cluster, req)?
+    }
+
+    fn open_stream(config: FfiTlsConfig, req: marrow.kube.HttpRequest) -> marrow.kube.OpenedStream fails { marrow.kube.TransportError } {
+        validate_awslc_config(config.cluster)?
+        live_open_stream(config.cluster, streams, req)?
     }
 
     fn read_stream(id: u64) -> marrow.kube.StreamChunk fails { marrow.kube.TransportError } {
@@ -959,3 +1012,11 @@ pub layer BloodHttp(
         live_close_stream(streams, id)
     }
 }
+
+/// `FfiTlsDriver` over Blood's HTTP client and AWS-LC, which is linked statically. The host needs no
+/// TLS library, on Linux and on macOS.
+///
+/// TLS 1.3 only. It has no client certificates and always verifies the server, so it refuses a
+/// cluster that `validate_awslc_config` refuses. Provide it in `main`, in place of
+/// `marrow.kube.ffitls.LibcurlDriver`.
+pub layer AwsLcDriver = { tls.awslc.Sys, tls.awslc.Live, AwsLcDriverImpl }

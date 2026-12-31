@@ -464,7 +464,7 @@ test "AC-604: Suspend suppresses spawning, invalid schedule marks Ready=False, d
                 assert marrow.kube.get_opt<marrow.k8s.Job>("default", "cleanup-me-300")?.is_some()
 
                 // Delete CronJob -> finalizer blocks immediate removal until cleanup deletes owned Jobs.
-                marrow.kube.delete<CronJob>("default", "cleanup-me", marrow.kube.DeleteOptions.new())?
+                marrow.kube.delete<CronJob>("default", "cleanup-me")?
                 let deleting = marrow.kube.get<CronJob>("default", "cleanup-me")?
                 assert deleting.metadata.is_deleting()
 
@@ -618,7 +618,7 @@ test "reconciling one CronJob never decodes Jobs of other owners" {
             "6",
         )
         provide { marrow.kube.Api.Memory(cluster), marrow.ctrl.ApiCached(cache) } {
-            assert (try marrow.kube.list<marrow.k8s.Job>("default", marrow.kube.ListOptions.new())).is_err()
+            assert (try marrow.kube.list<marrow.k8s.Job>("default")).is_err()
             let owned = list_owned_jobs(seeded)?
             assert owned.len() == 1
             assert owned[0].metadata.name == own.metadata.name

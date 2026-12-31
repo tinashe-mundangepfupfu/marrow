@@ -8,6 +8,8 @@ Package {
         Dep { name: "marrow_kube", caps: [] }
         Dep { name: "marrow_kube_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "marrow_kube_ffitls", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        // Provided in main through marrow.kube.http.AwsLcDriver, which needs it to be named here.
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
         Dep { name: "marrow_ctrl", caps: [] }
         Dep { name: "marrow_ctrl_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "marrow_example_cronjob", caps: [] }

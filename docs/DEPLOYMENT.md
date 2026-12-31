@@ -4,7 +4,7 @@ This pre-alpha example manages `batch.example.io/v1` CronJobs. It creates native
 
 ## Try it locally
 
-Use Blood 0.0.26, Clang 16+, libcurl headers, Python 3, GNU Make, Docker with BuildKit, kubectl with Kustomize, kind and Helm. See the [build instructions](../README.md#quickstart). Run commands from the repository root.
+Use Blood 0.0.28, Clang 16+, libcurl headers, Python 3, GNU Make, Docker with BuildKit, kubectl with Kustomize, kind and Helm. See the [build instructions](../README.md#quickstart). Run commands from the repository root.
 
 ```sh
 blood pkg fetch
@@ -37,9 +37,9 @@ Remove custom resources while their manager can still process finalizers. Undepl
 
 ## Failures
 
-Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `controller_runtime_reconcile_errors_total` counts them. A cleared quota, permission or conflict needs no restart. After a burst of 100, all retries together run at 10 per second (`RateLimiterConfig`), so when an outage fails thousands of reconciles, the backlog takes minutes to clear.
+Each failed reconcile is written to the container log with its key and the API server's message, then retried with exponential backoff up to about 17 minutes. `controller_runtime_reconcile_errors_total` counts them. A cleared quota, permission or conflict needs no restart. The delay starts at 5 ms and doubles with each failure of the same object, so after an outage it can take about as long as the outage lasted until everything is retried. In the first minute each failing object is retried about 14 times and writes roughly 2.4 kB of log. `RateLimiterConfig` can also limit the retries of all objects together. That is off, because it keeps a large backlog waiting for minutes, and its objects in memory.
 
-One reconcile may take 30 seconds (`--reconcile-timeout-secs`) and two run at the same time (`--concurrency`).
+One reconcile may take 30 seconds (`--reconcile-timeout-secs`, which a request that gets no answer can overrun until its own limit of 30 seconds) and two run at the same time (`--concurrency`).
 
 ## Replicas and leader election
 

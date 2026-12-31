@@ -1,4 +1,4 @@
-# Upgrading Blood in Marrow (`0.0.26` → `1.0`)
+# Upgrading Blood in Marrow (`0.0.28` → `1.0`)
 
 > **Policy Reference:** [`docs/REQUIREMENTS.md`](./REQUIREMENTS.md) — Section 6 (`NFR-UPG-01` – `NFR-UPG-05`, `AC-UPG-01` – `AC-UPG-04`, Debt Register).  
 > **Goal:** Upgrade the pinned Blood toolchain safely in a single PR with **zero breaking changes** to downstream user operators.
@@ -32,6 +32,9 @@ blood toolchain list
 
 ### 3. Bump the Single Toolchain Pin & Refresh Dependencies
 Edit **only** root [`workspace.blood`](../workspace.blood) (`NFR-UPG-03` — never duplicate `toolchain:` in member `package.blood` files):
+
+The same change has to update the downloads and digests in `Dockerfile` and `scripts/ci-tools.sh`, and the defaults in `cmd/marrow`. `scripts/toolchain-pins.sh` checks that they agree.
+
 ```blood
 Workspace {
     members: ["pkg/core", "pkg/schema", ...]
@@ -98,7 +101,16 @@ Open [`docs/REQUIREMENTS.md`](./REQUIREMENTS.md#63-blood-pre-10-debt-register) a
 - Update the `Target Toolchain` header in `docs/REQUIREMENTS.md`.
 
 ### 9. Commit & Ship
-Commit the upgrade as a self-contained PR (`workspace.blood`, `package.lock`, localized internal adapter updates, and `docs/REQUIREMENTS.md` Debt Register updates). Include a one-line downstream migration note confirming whether user operators require any changes (expected: **none — bump Marrow and run `marrow doctor`**).
+Commit the upgrade as a self-contained PR (`workspace.blood`, `package.lock`, localized internal adapter updates, and `docs/REQUIREMENTS.md` Debt Register updates). Include a one-line downstream migration note confirming whether user operators require any changes (at best none in `pkg/reconciler`; the generated files always carry the version, see [Upgrade an operator project](#upgrade-an-operator-project)).
+
+### Notes from the `0.0.26` → `0.0.28` upgrade
+
+A project that an earlier `marrow init` made does need changes this time. See [Upgrade an operator project](#upgrade-an-operator-project).
+
+- Every root `Grant` in `workspace.blood` needs `source: .Blood`.
+- HTTP functions that can open a connection now need a `tls.Tls` service. That stays inside `pkg/kube_http`: `BloodHttp` provides `tls.Disabled` and refuses `https://`, and `AwsLcDriver` provides AWS-LC.
+- The manager program parses its flags first and then provides `LibcurlDriver` or `AwsLcDriver` in `main`. For the second one its `package.blood` has to list `tls.awslc`.
+- The first build downloads the AWS-LC archive from `anoma.ly`, checked against a SHA-256 digest that Blood pins. A build without network access has to run `blood pkg fetch` before.
 
 ### Notes from the `0.0.23` → `0.0.26` upgrade
 
@@ -109,17 +121,55 @@ Commit the upgrade as a self-contained PR (`workspace.blood`, `package.lock`, lo
 
 ---
 
+## Upgrade an Operator Project
+
+The version of Blood is in several generated files: `workspace.blood`, `marrow.json` and the `Dockerfile`, which also has the digests. If one of them stays behind, the image does not build, or a later `marrow create` puts the old version back. So generate them again instead of editing each one. Your types and reconcilers in `pkg/reconciler` stay as they are.
+
+1. Commit your project, so that `git diff` shows what the next steps change.
+2. Install the new Blood, build the new `marrow`, and set `MARROW` to the new Marrow checkout.
+3. In an empty directory, repeat the commands that made your project, with the new `marrow`. `marrow.json` lists the name, the domain, every API and every webhook:
+   ```sh
+   fresh=$(mktemp -d)
+   marrow init --domain example.io --name my-op --dir "$fresh"
+   marrow create api --group shop --version v1 --kind Order --dir "$fresh"
+   marrow create webhook --group shop --version v1 --kind Order --defaulting --validating --dir "$fresh"
+   ```
+4. From your project, take over the generated files, but not `pkg/`:
+   ```sh
+   cp -R "$fresh/workspace.blood" "$fresh/marrow.json" "$fresh/Dockerfile" "$fresh/cmd" .
+   git diff workspace.blood marrow.json Dockerfile cmd
+   ```
+   If you had changed one of them yourself, put your change back in. Your `README.md` still names the old versions. Copy that too if you never edited it.
+5. Replace the Marrow packages. Others in `vendor/` stay as they are:
+   ```sh
+   : "${MARROW:?set it to your Marrow checkout}"
+   for pkg in vendor/*/; do
+       pkg=${pkg%/}; from="$MARROW/pkg/${pkg#vendor/}"
+       if [ -d "$from" ]; then rm -r "$pkg" && cp -R "$from" vendor/; fi
+   done
+   blood pkg lock
+   ```
+6. Check the result, then build the image as before:
+   ```sh
+   marrow gen manifests
+   blood check
+   marrow verify
+   marrow doctor
+   ```
+
+---
+
 ## Test Tiers & Execution Modes
 
-Blood `0.0.26` separates native binary tests from deterministic VM-fiber tests. Choosing the right execution tier keeps inner-loop feedback fast while preserving formal verification soundness:
+Blood `0.0.28` separates native binary tests from deterministic VM-fiber tests. Choosing the right execution tier keeps inner-loop feedback fast while preserving formal verification soundness:
 
 | Mode | Command | Compilation / Engine | Best Used For | Notes & Constraints |
 |---|---|---|---|---|
 | **Default test run** | `blood test [TARGET]` | Automatic engine selection | Fast inner-loop unit tests across all packages (`pkg/core`, `pkg/schema`, `pkg/kube`, `cmd/marrow`, `@budget(max_heap_allocs: 0)` guards). | Blood selects the engine for each test. Use `--engine native` to require native execution on a compatible target. |
-| **Deterministic VM** | `blood test --engine vm [TARGET]` | Blood VM + deterministic scheduler | Required for `std.tasks.Tasks.Deterministic`, `std.tasks.SimClock` virtual-time fiber interleavings, and `marrow.verify` exhaustive formal proofs (`pkg/cron`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`). | Supports `--seed N` and `--replay bt1_...` for 100% reproducible counterexamples. Cannot be combined with `--release` in Blood `0.0.26`. |
-| **Native Release** | `blood test --release [TARGET]` | Native `--release` (`-O2`) | Release-optimized verification of pure/native packages, hot-path codecs, and allocation budgets (`pkg/core`, `pkg/schema`, `cmd/marrow`). | By design in Blood `0.0.26`, `--release` refuses VM-fiber (`Tasks.Deterministic`/`SimClock`) tests — target native packages or run VM suites separately. |
+| **Deterministic VM** | `blood test --engine vm [TARGET]` | Blood VM + deterministic scheduler | Required for `std.tasks.Tasks.Deterministic`, `std.tasks.SimClock` virtual-time fiber interleavings, and `marrow.verify` exhaustive formal proofs (`pkg/cron`, `pkg/ctrl`, `pkg/verify`, `pkg/webhook`, `examples/cronjob`). | Supports `--seed N` and `--replay bt1_...` for 100% reproducible counterexamples. Cannot be combined with `--release` in Blood `0.0.28`. |
+| **Native Release** | `blood test --release [TARGET]` | Native `--release` (`-O2`) | Release-optimized verification of pure/native packages, hot-path codecs, and allocation budgets (`pkg/core`, `pkg/schema`, `cmd/marrow`). | By design in Blood `0.0.28`, `--release` refuses VM-fiber (`Tasks.Deterministic`/`SimClock`) tests — target native packages or run VM suites separately. |
 
-The VM gate covers all nine capability-free packages. Blood 0.0.26 needs an explicit simulated clock read in the Kubernetes service tests to select the deterministic runtime. Without it, the VM refuses the in-memory and scripted cases as host effects. Use `blood test pkg/kube` or `blood test --engine vm pkg/kube` for all 18 cases. Forcing `--engine native` refuses the 13 simulated cases. A native-only subset such as `blood test --engine native pkg/kube/types_tests.blood` remains available.
+The VM gate covers all nine capability-free packages. Blood 0.0.28 needs an explicit simulated clock read in the Kubernetes service tests to select the deterministic runtime. Without it, the VM refuses the in-memory and scripted cases as host effects. Use `blood test pkg/kube` or `blood test --engine vm pkg/kube` for all cases. Forcing `--engine native` refuses the simulated ones, which are most of them. A native-only subset such as `blood test --engine native pkg/kube/types_tests.blood` remains available.
 
 ### Using `marrow verify` Across Modes
 

@@ -97,7 +97,7 @@ priv fn is_valid_key_pem(pem: str) -> bool {
 
 /// Validates an `FfiTlsConfig` before establishing any Kubernetes API connection.
 ///
-/// Unlike `validate_blood_http_config` (`DEBT-005`), this validator explicitly accepts:
+/// Unlike `validate_awslc_config` (`DEBT-005`), this validator explicitly accepts:
 /// - `AuthConfig.ClientCert { cert_pem, key_pem }` (validating certificate and private-key PEM markers),
 /// - custom `ca_pem` bundles (validating certificate PEM markers), and
 /// - explicit opt-in `insecure_skip_tls_verify: true`.

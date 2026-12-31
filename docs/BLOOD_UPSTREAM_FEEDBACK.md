@@ -153,3 +153,17 @@ Allow non-capturing `fn(A) -> B fails { E }` function pointer types in struct fi
 On `0.0.25`, the two-test example in [#10751](https://github.com/anomalyco/blood/issues/10751) passes with `blood test`. With `blood test --release`, the arithmetic test passes and the virtual-time test is refused. Blood already emits a direct diagnostic for the incompatible `--engine vm --release` combination.
 
 Marrow routes individual targets through `marrow verify`. The [upgrade guide](./UPGRADING_BLOOD.md#test-tiers--execution-modes) lists the separate commands and documents the simulated clock workaround tracked in [#10750](https://github.com/anomalyco/blood/issues/10750).
+
+---
+
+## 7. `DEBT-010`: C Calls that Wait Keep a Pool Slot
+
+`std.tasks.PoolTasks` runs as many tasks at once as the process has CPUs. A Blood wait gives its slot to another task, a C call does not. `std.sys.Fs` and the DNS lookup use `std.rt.enter_blocking` and `std.rt.exit_blocking` around such calls, but both are unbound names in a package.
+
+With libcurl waiting inside C, an operator with two busy watches and one CPU ran 3 reconciles per second instead of about 380. With 3 CPUs or more nothing was wrong.
+
+### Current Marrow Workaround
+The C code only does what is possible without waiting. It returns the sockets and the time to wait, and Blood waits with `std.sys.Poll`.
+
+### Concrete Proposal
+A public bracket for C calls that wait, for example an attribute on an `extern service` operation, or a lint for C calls that hold a slot for long.

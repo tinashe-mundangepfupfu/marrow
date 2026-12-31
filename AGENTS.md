@@ -6,7 +6,7 @@ Marrow is a framework for Kubernetes operators, written in Blood. The toolchain 
 
 - Ask the owner before you push, open or merge a pull request, tag, publish, or change GitHub settings.
 - Never commit, edit, or delete `docs/SECURITY_AUDIT.html`, and never commit `docs/handover/`.
-- Never touch the kind cluster `marrow-bench` or the containers `marrow-grafana` and `marrow-prometheus`. Remove only what you created, by its exact name.
+- Remove only clusters, containers and images that you created, by their exact names.
 - Run `export KUBECONFIG=/nonexistent` before `blood test`, so that no test can reach a real cluster.
 - No personal paths in tracked files. CI searches for them.
 - Do not weaken a check to make it pass. Do not report a check that you did not run.
