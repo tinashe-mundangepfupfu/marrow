@@ -28,6 +28,7 @@ unset HELM_KUBECONTEXT HELM_KUBEAPISERVER HELM_KUBETOKEN HELM_KUBECAFILE
 suffix=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
 cluster="marrow-e2e-$suffix"
 next="$IMG-next-$suffix"
+probe="marrow-e2e-probe:$suffix"  # The image of the operator has no shell and no openssl.
 ns=marrow-system
 sampler=
 k() { kubectl --context "kind-$cluster" --request-timeout=20s -n "$ns" "$@"; }
@@ -47,7 +48,7 @@ cleanup() {
         k get events --sort-by=.metadata.creationTimestamp | tail -40 || true
     fi
     kind delete cluster --name "$cluster" --kubeconfig "$KUBECONFIG" || rc=1
-    docker image rm "$next" >/dev/null 2>&1 || true
+    docker image rm "$next" "$probe" >/dev/null 2>&1 || true
     rm -rf "$tmp"
     exit "$rc"
 }
@@ -164,7 +165,7 @@ metadata: {name: blocked}
 spec:
   schedule: "* * * * *"
   jobImage: "$IMG"
-  jobCommand: ["/bin/true"]
+  jobCommand: ["/manager", "--version"]
 YAML
     eventually 90 failure_logged
     [[ "$(job_count blocked)" == 0 ]]
@@ -214,7 +215,7 @@ spec:
   successfulJobsHistoryLimit: 100
   failedJobsHistoryLimit: 100
   jobImage: "$IMG"
-  jobCommand: ["/bin/true"]
+  jobCommand: ["/manager", "--version"]
 YAML
     k wait --for=condition=Ready "$crd/tick" --timeout=60s
     uid=$(k get "$crd/tick" -o jsonpath='{.metadata.uid}')
@@ -428,7 +429,7 @@ probe_webhook() {
     local address
     address=$(k get service "$hook" -o jsonpath='{.spec.clusterIP}')
     [[ -n "$address" ]] || die "the webhook Service has no address"
-    k run "$1" --image="$IMG" --restart=Never --command -- \
+    k run "$1" --image="$probe" --image-pull-policy=Never --restart=Never --command -- \
         timeout 8 openssl s_client -connect "$address:443" >/dev/null
     k wait --for=jsonpath='{.status.containerStatuses[0].state.terminated}' "pod/$1" --timeout=40s >/dev/null
     if [[ "$(k logs "$1")" == *'BEGIN CERTIFICATE'* ]]; then echo connected; else echo blocked; fi
@@ -517,6 +518,11 @@ k version
 # kind waits for the control plane only. Both replicas would land on the first worker that is ready.
 k wait --for=condition=Ready nodes --all --timeout=120s
 kind load docker-image --name "$cluster" "$IMG"
+if [[ $scenario == webhook || $scenario == all ]]; then
+    { grep -m1 '^FROM debian:' Dockerfile | sed 's/ AS .*//'
+      echo 'RUN apt-get update && apt-get install -y --no-install-recommends openssl'; } | docker build --quiet -t "$probe" - >/dev/null
+    kind load docker-image --name "$cluster" "$probe"
+fi
 
 if [[ $scenario != installer ]]; then
     ns=marrow-helm
