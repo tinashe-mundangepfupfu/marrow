@@ -1,7 +1,7 @@
 namespace marrow.cli
 
 priv const PROJECT_CONFIG_FILE: str = "marrow.json"
-priv const DEFAULT_TOOLCHAIN: str = "0.0.26"
+priv const DEFAULT_TOOLCHAIN: str = "0.0.28"
 
 @derive(std.Eq, std.Show)
 priv struct CliError {
@@ -221,7 +221,7 @@ priv fn validate_domain(domain: str) fails { CliError } {
 
 priv fn validate_toolchain(toolchain: str) fails { CliError } {
     if toolchain.trim().is_empty() {
-        fail cli_error("toolchain version must not be empty", "pass a toolchain version such as --toolchain 0.0.26")
+        fail cli_error("toolchain version must not be empty", "pass a toolchain version such as --toolchain 0.0.28")
     }
     for i in 0..toolchain.len() {
         let b = toolchain.byte(i)
@@ -229,7 +229,7 @@ priv fn validate_toolchain(toolchain: str) fails { CliError } {
         if !ok {
             fail cli_error(
                 "invalid toolchain version '${toolchain}'",
-                "use a Blood toolchain version such as '0.0.26'",
+                "use a Blood toolchain version such as '0.0.28'",
             )
         }
     }

@@ -69,6 +69,45 @@ priv fn require_admission_request(raw_json: str) -> AdmissionRequest fails { Err
     req
 }
 
+/// `std.json` refuses a document deeper than 128. The review around the object uses a few of those
+/// levels, so a deep object can make the whole review unreadable before `check_json_shape` runs.
+priv const PARSER_JSON_DEPTH: u64 = 128
+
+/// The `request.uid` of a review, read without decoding the objects. Empty when it cannot be read.
+priv fn admission_uid(raw_json: str) -> str {
+    let raw = std.bytes.of_str(raw_json)
+    let s = marrow.core.JsonScan.new()
+    if (try s.enter_object(raw)).is_err() { return "" }
+    while true {
+        let key = s.next_key(raw) catch { marrow.core.MetaParseError { .. } => return "" }
+        let .Some(name) = key else { return "" }
+        if !std.json.key_eq(name.as_bytes(raw), "request") {
+            if (try s.skip(raw)).is_err() { return "" }
+            continue
+        }
+        if s.peek(raw) != '{' { return "" }
+        if (try s.enter_object(raw)).is_err() { return "" }
+        while true {
+            let member = s.next_key(raw) catch { marrow.core.MetaParseError { .. } => return "" }
+            let .Some(field) = member else { return "" }
+            let value = s.skip(raw) catch { marrow.core.MetaParseError { .. } => return "" }
+            if std.json.key_eq(field.as_bytes(raw), "uid") {
+                return marrow.core.json_string_at(raw, value) ?? ""
+            }
+        }
+    }
+    ""
+}
+
+/// A refusal when the review nests deeper than the parser reads. Malformed text is left to the parser.
+priv fn refuse_too_deep(raw_json: str) -> Option<str> {
+    let depth = marrow.core.json_nesting_depth(std.bytes.of_str(raw_json)) catch {
+        marrow.core.MetaParseError { .. } => return .None
+    }
+    if depth <= PARSER_JSON_DEPTH { return .None }
+    .Some(refuse(admission_uid(raw_json), "JSON nesting exceeds maximum depth (${MAX_JSON_DEPTH})"))
+}
+
 /// Refuses the request with `message`. The API server shows the user the message of a review, but not
 /// the body of an HTTP error.
 priv fn refuse(uid: str, message: str) -> str {
@@ -100,6 +139,7 @@ pub fn handle_validate_raw(
     req_json: str,
     validate: (AdmissionRequest) -> ValidationDecision fails E,
 ) -> str fails { Error, E } {
+    if refuse_too_deep(req_json) is .Some(refusal) { return refusal.clone() }
     let req = require_admission_request(req_json)?
     if refuse_shape(req) is .Some(refusal) { return refusal.clone() }
     let uid = req.uid.clone()
@@ -118,6 +158,7 @@ pub fn handle_validate<T: std.Json>(
     req_json: str,
     validate: (T, Option<T>, Operation) -> ValidationDecision fails E,
 ) -> str fails { Error, E } {
+    if refuse_too_deep(req_json) is .Some(refusal) { return refusal.clone() }
     let req = require_admission_request(req_json)?
     if refuse_shape(req) is .Some(refusal) { return refusal.clone() }
     let uid = req.uid.clone()
@@ -155,6 +196,7 @@ pub fn handle_validate_with_schema(
     req_json: str,
     schema: marrow.schema.Schema,
 ) -> str fails { Error } {
+    if refuse_too_deep(req_json) is .Some(refusal) { return refusal.clone() }
     let req = require_admission_request(req_json)?
     if refuse_shape(req) is .Some(refusal) { return refusal.clone() }
     let uid = req.uid.clone()
@@ -214,6 +256,7 @@ pub fn handle_mutate<T: std.Json>(
     req_json: str,
     mutate: (T, Operation) -> T fails E,
 ) -> str fails { Error, E } {
+    if refuse_too_deep(req_json) is .Some(refusal) { return refusal.clone() }
     let req = require_admission_request(req_json)?
     if refuse_shape(req) is .Some(refusal) { return refusal.clone() }
     let uid = req.uid.clone()

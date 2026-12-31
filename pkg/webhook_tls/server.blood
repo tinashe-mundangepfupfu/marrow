@@ -20,6 +20,7 @@ priv const SUBJECT_CERT: u32 = 1u32
 priv const SUBJECT_KEY: u32 = 2u32
 priv const SUBJECT_PAIR: u32 = 3u32
 priv const SUBJECT_BIND: u32 = 4u32
+priv const SUBJECT_CLIENT_CA: u32 = 5u32
 
 priv const REPORT_BYTES: u64 = 256u64
 
@@ -46,6 +47,8 @@ priv shareable extern service Native {
         upstream_port: u32,
         cert: [u8],
         mut key: [u8],
+        client_ca: [u8],
+        client_names: [u8],
         max_connections: u32,
         budget_bytes: u64,
         large_bytes: u64,
@@ -59,6 +62,7 @@ priv shareable extern service Native {
         handle: u64,
         cert: [u8],
         mut key: [u8],
+        client_ca: [u8],
         mut subject: u32,
         mut text: [u8],
     ) -> u32 = "marrow_whtls_reload";
@@ -81,7 +85,14 @@ priv fn report_text(move buf: Vec<u8>) -> str {
 priv struct Endpoint {
     cert_path: str,
     key_path: str,
+    ca_path: str,
     bind_addr: str,
+}
+
+priv fn client_names_text(names: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..names.len() { parts.push(names[i].trim()) }
+    std.text.join(parts, "\n")
 }
 
 priv fn native_error(subject: u32, detail: str, at: Endpoint) -> marrow.webhook.Error {
@@ -92,14 +103,17 @@ priv fn native_error(subject: u32, detail: str, at: Endpoint) -> marrow.webhook.
         ("key_path", "'${at.key_path}'")
     } else if subject == SUBJECT_PAIR {
         ("tls", "'${at.cert_path}' and '${at.key_path}'")
+    } else if subject == SUBJECT_CLIENT_CA {
+        ("client_ca_path", "'${at.ca_path}'")
     } else {
         return marrow.webhook.Error.invalid_config("tls", detail, "check the resources of this process")
     }
-    marrow.webhook.Error.invalid_config(
-        field,
-        "${files}: ${detail}",
-        "provide a current PEM certificate chain, leaf first, and its unencrypted private key",
-    )
+    let hint = if subject == SUBJECT_CLIENT_CA {
+        "provide a PEM file of current CA certificates that issue the client certificates"
+    } else {
+        "provide a current PEM certificate chain, leaf first, and its unencrypted private key"
+    }
+    marrow.webhook.Error.invalid_config(field, "${files}: ${detail}", hint)
 }
 
 /// What the rotation watcher remembers between two looks at the files.
@@ -112,7 +126,7 @@ priv struct Rotation {
 priv fn warn_once(mut r: Rotation, problem: str) needs { std.Log } {
     if r.reported == problem { return }
     r.reported = problem.clone()
-    std.Log.warn("webhook certificate not reloaded, still serving the previous one", [
+    std.Log.warn("webhook certificates not reloaded, still using the previous certificate, key and client CA", [
         std.log.Field.Str("error", problem),
     ])
 }
@@ -158,7 +172,8 @@ priv fn reload_native(
     let subject = 0u32
     let text = Vec.filled<u8>(REPORT_BYTES, 0u8)
     let done = Native.reload(
-        handle, std.bytes.of_str(bundle.cert_pem), mut bundle.key_pem, mut subject, mut text,
+        handle, std.bytes.of_str(bundle.cert_pem), mut bundle.key_pem, std.bytes.of_str(bundle.ca_pem),
+        mut subject, mut text,
     )
     if done == 1u32 { return .None }
     .Some(std.text.show(native_error(subject, report_text(move text), at)))
@@ -304,8 +319,19 @@ priv layer OpenSslServer: Server needs {
                 "set the tls.crt and tls.key paths with ServerConfig.with_tls_files",
             )
         }
-        let reloader = marrow.webhook.http.CertReloader.new(cert_path, key_path)
-        let at = Endpoint { cert_path: move cert_path, key_path: move key_path, bind_addr: config.bind_addr.clone() }
+        let ca_path = config.client_ca_path.clone() ?? ""
+        let reloader = if ca_path.is_empty() {
+            marrow.webhook.http.CertReloader.new(cert_path, key_path)
+        } else {
+            marrow.webhook.http.CertReloader.new(cert_path, key_path).with_client_ca(ca_path)
+        }
+        let names = std.bytes.of_str(client_names_text(config.client_names))
+        let at = Endpoint {
+            cert_path: move cert_path,
+            key_path: move key_path,
+            ca_path: move ca_path,
+            bind_addr: config.bind_addr.clone(),
+        }
 
         // The HTTP side of the relay. Closed after Native.free (defers run in reverse), so no other
         // process can take over the port while connections are still relayed to it.
@@ -345,6 +371,7 @@ priv layer OpenSslServer: Server needs {
         let handle = Native.start(
             ip, port.to_u32(), upstream_port.to_u32(),
             std.bytes.of_str(first.cert_pem), mut first.key_pem,
+            std.bytes.of_str(first.ca_pem), names,
             MAX_CONNECTIONS, config.max_buffered_bytes, config.max_body_bytes + HEADROOM_BYTES,
             HANDSHAKE_MS, FIRST_BYTE_MS,
             mut subject, mut text,
@@ -363,6 +390,7 @@ priv layer OpenSslServer: Server needs {
         std.Log.info("webhook server listening", [
             std.log.Field.Uint("port", Native.port(handle).to_u64()),
             std.log.Field.Uint("health_port", bound_health_port.to_u64()),
+            std.log.Field.Str("client_certificates", if config.client_ca_path.is_some() { "required" } else { "off" }),
         ])
 
         // Set to end the HTTP side; `finished` ends the watcher if the HTTP side ended by itself.

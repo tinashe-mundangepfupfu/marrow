@@ -10,9 +10,13 @@ priv const DEFAULT_STREAM_OPEN_TIMEOUT_MS: i64 = 30_000
 priv const STREAM_POLL_MS: i64 = 1_000
 priv const STREAM_READ_BUF_BYTES: u64 = 16_384
 
+/// Most sockets that one transfer can wait for. It has one, or two while it connects.
+priv const WAIT_FDS: u64 = 4
+
+/// No call waits for the network. See the comment on transfers in `c/marrow_tls.c`.
 priv shareable extern service CurlTls {
     fn copy_version(mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_copy_version";
-    fn request(
+    fn open(
         method: [u8],
         url: [u8],
         headers: [u8],
@@ -21,32 +25,23 @@ priv shareable extern service CurlTls {
         cert_pem: [u8],
         key_pem: [u8],
         flags: u32,
+        is_stream: u32,
         timeout_ms: i64,
-    ) -> u64 = "marrow_tls_request";
-    fn resp_status(handle: u64) -> i32 = "marrow_tls_resp_status";
-    fn resp_curl_code(handle: u64) -> i32 = "marrow_tls_resp_curl_code";
-    fn resp_copy_err(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_resp_copy_err";
-    fn resp_copy_headers(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_resp_copy_headers";
-    fn resp_copy_body(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_resp_copy_body";
-    fn resp_free(handle: u64) = "marrow_tls_resp_free";
-    fn stream_open(
-        method: [u8],
-        url: [u8],
-        headers: [u8],
-        body: [u8],
-        ca_pem: [u8],
-        cert_pem: [u8],
-        key_pem: [u8],
-        flags: u32,
-        timeout_ms: i64,
-    ) -> u64 = "marrow_tls_stream_open";
-    fn stream_status(handle: u64) -> i32 = "marrow_tls_stream_status";
-    fn stream_curl_code(handle: u64) -> i32 = "marrow_tls_stream_curl_code";
-    fn stream_copy_err(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_stream_copy_err";
-    fn stream_copy_headers(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_stream_copy_headers";
-    fn stream_read(handle: u64, mut dst: [u8], timeout_ms: i64) -> i64 = "marrow_tls_stream_read";
-    fn stream_close(handle: u64) = "marrow_tls_stream_close";
+    ) -> u64 = "marrow_tls_open";
+    fn step(handle: u64) -> i32 = "marrow_tls_step";
+    fn wait_for(handle: u64, mut fds: [i32], mut events: [u32]) -> i64 = "marrow_tls_wait_for";
+    fn status(handle: u64) -> i32 = "marrow_tls_status";
+    fn curl_code(handle: u64) -> i32 = "marrow_tls_curl_code";
+    fn copy_err(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_copy_err";
+    fn copy_headers(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_copy_headers";
+    fn available(handle: u64) -> std.ffi.CSize = "marrow_tls_available";
+    fn take(handle: u64, mut dst: [u8]) -> std.ffi.CSize = "marrow_tls_take";
+    fn close(handle: u64) = "marrow_tls_close";
 }
+
+/// States that `CurlTls.step` returns.
+priv const STEP_HEADERS: i32 = 1
+priv const STEP_DONE: i32 = 2
 
 priv fn join_server_url(server_url: str, path_and_query: str) -> str {
     let end = server_url.len()
@@ -184,46 +179,30 @@ priv fn compute_flags(config: marrow.kube.http.FfiTlsConfig) -> u32 {
     flags
 }
 
-priv fn copy_resp_err(handle: u64) -> str needs { CurlTls } {
+priv fn copy_error(handle: u64) -> str needs { CurlTls } {
     let probe: Vec<u8> = []
-    let total = CurlTls.resp_copy_err(handle, mut probe).to_u64()
-    if total == 0 {
-        return ""
-    }
+    let total = CurlTls.copy_err(handle, mut probe).to_u64()
+    if total == 0 { return "" }
     let buf = Vec.filled<u8>(total, 0)
-    let copied = CurlTls.resp_copy_err(handle, mut buf).to_u64()
-    if copied < buf.len() {
-        buf.truncate(copied)
-    }
+    let _ = CurlTls.copy_err(handle, mut buf)
     std.text.from_utf8(buf) catch { std.Malformed { .. } => "libcurl error" }
 }
 
-priv fn copy_resp_headers(handle: u64) -> Vec<marrow.kube.HttpHeader> needs { CurlTls } {
+priv fn copy_response_headers(handle: u64) -> Vec<marrow.kube.HttpHeader> needs { CurlTls } {
     let probe: Vec<u8> = []
-    let total = CurlTls.resp_copy_headers(handle, mut probe).to_u64()
-    if total == 0 {
-        return []
-    }
+    let total = CurlTls.copy_headers(handle, mut probe).to_u64()
+    if total == 0 { return [] }
     let buf = Vec.filled<u8>(total, 0)
-    let copied = CurlTls.resp_copy_headers(handle, mut buf).to_u64()
-    if copied < buf.len() {
-        buf.truncate(copied)
-    }
+    let _ = CurlTls.copy_headers(handle, mut buf)
     let .Ok(text) = try std.text.from_utf8(buf) else { return [] }
     parse_headers_crlf(text)
 }
 
-priv fn copy_resp_body(handle: u64) -> str needs { CurlTls } fails { marrow.kube.TransportError } {
-    let probe: Vec<u8> = []
-    let total = CurlTls.resp_copy_body(handle, mut probe).to_u64()
-    if total == 0 {
-        return ""
-    }
+priv fn take_body(handle: u64) -> str needs { CurlTls } fails { marrow.kube.TransportError } {
+    let total = CurlTls.available(handle).to_u64()
+    if total == 0 { return "" }
     let buf = Vec.filled<u8>(total, 0)
-    let copied = CurlTls.resp_copy_body(handle, mut buf).to_u64()
-    if copied < buf.len() {
-        buf.truncate(copied)
-    }
+    let _ = CurlTls.take(handle, mut buf)
     std.text.from_utf8(buf) catch {
         std.Malformed { .. } => fail marrow.kube.TransportError.ProtocolError {
             detail: "HTTP response body is not valid UTF-8",
@@ -231,33 +210,47 @@ priv fn copy_resp_body(handle: u64) -> str needs { CurlTls } fails { marrow.kube
     }
 }
 
-priv fn copy_stream_err(handle: u64) -> str needs { CurlTls } {
-    let probe: Vec<u8> = []
-    let total = CurlTls.stream_copy_err(handle, mut probe).to_u64()
-    if total == 0 {
-        return ""
-    }
-    let buf = Vec.filled<u8>(total, 0)
-    let copied = CurlTls.stream_copy_err(handle, mut buf).to_u64()
-    if copied < buf.len() {
-        buf.truncate(copied)
-    }
-    std.text.from_utf8(buf) catch { std.Malformed { .. } => "libcurl stream error" }
+priv fn wait_failed(err: std.sys.IoError) -> marrow.kube.TransportError {
+    marrow.kube.TransportError.IoFailed { detail: "waiting for the network: ${err.kind.message()}" }
 }
 
-priv fn copy_stream_headers(handle: u64) -> Vec<marrow.kube.HttpHeader> needs { CurlTls } {
-    let probe: Vec<u8> = []
-    let total = CurlTls.stream_copy_headers(handle, mut probe).to_u64()
-    if total == 0 {
-        return []
+priv fn open_poller() -> std.sys.Poller needs { std.sys.Poll } fails { marrow.kube.TransportError } {
+    std.sys.Poll.open() catch { err => fail wait_failed(err) }
+}
+
+/// Waits until the transfer can go on, for `most_ms` at the longest. While this waits, Blood gives the
+/// CPU to other tasks. Inside of C it could not.
+///
+/// `poller` belongs to the transfer and lives as long, so that an open watch always has the same
+/// number of open files. It holds no socket between two waits, because libcurl may close one.
+priv fn wait_for_network(
+    mut poller: std.sys.Poller,
+    handle: u64,
+    most_ms: i64,
+) needs { CurlTls, std.sys.Poll } fails { marrow.kube.TransportError } {
+    let fds = Vec.filled<i32>(WAIT_FDS, -1)
+    let events = Vec.filled<u32>(WAIT_FDS, 0u32)
+    let wait_ms = std.num.min<i64>(CurlTls.wait_for(handle, mut fds, mut events), most_ms)
+    let waited = try {
+        for i in 0..WAIT_FDS {
+            if fds[i] < 0 { break }
+            let interest = if events[i] == 1 {
+                std.sys.Interest.of(.Readable)
+            } else if events[i] == 2 {
+                std.sys.Interest.of(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            }
+            std.sys.Poll.register(mut poller, fds[i], std.sys.Token { raw: i }, interest)?
+        }
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(std.num.max<i64>(wait_ms, 0).to_u64() * 1_000_000))?
     }
-    let buf = Vec.filled<u8>(total, 0)
-    let copied = CurlTls.stream_copy_headers(handle, mut buf).to_u64()
-    if copied < buf.len() {
-        buf.truncate(copied)
+    for i in 0..WAIT_FDS {
+        if fds[i] < 0 { break }
+        std.sys.Poll.deregister(mut poller, fds[i]) ?? ()
     }
-    let .Ok(text) = try std.text.from_utf8(buf) else { return [] }
-    parse_headers_crlf(text)
+    if waited is .Err(err) { fail wait_failed(err) }
 }
 
 priv fn is_curl_tls_error(code: i32) -> bool {
@@ -332,37 +325,45 @@ priv fn map_curl_error(
     }
 }
 
-priv fn free_resp_handle(handle: u64) needs { CurlTls } {
-    CurlTls.resp_free(handle)
+priv fn close_transfer(handle: u64) needs { CurlTls } {
+    CurlTls.close(handle)
 }
 
-priv fn make_stream_table() -> std.sync.Shared<std.sync.Mutex<Map<u64, u64>>> {
-    std.sync.Shared.new_mutex<Map<u64, u64>>(Map.new<u64, u64>())
+/// An open watch.
+priv struct Stream {
+    handle: u64,
+    poller: std.sys.Poller,
 }
 
-priv fn close_all_streams_and_release(
-    move table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
-) needs { CurlTls } {
-    let handles: Vec<u64> = table.with_mutex { mut slots =>
+priv fn close_stream_parts(move stream: Stream) needs { CurlTls, std.sys.Poll } {
+    CurlTls.close(stream.handle)
+    std.sys.Poll.close(mut stream.poller) ?? ()
+}
+
+/// The open watches by id. `None` stands for one that a reader holds.
+priv fn make_stream_table() -> std.sync.Shared<std.sync.Mutex<Map<u64, Option<Stream>>>> {
+    std.sync.Shared.new_mutex<Map<u64, Option<Stream>>>(Map.new<u64, Option<Stream>>())
+}
+
+priv fn close_all_streams_and_release(move table: std.sync.Shared<std.sync.Mutex<Map<u64, Option<Stream>>>>) needs { CurlTls, std.sys.Poll } {
+    let ids: Vec<u64> = table.with_mutex { mut slots =>
         let out: Vec<u64> = []
-        slots.for_each { _id, handle => out.push(handle) }
-        slots = Map.new<u64, u64>()
+        slots.for_each { id, _stream => out.push(id) }
         out
     }
-    for i in 0..handles.len() {
-        if handles[i] != 0 {
-            CurlTls.stream_close(handles[i])
-        }
-    }
+    for i in 0..ids.len() { close_native_stream(table, ids[i]) }
     std.sync.Shared.release_mutex(move table)
 }
 
-priv fn execute_oneshot(
+/// Prepares `req` as a transfer. The caller closes the handle.
+priv fn open_transfer(
     config: marrow.kube.http.FfiTlsConfig,
     req: marrow.kube.HttpRequest,
-) -> marrow.kube.HttpResponse needs { CurlTls } fails { marrow.kube.TransportError } {
+    full_url: str,
+    is_stream: bool,
+    timeout_ms: i64,
+) -> u64 needs { CurlTls } fails { marrow.kube.TransportError } {
     marrow.kube.http.validate_ffitls_config(config)?
-    let full_url = join_server_url(config.cluster.server_url, req.path_and_query)
     let method_bytes = std.bytes.of_str(req.method.as_str())
     let url_bytes = std.bytes.of_str(full_url)
     let header_bytes = encode_headers_crlf(req.headers)?
@@ -379,9 +380,7 @@ priv fn execute_oneshot(
         .ClientCert { key_pem, .. } => std.bytes.of_str(key_pem)
         _ => []
     }
-    let flags = compute_flags(config)
-
-    let handle = CurlTls.request(
+    let handle = CurlTls.open(
         method_bytes,
         url_bytes,
         header_bytes,
@@ -389,164 +388,125 @@ priv fn execute_oneshot(
         ca_bytes,
         cert_bytes,
         key_bytes,
-        flags,
-        DEFAULT_REQUEST_TIMEOUT_MS,
+        compute_flags(config),
+        if is_stream { 1u32 } else { 0u32 },
+        timeout_ms,
     )
     if handle == 0 {
-        fail marrow.kube.TransportError.IoFailed {
-            detail: "libcurl failed to allocate response handle",
-        }
+        fail marrow.kube.TransportError.IoFailed { detail: "libcurl is out of memory" }
     }
-    defer free_resp_handle(handle)
+    handle
+}
 
-    let code = CurlTls.resp_curl_code(handle)
-    if code != 0 {
-        let err_msg = copy_resp_err(handle)
-        fail map_curl_error(code, err_msg, full_url, false)
-    }
-    let raw_status = CurlTls.resp_status(handle)
+/// Drives the transfer until it is in `state` or later, and returns its HTTP status and headers.
+priv fn run_until(
+    mut poller: std.sys.Poller,
+    handle: u64,
+    state: i32,
+    full_url: str,
+) -> (u16, Vec<marrow.kube.HttpHeader>) needs { CurlTls, std.sys.Poll } fails { marrow.kube.TransportError } {
+    // Longer than libcurl ever asks for, so its own timers decide.
+    while CurlTls.step(handle) < state { wait_for_network(mut poller, handle, STREAM_POLL_MS)? }
+    let code = CurlTls.curl_code(handle)
+    if code != 0 { fail map_curl_error(code, copy_error(handle), full_url, false) }
+    let raw_status = CurlTls.status(handle)
     if raw_status < 100 || raw_status > 599 {
         fail marrow.kube.TransportError.ProtocolError {
             detail: "invalid HTTP response status code $raw_status",
         }
     }
-    let headers = copy_resp_headers(handle)
-    let body = copy_resp_body(handle)?
-    marrow.kube.HttpResponse {
-        status: raw_status.to_u16(),
-        headers: move headers,
-        body: move body,
-    }
+    (raw_status.to_u16(), copy_response_headers(handle))
+}
+
+priv fn execute_oneshot(
+    config: marrow.kube.http.FfiTlsConfig,
+    req: marrow.kube.HttpRequest,
+) -> marrow.kube.HttpResponse needs { CurlTls, std.sys.Poll } fails { marrow.kube.TransportError } {
+    let full_url = join_server_url(config.cluster.server_url, req.path_and_query)
+    let handle = open_transfer(config, req, full_url, false, DEFAULT_REQUEST_TIMEOUT_MS)?
+    defer close_transfer(handle)
+    let poller = open_poller()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let (status, headers) = run_until(mut poller, handle, STEP_DONE, full_url)?
+    marrow.kube.HttpResponse { status: status, headers: move headers, body: take_body(handle)? }
 }
 
 priv fn open_native_stream(
-    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
+    table: std.sync.Shared<std.sync.Mutex<Map<u64, Option<Stream>>>>,
     config: marrow.kube.http.FfiTlsConfig,
     req: marrow.kube.HttpRequest,
-) -> marrow.kube.OpenedStream needs { CurlTls } fails { marrow.kube.TransportError } {
-    marrow.kube.http.validate_ffitls_config(config)?
+) -> marrow.kube.OpenedStream needs { CurlTls, std.sys.Poll } fails { marrow.kube.TransportError } {
     let full_url = join_server_url(config.cluster.server_url, req.path_and_query)
-    let method_bytes = std.bytes.of_str(req.method.as_str())
-    let url_bytes = std.bytes.of_str(full_url)
-    let header_bytes = encode_headers_crlf(req.headers)?
-    let body_bytes = std.bytes.of_str(req.body)
-    let ca_bytes: Vec<u8> = match config.cluster.ca_pem {
-        .Some(pem) => std.bytes.of_str(pem)
-        .None => []
-    }
-    let cert_bytes: Vec<u8> = match config.cluster.auth {
-        .ClientCert { cert_pem, .. } => std.bytes.of_str(cert_pem)
-        _ => []
-    }
-    let key_bytes: Vec<u8> = match config.cluster.auth {
-        .ClientCert { key_pem, .. } => std.bytes.of_str(key_pem)
-        _ => []
-    }
-    let flags = compute_flags(config)
-
-    let handle = CurlTls.stream_open(
-        method_bytes,
-        url_bytes,
-        header_bytes,
-        body_bytes,
-        ca_bytes,
-        cert_bytes,
-        key_bytes,
-        flags,
-        DEFAULT_STREAM_OPEN_TIMEOUT_MS,
-    )
-    if handle == 0 {
-        fail marrow.kube.TransportError.IoFailed {
-            detail: "libcurl failed to allocate stream handle",
-        }
-    }
-    let code = CurlTls.stream_curl_code(handle)
-    if code != 0 {
-        let err_msg = copy_stream_err(handle)
-        CurlTls.stream_close(handle)
-        fail map_curl_error(code, err_msg, full_url, false)
-    }
-    let raw_status = CurlTls.stream_status(handle)
-    if raw_status < 100 || raw_status > 599 {
-        CurlTls.stream_close(handle)
-        fail marrow.kube.TransportError.ProtocolError {
-            detail: "invalid HTTP streaming response status code $raw_status",
-        }
-    }
-    let headers = copy_stream_headers(handle)
+    let handle = open_transfer(config, req, full_url, true, DEFAULT_STREAM_OPEN_TIMEOUT_MS)?
+    errdefer close_transfer(handle)
+    let poller = open_poller()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    let (status, headers) = run_until(mut poller, handle, STEP_HEADERS, full_url)?
     let stream_id = std.sync.next_unique_id()
-    table.with_mutex { mut slots => slots.insert(stream_id, handle) }
-    marrow.kube.OpenedStream.new(
-        raw_status.to_u16(),
-        headers,
-        marrow.kube.ByteStream.from_raw_id(stream_id),
-    )
+    let stream = Stream { handle: handle, poller: move poller }
+    table.with_mutex { mut slots => slots.insert(stream_id, .Some(move stream)) }
+    marrow.kube.OpenedStream.new(status, headers, marrow.kube.ByteStream.from_raw_id(stream_id))
 }
 
-// A zero slot is reserved by one reader. A concurrent close removes the reservation,
-// leaving the reader responsible for freeing its handle once the C call has returned.
-priv fn claim_stream(
-    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
-    id: u64,
-) -> Option<u64> {
+/// Takes the stream out for one reader, and leaves `None` in its place. A concurrent close removes
+/// that, and then the reader closes the stream when it is done.
+priv fn claim_stream(table: std.sync.Shared<std.sync.Mutex<Map<u64, Option<Stream>>>>, id: u64) -> Option<Option<Stream>> {
     table.with_mutex { mut slots =>
-        let handle = slots.lookup(id)
-        if handle is .Some(h) {
-            if h != 0 { slots.insert(id, 0) }
-        }
-        handle
+        let slot = slots.remove(id)
+        if slot is .Some(_) { slots.insert(id, .None) }
+        slot
     }
 }
 
-priv fn return_stream(
-    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
-    id: u64,
-    handle: u64,
-) needs { CurlTls } {
-    let closed = table.with_mutex { mut slots =>
-        if !slots.contains(id) { return true }
-        slots.insert(id, handle)
-        false
+priv fn return_stream(table: std.sync.Shared<std.sync.Mutex<Map<u64, Option<Stream>>>>, id: u64, move stream: Stream) needs { CurlTls, std.sys.Poll } {
+    let closed: Option<Stream> = table.with_mutex { mut slots =>
+        if !slots.contains(id) { return .Some(move stream) }
+        slots.insert(id, .Some(move stream))
+        .None
     }
-    if closed { CurlTls.stream_close(handle) }
+    if closed is .Some(s) { close_stream_parts(move s) }
 }
 
 priv fn read_native_stream(
-    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
+    table: std.sync.Shared<std.sync.Mutex<Map<u64, Option<Stream>>>>,
     id: u64,
-) -> marrow.kube.StreamChunk needs { CurlTls } fails { marrow.kube.TransportError } {
-    let .Some(raw_handle) = claim_stream(table, id) else {
+) -> marrow.kube.StreamChunk needs { CurlTls, std.sys.Poll, std.sys.Clock } fails { marrow.kube.TransportError } {
+    let .Some(slot) = claim_stream(table, id) else {
         return marrow.kube.StreamChunk.Eof
     }
-    if raw_handle == 0 {
+    let .Some(stream) = slot else {
         fail marrow.kube.TransportError.ProtocolError { detail: "concurrent read on the same watch stream" }
     }
-    defer return_stream(table, id, raw_handle)
-    let buf = Vec.filled<u8>(STREAM_READ_BUF_BYTES, 0)
-    let n = CurlTls.stream_read(raw_handle, mut buf, STREAM_POLL_MS)
-    if n == -2 { fail marrow.kube.TransportError.ReadPending }
-    if n > 0 {
-        let count = n.to_u64()
-        if count < buf.len() {
-            buf.truncate(count)
+    defer return_stream(table, id, move stream)
+    let handle = stream.handle
+    let give_up_ns = std.sys.Clock.now() + STREAM_POLL_MS.to_u64() * 1_000_000
+    // Also looks at a transfer that ended while it was opened, which has nothing to wait for.
+    let state = STEP_HEADERS
+    while true {
+        let available = CurlTls.available(handle).to_u64()
+        if available > 0 {
+            let buf = Vec.filled<u8>(std.num.min<u64>(available, STREAM_READ_BUF_BYTES), 0)
+            let _ = CurlTls.take(handle, mut buf)
+            return marrow.kube.StreamChunk.Data(move buf)
         }
-        return marrow.kube.StreamChunk.Data(move buf)
+        if state == STEP_DONE {
+            let code = CurlTls.curl_code(handle)
+            if code == 0 { return marrow.kube.StreamChunk.Eof }
+            fail map_curl_error(code, copy_error(handle), "", true)
+        }
+        let now = std.sys.Clock.now()
+        // The informer gets a chance to stop. The connection and a partial frame stay as they are.
+        if now >= give_up_ns { fail marrow.kube.TransportError.ReadPending }
+        // Always before a step: a watch that is never short of data would otherwise keep the CPU.
+        wait_for_network(mut stream.poller, handle, ((give_up_ns - now) / 1_000_000 + 1).to_i64())?
+        state = CurlTls.step(handle)
     }
-    if n == 0 {
-        return marrow.kube.StreamChunk.Eof
-    }
-    let code = CurlTls.stream_curl_code(raw_handle)
-    let err_msg = copy_stream_err(raw_handle)
-    fail map_curl_error(code, err_msg, "", true)
+    marrow.kube.StreamChunk.Eof
 }
 
-priv fn close_native_stream(
-    table: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
-    id: u64,
-) needs { CurlTls } {
-    let raw_handle = table.with_mutex { mut slots => slots.remove(id) ?? 0u64 }
-    if raw_handle != 0 {
-        CurlTls.stream_close(raw_handle)
+priv fn close_native_stream(table: std.sync.Shared<std.sync.Mutex<Map<u64, Option<Stream>>>>, id: u64) needs { CurlTls, std.sys.Poll } {
+    if table.with_mutex({ mut slots => slots.remove(id) }) is .Some(.Some(stream)) {
+        close_stream_parts(move stream)
     }
 }
 
@@ -566,8 +526,8 @@ priv layer LibcurlInfoImpl: NativeTlsInfo needs { CurlTls } {
     }
 }
 
-priv layer LibcurlDriverImpl: marrow.kube.http.FfiTlsDriver needs { CurlTls } {
-    let streams: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>> = make_stream_table()
+priv layer LibcurlDriverImpl: marrow.kube.http.FfiTlsDriver needs { CurlTls, std.sys.Poll, std.sys.Clock } {
+    let streams: std.sync.Shared<std.sync.Mutex<Map<u64, Option<Stream>>>> = make_stream_table()
     defer close_all_streams_and_release(move streams)
 
     fn execute(
@@ -596,6 +556,10 @@ priv layer LibcurlDriverImpl: marrow.kube.http.FfiTlsDriver needs { CurlTls } {
 /// Audited native-TLS `FfiTlsDriver` layer backed by system `libcurl` (`OpenSSL`/`LibreSSL`
 /// SSL backend with in-memory `CURLOPT_CAINFO_BLOB`, `CURLOPT_SSLCERT_BLOB`, and
 /// `CURLOPT_SSLKEY_BLOB` mTLS support, plus `curl_multi` streaming watches).
+///
+/// A cluster CA replaces the CAs of the system. An answer may have 64 MiB. When a reused connection
+/// closes without an answer, libcurl sends the request again, also a create. With a fixed name the
+/// second one ends in 409, but `generateName` can then make two objects.
 ///
 /// Encapsulates the private `CurlTls` C-FFI service so callers provide `LibcurlDriver`
 /// directly alongside `marrow.kube.http.FfiTls(config)` and `marrow.kube.Api.Live` with zero

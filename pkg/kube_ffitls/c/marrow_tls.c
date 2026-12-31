@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <time.h>
 
 #define MARROW_TLS_FLAG_INSECURE_SKIP_VERIFY (1u << 0)
@@ -17,8 +18,9 @@
 #define MARROW_TLS_FLAG_ALLOW_H2             (1u << 3)
 
 #define MARROW_TLS_DEFAULT_CONNECT_TIMEOUT_MS 10000L
-#define MARROW_TLS_DEFAULT_STREAM_OPEN_TIMEOUT_MS 30000LL
 #define MARROW_TLS_PENDING_SHRINK_THRESHOLD (1024u * 1024u)
+/* The same limit as MAX_BUFFERED_RESPONSE_BYTES in pkg/kube_http. */
+#define MARROW_TLS_MAX_BODY ((size_t)64 * 1024 * 1024)
 
 static pthread_once_t g_marrow_tls_once = PTHREAD_ONCE_INIT;
 
@@ -48,6 +50,7 @@ typedef struct {
     size_t len;
     size_t cap;
     bool oom;
+    bool too_large;
 } marrow_buf_t;
 
 static void marrow_buf_init(marrow_buf_t *b) {
@@ -55,6 +58,7 @@ static void marrow_buf_init(marrow_buf_t *b) {
     b->len = 0;
     b->cap = 0;
     b->oom = false;
+    b->too_large = false;
 }
 
 static void marrow_buf_free(marrow_buf_t *b) {
@@ -63,6 +67,7 @@ static void marrow_buf_free(marrow_buf_t *b) {
     b->len = 0;
     b->cap = 0;
     b->oom = false;
+    b->too_large = false;
 }
 
 static bool marrow_buf_append(marrow_buf_t *b, const void *src, size_t n) {
@@ -231,6 +236,10 @@ static size_t marrow_buf_write_cb(char *ptr, size_t size, size_t nmemb, void *us
     if (buf == NULL) {
         return 0;
     }
+    if (total > MARROW_TLS_MAX_BODY || buf->len > MARROW_TLS_MAX_BODY - total) {
+        buf->too_large = true;
+        return 0;
+    }
     if (!marrow_buf_append(buf, ptr, total)) {
         return 0;
     }
@@ -328,6 +337,10 @@ static CURLcode marrow_configure_easy(
     CURLcode rc = CURLE_OK;
     rc = curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
     if (rc == CURLE_OK) rc = curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+#if LIBCURL_VERSION_NUM >= 0x075700
+    /* When a request gives up on a name server, do not wait for the thread that still asks it. */
+    if (rc == CURLE_OK) (void)curl_easy_setopt(easy, CURLOPT_QUICK_EXIT, 1L);
+#endif
     if (rc == CURLE_OK) rc = curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     /* Only the origin's headers may mark a watch open, never a proxy's CONNECT 200. */
     if (rc == CURLE_OK) rc = curl_easy_setopt(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
@@ -373,6 +386,9 @@ static CURLcode marrow_configure_easy(
         ca_blob.len = ca_len;
         ca_blob.flags = CURL_BLOB_COPY;
         rc = curl_easy_setopt(easy, CURLOPT_CAINFO_BLOB, &ca_blob);
+        /* That replaces libcurl's file of CAs, but not its directory, for example /etc/ssl/certs. Without
+           this, any CA that the system trusts could vouch for the API server and receive the token. */
+        if (rc == CURLE_OK) rc = curl_easy_setopt(easy, CURLOPT_CAPATH, NULL);
     }
 
     /* In-memory client certificate & private key for mTLS (PEM) */
@@ -427,20 +443,21 @@ static CURLcode marrow_configure_easy(
     return rc;
 }
 
-/* ============================ Idle Connections ============================ */
+/* =============================== Connections =============================== */
 
-/* An easy handle keeps its live connections across curl_easy_reset, so parking handles avoids a TCP
-   and TLS handshake for each request. A handle is only reused for the same CA, client certificate,
+/* A multi handle keeps its live connections when a transfer leaves it, so parking the pair avoids a
+   TCP and TLS handshake for each request. A pair is only reused for the same CA, client certificate,
    private key and TLS flags: a connection authenticated as one identity never serves another. */
 #define MARROW_TLS_MAX_IDLE 8
 
 typedef struct {
+    CURLM *multi;
     CURL *easy;
     uint64_t identity;
-} marrow_tls_idle_t;
+} marrow_tls_conn_t;
 
 static pthread_mutex_t g_marrow_idle_lock = PTHREAD_MUTEX_INITIALIZER;
-static marrow_tls_idle_t g_marrow_idle[MARROW_TLS_MAX_IDLE];
+static marrow_tls_conn_t g_marrow_idle[MARROW_TLS_MAX_IDLE];
 static size_t g_marrow_idle_len = 0;
 
 static uint64_t marrow_hash(uint64_t h, const void *data, size_t len) {
@@ -465,51 +482,103 @@ static uint64_t marrow_tls_identity(
     return marrow_hash(h, &flags, sizeof(flags));
 }
 
-static CURL *marrow_easy_acquire(uint64_t identity) {
-    CURL *easy = NULL;
+static void marrow_conn_cleanup(marrow_tls_conn_t *c) {
+    if (c->easy != NULL) {
+        curl_easy_cleanup(c->easy);
+    }
+    if (c->multi != NULL) {
+        curl_multi_cleanup(c->multi);
+    }
+    c->easy = NULL;
+    c->multi = NULL;
+}
+
+/* Returns false when libcurl is out of memory. */
+static bool marrow_conn_acquire(marrow_tls_conn_t *c, uint64_t identity) {
+    c->multi = NULL;
+    c->easy = NULL;
+    c->identity = identity;
     pthread_mutex_lock(&g_marrow_idle_lock);
     for (size_t i = g_marrow_idle_len; i > 0; i--) {
         if (g_marrow_idle[i - 1].identity == identity) {
-            easy = g_marrow_idle[i - 1].easy;
+            *c = g_marrow_idle[i - 1];
             g_marrow_idle[i - 1] = g_marrow_idle[--g_marrow_idle_len];
             break;
         }
     }
     pthread_mutex_unlock(&g_marrow_idle_lock);
-    return easy != NULL ? easy : curl_easy_init();
+    if (c->multi != NULL) {
+        return true;
+    }
+    c->multi = curl_multi_init();
+    c->easy = curl_easy_init();
+    if (c->multi == NULL || c->easy == NULL ||
+        curl_multi_setopt(c->multi, CURLMOPT_MAXCONNECTS, 1L) != CURLM_OK) {
+        marrow_conn_cleanup(c);
+        return false;
+    }
+    return true;
 }
 
-/* Parks a healthy handle. Evicts another when full so rotated credentials do not pin the pool. */
-static void marrow_easy_release(CURL *easy, uint64_t identity, bool healthy) {
-    CURL *evicted = easy;
-    if (healthy) {
-        /* Drops every option, including pointers into the finished request and copied key material. */
-        curl_easy_reset(easy);
-        pthread_mutex_lock(&g_marrow_idle_lock);
-        if (g_marrow_idle_len < MARROW_TLS_MAX_IDLE) {
-            evicted = NULL;
-        } else {
-            evicted = g_marrow_idle[0].easy;
-            g_marrow_idle[0] = g_marrow_idle[--g_marrow_idle_len];
-        }
-        g_marrow_idle[g_marrow_idle_len].easy = easy;
-        g_marrow_idle[g_marrow_idle_len].identity = identity;
-        g_marrow_idle_len++;
-        pthread_mutex_unlock(&g_marrow_idle_lock);
+/* Parks a healthy pair whose transfer has left the multi handle. Evicts another when full so rotated
+   credentials do not pin the pool. */
+static void marrow_conn_park(marrow_tls_conn_t *c) {
+    marrow_tls_conn_t evicted = { NULL, NULL, 0 };
+    /* Drops every option, including pointers into the finished request and copied key material. */
+    curl_easy_reset(c->easy);
+    pthread_mutex_lock(&g_marrow_idle_lock);
+    if (g_marrow_idle_len == MARROW_TLS_MAX_IDLE) {
+        evicted = g_marrow_idle[0];
+        g_marrow_idle[0] = g_marrow_idle[--g_marrow_idle_len];
     }
-    if (evicted != NULL) {
-        curl_easy_cleanup(evicted);
-    }
+    g_marrow_idle[g_marrow_idle_len++] = *c;
+    pthread_mutex_unlock(&g_marrow_idle_lock);
+    c->multi = NULL;
+    c->easy = NULL;
+    marrow_conn_cleanup(&evicted);
 }
 
-/* ========================== One-Shot Request API ========================== */
+/* ================================ Transfers ================================ */
 
+/* A request or a watch. No function here waits for the network: the caller steps the transfer, and
+   when it is pending, waits for the sockets that marrow_tls_wait_for names. Blood runs only as many
+   tasks at once as the process has CPUs and counts a C call as running, so a C call that waits, or a
+   watch that never waits outside of C, keeps the CPU from every other task. */
 typedef struct {
+    marrow_tls_conn_t conn;
+    struct curl_slist *req_headers;
     marrow_header_state_t hdr;
     marrow_buf_t body;
+    size_t body_off;
     char errbuf[CURL_ERROR_SIZE];
     int32_t curl_code;
-} marrow_tls_resp_t;
+    bool is_stream;
+    bool added;
+    bool done;
+    int64_t open_deadline_ms; /* when the headers of a stream must have arrived */
+    int64_t idle_deadline_ms; /* when a stream without data has failed; 0 while data arrives */
+} marrow_tls_transfer_t;
+
+#ifndef MARROW_TLS_STREAM_IDLE_MS /* a test uses less */
+#define MARROW_TLS_STREAM_IDLE_MS 90000
+#endif
+
+/* States returned by marrow_tls_step. */
+#define MARROW_TLS_PENDING 0
+#define MARROW_TLS_HEADERS 1 /* a stream is open; more data may follow */
+#define MARROW_TLS_DONE    2 /* finished or failed, see marrow_tls_curl_code */
+
+static marrow_tls_transfer_t *marrow_from_handle(uint64_t handle) {
+    return (marrow_tls_transfer_t *)(uintptr_t)handle;
+}
+
+static void marrow_fail(marrow_tls_transfer_t *t, CURLcode code, const char *what) {
+    t->curl_code = (int32_t)code;
+    t->done = true;
+    if (t->errbuf[0] == '\0') {
+        snprintf(t->errbuf, sizeof(t->errbuf), "%s", what != NULL ? what : curl_easy_strerror(code));
+    }
+}
 
 size_t marrow_tls_copy_version(uint8_t *dst, size_t cap) {
     marrow_tls_ensure_init();
@@ -520,7 +589,9 @@ size_t marrow_tls_copy_version(uint8_t *dst, size_t cap) {
     return marrow_copy_out((const uint8_t *)ver, strlen(ver), dst, cap);
 }
 
-uint64_t marrow_tls_request(
+/* Prepares a request (is_stream 0) or a watch (1) without sending anything. For a watch, timeout_ms
+   limits the time until the headers arrive. Returns 0 only when out of memory. */
+uint64_t marrow_tls_open(
     const uint8_t *method_ptr, size_t method_len,
     const uint8_t *url_ptr, size_t url_len,
     const uint8_t *headers_ptr, size_t headers_len,
@@ -529,29 +600,27 @@ uint64_t marrow_tls_request(
     const uint8_t *cert_ptr, size_t cert_len,
     const uint8_t *key_ptr, size_t key_len,
     uint32_t flags,
+    uint32_t is_stream,
     int64_t timeout_ms
 ) {
     marrow_tls_ensure_init();
 
-    marrow_tls_resp_t *resp = (marrow_tls_resp_t *)calloc(1, sizeof(marrow_tls_resp_t));
-    if (resp == NULL) {
+    marrow_tls_transfer_t *t = (marrow_tls_transfer_t *)calloc(1, sizeof(marrow_tls_transfer_t));
+    if (t == NULL) {
         return 0;
     }
-    marrow_header_state_init(&resp->hdr);
-    marrow_buf_init(&resp->body);
+    marrow_header_state_init(&t->hdr);
+    marrow_buf_init(&t->body);
+    t->is_stream = is_stream != 0;
+    t->open_deadline_ms = marrow_monotonic_ms() + timeout_ms;
 
-    uint64_t identity = marrow_tls_identity(
-        ca_ptr, ca_len, cert_ptr, cert_len, key_ptr, key_len, flags);
-    CURL *easy = marrow_easy_acquire(identity);
-    if (easy == NULL) {
-        resp->curl_code = (int32_t)CURLE_FAILED_INIT;
-        snprintf(resp->errbuf, sizeof(resp->errbuf), "curl_easy_init failed");
-        return (uint64_t)(uintptr_t)resp;
+    uint64_t identity = marrow_tls_identity(ca_ptr, ca_len, cert_ptr, cert_len, key_ptr, key_len, flags);
+    if (!marrow_conn_acquire(&t->conn, identity)) {
+        marrow_fail(t, CURLE_FAILED_INIT, "libcurl could not be set up");
+        return (uint64_t)(uintptr_t)t;
     }
-
-    struct curl_slist *req_headers = NULL;
     CURLcode rc = marrow_configure_easy(
-        easy,
+        t->conn.easy,
         method_ptr, method_len,
         url_ptr, url_len,
         headers_ptr, headers_len,
@@ -561,401 +630,188 @@ uint64_t marrow_tls_request(
         key_ptr, key_len,
         flags,
         timeout_ms,
-        false,
-        resp->errbuf,
-        &resp->hdr,
-        &resp->body,
-        &req_headers
+        t->is_stream,
+        t->errbuf,
+        &t->hdr,
+        &t->body,
+        &t->req_headers
     );
-
-    if (rc == CURLE_OK) {
-        rc = curl_easy_perform(easy);
+    if (rc != CURLE_OK) {
+        marrow_fail(t, rc, NULL);
+        return (uint64_t)(uintptr_t)t;
     }
-
-    if (resp->body.oom || resp->hdr.headers.oom) {
-        rc = CURLE_OUT_OF_MEMORY;
-        snprintf(resp->errbuf, sizeof(resp->errbuf), "out of memory buffering HTTP response");
+    CURLMcode mc = curl_multi_add_handle(t->conn.multi, t->conn.easy);
+    if (mc != CURLM_OK) {
+        marrow_fail(t, CURLE_FAILED_INIT, curl_multi_strerror(mc));
+        return (uint64_t)(uintptr_t)t;
     }
-
-    resp->curl_code = (int32_t)rc;
-    if (rc == CURLE_OK && resp->hdr.status == 0) {
-        long http_code = 0;
-        if (curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &http_code) == CURLE_OK) {
-            resp->hdr.status = (int32_t)http_code;
-        }
-    }
-    if (rc != CURLE_OK && resp->errbuf[0] == '\0') {
-        snprintf(resp->errbuf, sizeof(resp->errbuf), "%s", curl_easy_strerror(rc));
-    }
-
-    marrow_easy_release(easy, identity, rc == CURLE_OK);
-    if (req_headers != NULL) {
-        curl_slist_free_all(req_headers);
-    }
-    return (uint64_t)(uintptr_t)resp;
+    t->added = true;
+    return (uint64_t)(uintptr_t)t;
 }
 
-int32_t marrow_tls_resp_status(uint64_t handle) {
-    if (handle == 0) {
-        return 0;
+/* Sends and receives what is possible without waiting, and returns the state of the transfer. */
+int32_t marrow_tls_step(uint64_t handle) {
+    marrow_tls_transfer_t *t = marrow_from_handle(handle);
+    if (t == NULL || t->done) {
+        return MARROW_TLS_DONE;
     }
-    const marrow_tls_resp_t *resp = (const marrow_tls_resp_t *)(uintptr_t)handle;
-    return resp->hdr.status;
-}
-
-int32_t marrow_tls_resp_curl_code(uint64_t handle) {
-    if (handle == 0) {
-        return (int32_t)CURLE_OUT_OF_MEMORY;
+    size_t before = t->body.len;
+    int still_running = 0;
+    CURLMcode mc = curl_multi_perform(t->conn.multi, &still_running);
+    if (mc != CURLM_OK) {
+        marrow_fail(t, CURLE_RECV_ERROR, curl_multi_strerror(mc));
+        return MARROW_TLS_DONE;
     }
-    const marrow_tls_resp_t *resp = (const marrow_tls_resp_t *)(uintptr_t)handle;
-    return resp->curl_code;
-}
-
-size_t marrow_tls_resp_copy_err(uint64_t handle, uint8_t *dst, size_t cap) {
-    if (handle == 0) {
-        const char *msg = "out of memory";
-        return marrow_copy_out((const uint8_t *)msg, strlen(msg), dst, cap);
-    }
-    const marrow_tls_resp_t *resp = (const marrow_tls_resp_t *)(uintptr_t)handle;
-    return marrow_copy_out((const uint8_t *)resp->errbuf, strlen(resp->errbuf), dst, cap);
-}
-
-size_t marrow_tls_resp_copy_headers(uint64_t handle, uint8_t *dst, size_t cap) {
-    if (handle == 0) {
-        return 0;
-    }
-    const marrow_tls_resp_t *resp = (const marrow_tls_resp_t *)(uintptr_t)handle;
-    return marrow_copy_out(resp->hdr.headers.data, resp->hdr.headers.len, dst, cap);
-}
-
-size_t marrow_tls_resp_copy_body(uint64_t handle, uint8_t *dst, size_t cap) {
-    if (handle == 0) {
-        return 0;
-    }
-    const marrow_tls_resp_t *resp = (const marrow_tls_resp_t *)(uintptr_t)handle;
-    return marrow_copy_out(resp->body.data, resp->body.len, dst, cap);
-}
-
-void marrow_tls_resp_free(uint64_t handle) {
-    if (handle == 0) {
-        return;
-    }
-    marrow_tls_resp_t *resp = (marrow_tls_resp_t *)(uintptr_t)handle;
-    marrow_header_state_free(&resp->hdr);
-    marrow_buf_free(&resp->body);
-    free(resp);
-}
-
-/* ========================== Streaming Watch API =========================== */
-
-typedef struct {
-    CURLM *multi;
-    CURL *easy;
-    struct curl_slist *req_headers;
-    marrow_header_state_t hdr;
-    marrow_buf_t pending;
-    size_t pending_off;
-    char errbuf[CURL_ERROR_SIZE];
-    int32_t curl_code;
-    bool transfer_done;
-    int64_t idle_deadline_ms;
-    bool has_error;
-} marrow_tls_stream_t;
-
-static void marrow_stream_check_done(marrow_tls_stream_t *s) {
-    int msgs_in_queue = 0;
+    int queued = 0;
     CURLMsg *msg = NULL;
-    while ((msg = curl_multi_info_read(s->multi, &msgs_in_queue)) != NULL) {
-        if (msg->msg == CURLMSG_DONE && msg->easy_handle == s->easy) {
-            s->transfer_done = true;
+    while ((msg = curl_multi_info_read(t->conn.multi, &queued)) != NULL) {
+        if (msg->msg == CURLMSG_DONE && msg->easy_handle == t->conn.easy) {
+            t->done = true;
             if (msg->data.result != CURLE_OK) {
-                s->curl_code = (int32_t)msg->data.result;
-                s->has_error = true;
-                if (s->errbuf[0] == '\0') {
-                    snprintf(s->errbuf, sizeof(s->errbuf), "%s", curl_easy_strerror(msg->data.result));
-                }
+                marrow_fail(t, msg->data.result, NULL);
             }
         }
     }
+    if (t->body.too_large) {
+        t->errbuf[0] = '\0';
+        marrow_fail(t, CURLE_FILESIZE_EXCEEDED, "the answer is larger than 64 MiB");
+        return MARROW_TLS_DONE;
+    }
+    if (t->body.oom || t->hdr.headers.oom) {
+        t->errbuf[0] = '\0';
+        marrow_fail(t, CURLE_OUT_OF_MEMORY, "out of memory buffering HTTP response");
+        return MARROW_TLS_DONE;
+    }
+    if (still_running == 0) {
+        t->done = true;
+    }
+    if (t->done) {
+        long http_code = 0;
+        if (t->curl_code == CURLE_OK && t->hdr.status == 0 &&
+            curl_easy_getinfo(t->conn.easy, CURLINFO_RESPONSE_CODE, &http_code) == CURLE_OK) {
+            t->hdr.status = (int32_t)http_code;
+        }
+        return MARROW_TLS_DONE;
+    }
+    if (!t->is_stream) {
+        return MARROW_TLS_PENDING; /* CURLOPT_TIMEOUT_MS ends it */
+    }
+    int64_t now = marrow_monotonic_ms();
+    if (!t->hdr.headers_done) {
+        if (now >= t->open_deadline_ms) {
+            marrow_fail(t, CURLE_OPERATION_TIMEDOUT, "timed out waiting for HTTP response headers");
+            return MARROW_TLS_DONE;
+        }
+        return MARROW_TLS_PENDING;
+    }
+    if (t->body.len != before || t->body_off < t->body.len) {
+        t->idle_deadline_ms = 0;
+    } else if (t->idle_deadline_ms == 0) {
+        t->idle_deadline_ms = now + MARROW_TLS_STREAM_IDLE_MS;
+    } else if (now >= t->idle_deadline_ms) {
+        marrow_fail(t, CURLE_OPERATION_TIMEDOUT, "stream read timed out");
+        return MARROW_TLS_DONE;
+    }
+    return MARROW_TLS_HEADERS;
 }
 
-static size_t marrow_stream_drain_pending(marrow_tls_stream_t *s, uint8_t *dst, size_t cap) {
-    if (s->pending_off >= s->pending.len) {
+/* Names up to `fds_cap` sockets to wait for, with 1 for reading and 2 for writing in `events`, and
+   -1 after the last one. Returns after how many milliseconds to step again at the latest. */
+int64_t marrow_tls_wait_for(uint64_t handle, int32_t *fds, size_t fds_cap, uint32_t *events, size_t events_cap) {
+    for (size_t i = 0; i < fds_cap; i++) {
+        fds[i] = -1;
+    }
+    marrow_tls_transfer_t *t = marrow_from_handle(handle);
+    if (t == NULL || t->done) {
         return 0;
     }
-    size_t avail = s->pending.len - s->pending_off;
-    size_t n = avail < cap ? avail : cap;
-    memcpy(dst, s->pending.data + s->pending_off, n);
-    s->pending_off += n;
-    if (s->pending_off >= s->pending.len) {
-        s->pending.len = 0;
-        s->pending_off = 0;
-        if (s->pending.cap > MARROW_TLS_PENDING_SHRINK_THRESHOLD) {
-            marrow_buf_free(&s->pending);
+    fd_set readable, writable, failed;
+    FD_ZERO(&readable);
+    FD_ZERO(&writable);
+    FD_ZERO(&failed);
+    int highest = -1;
+    size_t count = 0;
+    if (curl_multi_fdset(t->conn.multi, &readable, &writable, &failed, &highest) == CURLM_OK) {
+        for (int fd = 0; fd <= highest && count < fds_cap && count < events_cap; fd++) {
+            uint32_t wanted = (FD_ISSET(fd, &readable) ? 1u : 0u) | (FD_ISSET(fd, &writable) ? 2u : 0u);
+            if (wanted != 0) {
+                fds[count] = fd;
+                events[count] = wanted;
+                count++;
+            }
+        }
+    }
+    long timer = -1;
+    (void)curl_multi_timeout(t->conn.multi, &timer);
+    /* libcurl names no socket while it resolves a name, or for one that an fd_set cannot hold. */
+    long most = count > 0 ? 1000 : 20;
+    return timer >= 0 && timer < most ? timer : most;
+}
+
+int32_t marrow_tls_status(uint64_t handle) {
+    return handle == 0 ? 0 : marrow_from_handle(handle)->hdr.status;
+}
+
+int32_t marrow_tls_curl_code(uint64_t handle) {
+    return handle == 0 ? (int32_t)CURLE_OUT_OF_MEMORY : marrow_from_handle(handle)->curl_code;
+}
+
+size_t marrow_tls_copy_err(uint64_t handle, uint8_t *dst, size_t cap) {
+    const char *msg = handle == 0 ? "out of memory" : marrow_from_handle(handle)->errbuf;
+    return marrow_copy_out((const uint8_t *)msg, strlen(msg), dst, cap);
+}
+
+size_t marrow_tls_copy_headers(uint64_t handle, uint8_t *dst, size_t cap) {
+    if (handle == 0) {
+        return 0;
+    }
+    const marrow_tls_transfer_t *t = marrow_from_handle(handle);
+    return marrow_copy_out(t->hdr.headers.data, t->hdr.headers.len, dst, cap);
+}
+
+/* How many received bytes marrow_tls_take has not returned yet. */
+size_t marrow_tls_available(uint64_t handle) {
+    return handle == 0 ? 0 : marrow_from_handle(handle)->body.len - marrow_from_handle(handle)->body_off;
+}
+
+/* Moves up to `cap` received bytes to `dst` and returns how many. */
+size_t marrow_tls_take(uint64_t handle, uint8_t *dst, size_t cap) {
+    size_t n = marrow_tls_available(handle);
+    if (n > cap) {
+        n = cap;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    marrow_tls_transfer_t *t = marrow_from_handle(handle);
+    memcpy(dst, t->body.data + t->body_off, n);
+    t->body_off += n;
+    if (t->body_off == t->body.len) {
+        t->body.len = 0;
+        t->body_off = 0;
+        if (t->body.cap > MARROW_TLS_PENDING_SHRINK_THRESHOLD) {
+            marrow_buf_free(&t->body);
         }
     }
     return n;
 }
 
-uint64_t marrow_tls_stream_open(
-    const uint8_t *method_ptr, size_t method_len,
-    const uint8_t *url_ptr, size_t url_len,
-    const uint8_t *headers_ptr, size_t headers_len,
-    const uint8_t *body_ptr, size_t body_len,
-    const uint8_t *ca_ptr, size_t ca_len,
-    const uint8_t *cert_ptr, size_t cert_len,
-    const uint8_t *key_ptr, size_t key_len,
-    uint32_t flags,
-    int64_t timeout_ms
-) {
-    marrow_tls_ensure_init();
-
-    marrow_tls_stream_t *s = (marrow_tls_stream_t *)calloc(1, sizeof(marrow_tls_stream_t));
-    if (s == NULL) {
-        return 0;
-    }
-    marrow_header_state_init(&s->hdr);
-    marrow_buf_init(&s->pending);
-
-    s->multi = curl_multi_init();
-    s->easy = curl_easy_init();
-    if (s->multi == NULL || s->easy == NULL) {
-        s->curl_code = (int32_t)CURLE_FAILED_INIT;
-        s->has_error = true;
-        s->transfer_done = true;
-        snprintf(s->errbuf, sizeof(s->errbuf), "curl_multi_init/curl_easy_init failed");
-        return (uint64_t)(uintptr_t)s;
-    }
-
-    CURLcode rc = marrow_configure_easy(
-        s->easy,
-        method_ptr, method_len,
-        url_ptr, url_len,
-        headers_ptr, headers_len,
-        body_ptr, body_len,
-        ca_ptr, ca_len,
-        cert_ptr, cert_len,
-        key_ptr, key_len,
-        flags,
-        timeout_ms,
-        true,
-        s->errbuf,
-        &s->hdr,
-        &s->pending,
-        &s->req_headers
-    );
-    if (rc != CURLE_OK) {
-        s->curl_code = (int32_t)rc;
-        s->has_error = true;
-        s->transfer_done = true;
-        if (s->errbuf[0] == '\0') {
-            snprintf(s->errbuf, sizeof(s->errbuf), "%s", curl_easy_strerror(rc));
-        }
-        return (uint64_t)(uintptr_t)s;
-    }
-
-    CURLMcode mc = curl_multi_add_handle(s->multi, s->easy);
-    if (mc != CURLM_OK) {
-        s->curl_code = (int32_t)CURLE_FAILED_INIT;
-        s->has_error = true;
-        s->transfer_done = true;
-        snprintf(s->errbuf, sizeof(s->errbuf), "curl_multi_add_handle: %s", curl_multi_strerror(mc));
-        return (uint64_t)(uintptr_t)s;
-    }
-
-    int64_t open_timeout = timeout_ms > 0 ? timeout_ms : MARROW_TLS_DEFAULT_STREAM_OPEN_TIMEOUT_MS;
-    int64_t deadline_ms = marrow_monotonic_ms() + open_timeout;
-
-    while (!s->hdr.headers_done && !s->transfer_done) {
-        int still_running = 0;
-        mc = curl_multi_perform(s->multi, &still_running);
-        if (mc != CURLM_OK) {
-            s->curl_code = (int32_t)CURLE_RECV_ERROR;
-            s->has_error = true;
-            s->transfer_done = true;
-            snprintf(s->errbuf, sizeof(s->errbuf), "curl_multi_perform: %s", curl_multi_strerror(mc));
-            break;
-        }
-        marrow_stream_check_done(s);
-
-        if (s->pending.oom || s->hdr.headers.oom) {
-            s->curl_code = (int32_t)CURLE_OUT_OF_MEMORY;
-            s->has_error = true;
-            s->transfer_done = true;
-            snprintf(s->errbuf, sizeof(s->errbuf), "out of memory buffering HTTP stream headers");
-            break;
-        }
-        if (s->hdr.headers_done || s->transfer_done) {
-            break;
-        }
-        if (still_running == 0) {
-            s->transfer_done = true;
-            break;
-        }
-
-        int64_t rem = deadline_ms - marrow_monotonic_ms();
-        if (rem <= 0) {
-            s->curl_code = (int32_t)CURLE_OPERATION_TIMEDOUT;
-            s->has_error = true;
-            s->transfer_done = true;
-            snprintf(s->errbuf, sizeof(s->errbuf), "timed out waiting for HTTP response headers");
-            break;
-        }
-        int poll_ms = rem > 250 ? 250 : (int)rem;
-        int numfds = 0;
-        mc = curl_multi_poll(s->multi, NULL, 0, poll_ms, &numfds);
-        if (mc != CURLM_OK) {
-            s->curl_code = (int32_t)CURLE_RECV_ERROR;
-            s->has_error = true;
-            s->transfer_done = true;
-            snprintf(s->errbuf, sizeof(s->errbuf), "curl_multi_poll: %s", curl_multi_strerror(mc));
-            break;
-        }
-    }
-
-    if (!s->has_error && s->hdr.status == 0) {
-        long http_code = 0;
-        if (curl_easy_getinfo(s->easy, CURLINFO_RESPONSE_CODE, &http_code) == CURLE_OK) {
-            s->hdr.status = (int32_t)http_code;
-        }
-    }
-
-    return (uint64_t)(uintptr_t)s;
-}
-
-int32_t marrow_tls_stream_status(uint64_t handle) {
-    if (handle == 0) {
-        return 0;
-    }
-    const marrow_tls_stream_t *s = (const marrow_tls_stream_t *)(uintptr_t)handle;
-    return s->hdr.status;
-}
-
-int32_t marrow_tls_stream_curl_code(uint64_t handle) {
-    if (handle == 0) {
-        return (int32_t)CURLE_OUT_OF_MEMORY;
-    }
-    const marrow_tls_stream_t *s = (const marrow_tls_stream_t *)(uintptr_t)handle;
-    return s->curl_code;
-}
-
-size_t marrow_tls_stream_copy_err(uint64_t handle, uint8_t *dst, size_t cap) {
-    if (handle == 0) {
-        const char *msg = "out of memory";
-        return marrow_copy_out((const uint8_t *)msg, strlen(msg), dst, cap);
-    }
-    const marrow_tls_stream_t *s = (const marrow_tls_stream_t *)(uintptr_t)handle;
-    return marrow_copy_out((const uint8_t *)s->errbuf, strlen(s->errbuf), dst, cap);
-}
-
-size_t marrow_tls_stream_copy_headers(uint64_t handle, uint8_t *dst, size_t cap) {
-    if (handle == 0) {
-        return 0;
-    }
-    const marrow_tls_stream_t *s = (const marrow_tls_stream_t *)(uintptr_t)handle;
-    return marrow_copy_out(s->hdr.headers.data, s->hdr.headers.len, dst, cap);
-}
-
-int64_t marrow_tls_stream_read(uint64_t handle, uint8_t *dst, size_t cap, int64_t timeout_ms) {
-    if (handle == 0 || dst == NULL || cap == 0) {
-        return -1;
-    }
-    marrow_tls_stream_t *s = (marrow_tls_stream_t *)(uintptr_t)handle;
-
-    size_t drained = marrow_stream_drain_pending(s, dst, cap);
-    if (drained > 0) {
-        s->idle_deadline_ms = 0;
-        return (int64_t)drained;
-    }
-    if (s->pending.oom || s->hdr.headers.oom) {
-        s->curl_code = (int32_t)CURLE_OUT_OF_MEMORY;
-        s->has_error = true;
-        return -1;
-    }
-    if (s->transfer_done) {
-        return s->has_error ? -1 : 0;
-    }
-
-    // A poll expiry yields to the informer without resetting the idle deadline.
-    int64_t now = marrow_monotonic_ms();
-    if (!s->idle_deadline_ms) s->idle_deadline_ms = now + 90000;
-    int64_t deadline_ms = now + timeout_ms;
-
-    for (;;) {
-        int still_running = 0;
-        CURLMcode mc = curl_multi_perform(s->multi, &still_running);
-        if (mc != CURLM_OK) {
-            s->curl_code = (int32_t)CURLE_RECV_ERROR;
-            s->has_error = true;
-            s->transfer_done = true;
-            snprintf(s->errbuf, sizeof(s->errbuf), "curl_multi_perform: %s", curl_multi_strerror(mc));
-            return -1;
-        }
-        marrow_stream_check_done(s);
-
-        drained = marrow_stream_drain_pending(s, dst, cap);
-        if (drained > 0) {
-            s->idle_deadline_ms = 0;
-            return (int64_t)drained;
-        }
-        if (s->pending.oom) {
-            s->curl_code = (int32_t)CURLE_OUT_OF_MEMORY;
-            s->has_error = true;
-            s->transfer_done = true;
-            snprintf(s->errbuf, sizeof(s->errbuf), "out of memory buffering HTTP stream chunk");
-            return -1;
-        }
-        if (s->transfer_done || still_running == 0) {
-            s->transfer_done = true;
-            return s->has_error ? -1 : 0;
-        }
-
-        int poll_ms = 250;
-        if (timeout_ms > 0) {
-            now = marrow_monotonic_ms();
-            int64_t rem = deadline_ms - now;
-            if (now >= s->idle_deadline_ms) {
-                s->curl_code = (int32_t)CURLE_OPERATION_TIMEDOUT;
-                s->has_error = true;
-                snprintf(s->errbuf, sizeof(s->errbuf), "stream read timed out");
-                return -1;
-            }
-            if (rem <= 0) return -2;
-            if (rem < poll_ms) {
-                poll_ms = (int)rem;
-            }
-        }
-
-        int numfds = 0;
-        mc = curl_multi_poll(s->multi, NULL, 0, poll_ms, &numfds);
-        if (mc != CURLM_OK) {
-            s->curl_code = (int32_t)CURLE_RECV_ERROR;
-            s->has_error = true;
-            s->transfer_done = true;
-            snprintf(s->errbuf, sizeof(s->errbuf), "curl_multi_poll: %s", curl_multi_strerror(mc));
-            return -1;
-        }
-    }
-}
-
-void marrow_tls_stream_close(uint64_t handle) {
+void marrow_tls_close(uint64_t handle) {
     if (handle == 0) {
         return;
     }
-    marrow_tls_stream_t *s = (marrow_tls_stream_t *)(uintptr_t)handle;
-    if (s->multi != NULL && s->easy != NULL) {
-        (void)curl_multi_remove_handle(s->multi, s->easy);
+    marrow_tls_transfer_t *t = marrow_from_handle(handle);
+    bool removed = !t->added || curl_multi_remove_handle(t->conn.multi, t->conn.easy) == CURLM_OK;
+    /* A watch that is closed early leaves an unfinished answer on its connection. */
+    if (removed && t->done && t->curl_code == CURLE_OK && t->conn.easy != NULL) {
+        marrow_conn_park(&t->conn);
+    } else {
+        marrow_conn_cleanup(&t->conn);
     }
-    if (s->easy != NULL) {
-        curl_easy_cleanup(s->easy);
+    if (t->req_headers != NULL) {
+        curl_slist_free_all(t->req_headers);
     }
-    if (s->multi != NULL) {
-        curl_multi_cleanup(s->multi);
-    }
-    if (s->req_headers != NULL) {
-        curl_slist_free_all(s->req_headers);
-    }
-    marrow_header_state_free(&s->hdr);
-    marrow_buf_free(&s->pending);
-    free(s);
+    marrow_header_state_free(&t->hdr);
+    marrow_buf_free(&t->body);
+    free(t);
 }

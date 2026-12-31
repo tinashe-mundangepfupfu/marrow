@@ -157,6 +157,29 @@ test "WorkQueue token bucket rate limits bursty add_rate_limited" {
     }
 }
 
+test "After an outage that fails many keys, each one waits for its own backoff only" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        provide { std.sys.Clock.Test } {
+            let q = WorkQueue.new<u64>(RateLimiterConfig.default())
+            defer WorkQueue.close(move q)
+            // The first failure waits 5 ms and the second 10 ms, with 10% jitter.
+            for key in 0..300u64 { q.add_rate_limited(key) }
+            std.sys.Clock.TestControl.advance(std.time.millis(6))
+            for _ in 0..300u64 {
+                let .Some(ticket) = q.try_pop() else { assert false; return }
+                WorkTicket.requeue(move ticket)
+            }
+            std.sys.Clock.TestControl.advance(std.time.millis(12))
+            for _ in 0..300u64 {
+                let .Some(ticket) = q.try_pop() else { assert false; return }
+                WorkTicket.ack(move ticket)
+            }
+            assert q.len() == 0
+        }
+    }
+}
+
 test "WorkQueue deterministic VM SimClock add_after and shutdown waking blocked pop" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let probe0 = std.sys.Clock.now()

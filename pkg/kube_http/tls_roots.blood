@@ -10,45 +10,41 @@ pub layer KubeCaRoots(ca_pem: str): std.sys.TlsRoots {
     }
 }
 
-/// Validates that `config` is supported by the Blood `v0.0.26` `pkg/http` + `pkg/http/tls`
-/// transport.
-///
-/// Rejects malformed `server_url` values with `TransportError.InvalidUrl`, and rejects client
-/// certificate mTLS (`AuthConfig.ClientCert`) and `insecure_skip_tls_verify: true` with an
-/// actionable `TransportError.UnsupportedAuth` citing Blood `v0.0.26` `pkg/tls` limitation
-/// `DEBT-005`.
-pub fn validate_blood_http_config(config: marrow.kube.ClusterConfig) fails { marrow.kube.TransportError } {
-    if config.server_url.is_empty() {
-        fail marrow.kube.TransportError.InvalidUrl {
-            url: "",
-            detail: "cluster server_url must not be empty",
-        }
+priv fn check_server_url(url: str, scheme: str, hint: str) fails { marrow.kube.TransportError } {
+    if !url.starts_with(scheme) {
+        fail marrow.kube.TransportError.InvalidUrl { url: url.clone(), detail: "server_url must start with '${scheme}'. ${hint}" }
     }
-    let is_http = config.server_url.starts_with("http://")
-    let is_https = config.server_url.starts_with("https://")
-    if !is_http && !is_https {
-        fail marrow.kube.TransportError.InvalidUrl {
-            url: config.server_url.clone(),
-            detail: "server_url must start with 'http://' or 'https://'",
-        }
+    if url.len() == scheme.len() {
+        fail marrow.kube.TransportError.InvalidUrl { url: url.clone(), detail: "server_url is missing host after scheme" }
     }
-    let min_len: u64 = if is_https { 9 } else { 8 }
-    if config.server_url.len() < min_len {
-        fail marrow.kube.TransportError.InvalidUrl {
-            url: config.server_url.clone(),
-            detail: "server_url is missing host after scheme",
-        }
-    }
+}
+
+/// Checks that `BloodHttp` can reach `config`: an `http://` server, and no client certificate, which
+/// plain HTTP would silently leave out.
+pub fn validate_plain_http_config(config: marrow.kube.ClusterConfig) fails { marrow.kube.TransportError } {
+    check_server_url(config.server_url, "http://", "Use FfiTls with AwsLcDriver or LibcurlDriver for HTTPS")?
     if config.auth is .ClientCert { .. } {
         fail marrow.kube.TransportError.UnsupportedAuth {
-            detail: "client certificate mTLS is not supported by Blood v0.0.26 pkg/tls (DEBT-005)",
-            hint: "use Bearer/ServiceAccount token auth, route through `kubectl proxy`, or wait for Phase 6 Transport.FfiTls",
+            detail: "a client certificate needs HTTPS",
+            hint: "use an https:// server_url with FfiTls and LibcurlDriver",
+        }
+    }
+}
+
+/// Checks that `AwsLcDriver` can reach `config`. It has no client certificates and cannot skip the
+/// check of the server certificate (`DEBT-005`).
+pub fn validate_awslc_config(config: marrow.kube.ClusterConfig) fails { marrow.kube.TransportError } {
+    check_server_url(config.server_url, "https://", "Use BloodHttp for plain HTTP")?
+    if config.auth is .ClientCert { .. } {
+        fail marrow.kube.TransportError.UnsupportedAuth {
+            detail: "AwsLcDriver does not support client certificates (DEBT-005)",
+            hint: "use a bearer token, or FfiTls with LibcurlDriver",
         }
     }
     if config.insecure_skip_tls_verify {
         fail marrow.kube.TransportError.UnsupportedAuth {
-            detail: "insecure-skip-tls-verify is not supported by Blood v0.0.26 pkg/tls (DEBT-005)",
-            hint: "supply the cluster CA PEM bundle via ca_pem / certificate-authority, route through `kubectl proxy`, or wait for Phase 6 Transport.FfiTls",
+            detail: "AwsLcDriver always verifies the server, so insecure-skip-tls-verify is not supported (DEBT-005)",
+            hint: "supply the cluster CA via certificate-authority, or use FfiTls with LibcurlDriver",
         }
     }
 }

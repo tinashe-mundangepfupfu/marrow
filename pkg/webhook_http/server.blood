@@ -37,6 +37,8 @@ pub struct CertBundle {
     pub key_pem: Vec<u8>,
     /// Counts the different contents seen, starting at `1`.
     pub generation: u64,
+    /// PEM certificates that client certificates must chain to. Empty when client certificates are off.
+    pub ca_pem: str,
 }
 
 /// Overwrites the private key with zeros and empties it.
@@ -54,7 +56,9 @@ impl std.Show for CertBundle {
 pub struct CertReloader {
     priv cert_path: str,
     priv key_path: str,
-    /// SHA-256 over both files as last read, empty before the first read.
+    /// Client CA file, or empty when client certificates are off.
+    priv ca_path: str,
+    /// SHA-256 over the files as last read, empty before the first read.
     priv seen: Vec<u8>,
     priv generation: u64,
     priv accepted: u64,
@@ -86,10 +90,17 @@ pub fn CertReloader.new(cert_path: str, key_path: str) -> CertReloader {
     CertReloader {
         cert_path: cert_path.clone(),
         key_path: key_path.clone(),
+        ca_path: "",
         seen: [],
         generation: 0u64,
         accepted: 0u64,
     }
+}
+
+/// Also watches `ca_path`, the CA that client certificates must be issued by.
+pub fn CertReloader.with_client_ca(move r: CertReloader, ca_path: str) -> CertReloader {
+    r.ca_path = ca_path.clone()
+    r
 }
 
 /// Reads both files and returns them unless they are the pair last passed to `accept`. A pair that
@@ -110,10 +121,31 @@ pub fn CertReloader.next(
         key_pem.zeroize()
         fail err
     }
+    let ca_pem = if r.ca_path.is_empty() {
+        ""
+    } else {
+        let text = std.sys.Fs.read_text(r.ca_path) catch {
+            std.sys.IoError { kind, .. } => {
+                key_pem.zeroize()
+                fail marrow.webhook.Error.io(r.ca_path, kind.message())
+            }
+            std.Malformed { .. } => {
+                key_pem.zeroize()
+                fail marrow.webhook.Error.io(r.ca_path, "client CA file is not valid UTF-8")
+            }
+        }
+        let ca_ok = try check_pem(r.ca_path, "client_ca", std.bytes.of_str(text))
+        if ca_ok is .Err(err) {
+            key_pem.zeroize()
+            fail err
+        }
+        text
+    }
 
     let hash = std.crypto.Sha256.new()
     hash.update(std.bytes.of_str(cert_pem))
     hash.update(key_pem)
+    hash.update(std.bytes.of_str(ca_pem))
     let digest: [u8; 32] = [0u8; 32]
     hash.finish_into_wipe(mut digest)
     if !std.crypto.ct_eq(r.seen, digest) {
@@ -124,7 +156,7 @@ pub fn CertReloader.next(
         key_pem.zeroize()
         return .None
     }
-    .Some(CertBundle { cert_pem: move cert_pem, key_pem: move key_pem, generation: r.generation })
+    .Some(CertBundle { cert_pem: move cert_pem, key_pem: move key_pem, generation: r.generation, ca_pem: move ca_pem })
 }
 
 /// Marks the pair with `generation` as in service, so `next` returns only a different one.
@@ -151,6 +183,12 @@ pub struct ServerConfig {
     pub health_addr: str = "0.0.0.0:8081",
     /// Address on which `marrow.webhook.tls` serves `/metrics` over plain HTTP. Off by default.
     pub metrics_addr: Option<str> = .None,
+    /// PEM file of CAs that client certificates must chain to. Off when unset: any caller that reaches
+    /// the port may send a review. The file is re-read with the server certificate.
+    pub client_ca_path: Option<str> = .None,
+    /// Names a client certificate may carry, as its common name or a DNS subject alternative name.
+    /// Empty accepts any certificate from `client_ca_path`. Needs `client_ca_path`.
+    pub client_names: Vec<str> = [],
 }
 
 impl std.Default for ServerConfig {
@@ -164,6 +202,8 @@ impl std.Default for ServerConfig {
             max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
             health_addr: DEFAULT_HEALTH_ADDR,
             metrics_addr: .None,
+            client_ca_path: .None,
+            client_names: [],
         }
     }
 }
@@ -184,6 +224,8 @@ pub fn ServerConfig.new(bind_addr: str) -> ServerConfig {
         max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
         health_addr: DEFAULT_HEALTH_ADDR,
         metrics_addr: .None,
+        client_ca_path: .None,
+        client_names: [],
     }
 }
 
@@ -240,6 +282,18 @@ pub fn ServerConfig.socket_addr(config: ServerConfig) -> (u32, u16) fails { marr
 pub fn ServerConfig.with_tls_files(move config: ServerConfig, cert_path: str, key_path: str) -> ServerConfig {
     config.cert_path = .Some(cert_path.clone())
     config.key_path = .Some(key_path.clone())
+    config
+}
+
+/// Requires a client certificate issued by a CA in the PEM file `ca_path`.
+pub fn ServerConfig.with_client_ca(move config: ServerConfig, ca_path: str) -> ServerConfig {
+    config.client_ca_path = .Some(ca_path.clone())
+    config
+}
+
+/// Accepts only client certificates whose common name or a DNS subject alternative name is in `names`.
+pub fn ServerConfig.with_client_names(move config: ServerConfig, move names: Vec<str>) -> ServerConfig {
+    config.client_names = move names
     config
 }
 
@@ -485,6 +539,30 @@ priv fn validate_server_config(cfg: ServerConfig) fails { marrow.webhook.Error }
             fail marrow.webhook.Error.invalid_config("key_path", "key_path must not be empty", "provide a valid path to tls.key")
         }
     }
+    if cfg.client_ca_path is .Some(ca) {
+        if ca.trim().is_empty() {
+            fail marrow.webhook.Error.invalid_config(
+                "client_ca_path",
+                "client_ca_path must not be empty",
+                "provide a PEM file of the CAs that issue client certificates, or leave client certificates off",
+            )
+        }
+    } else if !cfg.client_names.is_empty() {
+        fail marrow.webhook.Error.invalid_config(
+            "client_names",
+            "client names need a client CA",
+            "set ServerConfig.with_client_ca, or leave the names empty",
+        )
+    }
+    for i in 0..cfg.client_names.len() {
+        if cfg.client_names[i].trim().is_empty() || cfg.client_names[i].contains("\n") {
+            fail marrow.webhook.Error.invalid_config(
+                "client_names",
+                "a client name is empty or contains a line break",
+                "use the common name or a DNS name of the client certificate",
+            )
+        }
+    }
 }
 
 /// Whether a Content-Type names JSON. Parameters such as `charset` are allowed.
@@ -699,7 +777,7 @@ pub fn serve_webhooks(
     cancel: std.tasks.CancelToken,
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { marrow.webhook.Error } {
     let (addr, port) = config.socket_addr()?
-    if config.cert_path.is_some() || config.key_path.is_some() {
+    if config.cert_path.is_some() || config.key_path.is_some() || config.client_ca_path.is_some() {
         fail marrow.webhook.Error.invalid_config(
             "tls",
             "serve_webhooks serves plain HTTP and would ignore the configured certificate",

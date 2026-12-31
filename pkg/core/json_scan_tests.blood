@@ -74,6 +74,16 @@ test "A very deep value takes memory in proportion to its size and does not recu
     assert skip_with_budget(text)? == text.len()
 }
 
+test "Nesting depth counts containers past the parser limit" {
+    assert json_nesting_depth("1")? == 0
+    assert json_nesting_depth(" {} ")? == 1
+    assert json_nesting_depth("{\"a\":[1]}")? == 2
+    assert json_nesting_depth(nested("[", "]", 200, "0"))? == 200
+    assert json_nesting_depth(nested("{\"a\":", "}", 128, "1"))? == 128
+    assert (try json_nesting_depth("[")).is_err()
+    assert (try json_nesting_depth("{} x")).is_err()
+}
+
 test "Metadata is found around deep values" {
     let deep = nested("{\"a\":", "}", 500, "1")
     let raw = "{\"kind\":\"K\",\"a\":${deep},\"metadata\":{\"managedFields\":[${deep}],\"name\":\"a\\u003cb\",\"namespace\":\"n\",\"resourceVersion\":\"7\",\"ownerReferences\":[5,{\"uid\":9},{\"name\":\"o\",\"uid\":\"u1\"},{\"uid\":\"u2\"}],\"generation\":3},\"spec\":${deep}}"

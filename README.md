@@ -11,7 +11,7 @@
 Marrow lets you run the same reconciler against an in-memory Kubernetes API and a live cluster. In a test, you can advance the clock, inject a write conflict, and check that a retry creates exactly one Job.
 
 > [!WARNING]
-> Marrow is pre-alpha and targets Blood `0.0.26`. Blood’s built-in TLS is unaudited. Managers therefore use libcurl by default. [Read what is not ready](#what-works-and-what-is-not-ready).
+> Marrow is pre-alpha and targets Blood `0.0.28`. Nobody has audited Blood’s TLS bindings. Managers therefore use libcurl by default. [Read what is not ready](#what-works-and-what-is-not-ready).
 
 ## What works and what is not ready
 
@@ -67,7 +67,7 @@ kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
 ## Quickstart
 
 ### Prerequisites
-- [Blood `0.0.26`](https://github.com/anomalyco/blood/releases) (`blood --version`)
+- [Blood `0.0.28`](https://github.com/anomalyco/blood/releases) (`blood --version`)
 - Clang 16+ and libcurl development headers (on Ubuntu, install `clang libcurl4-openssl-dev`)
 - OpenSSL 3 development headers to build the webhook server, Linux only (`libssl-dev`)
 - Python 3 and the OpenSSL command-line tools for the loopback mTLS tests (on Ubuntu, install `python3 openssl`)
@@ -231,7 +231,7 @@ blood build examples.cronjob.manager.main -o /tmp/marrow-cronjob-manager
 /tmp/marrow-cronjob-manager --ns default
 ```
 
-The manager uses libcurl for HTTPS. `--blood-tls` selects Blood's own unaudited TLS for development. `--ffi-tls` makes the manager refuse a server without HTTPS. Omit `--server` to retain kubeconfig credentials and CA settings. The manager requests 60-second watches. Idle reads yield every second so the informer can check cancellation without reopening a watch. The native driver times out after 90 seconds without data.
+The manager uses libcurl for HTTPS. `--blood-tls` selects Blood's HTTP client with [AWS-LC](https://github.com/aws/aws-lc) instead, linked into the binary. It speaks TLS 1.3 only, and refuses a kubeconfig with a client certificate or `insecure-skip-tls-verify`. AWS-LC is widely used, but Blood's binding to it is new and unaudited. `--ffi-tls` keeps libcurl. Both flags make the manager refuse a server without HTTPS, so leave them out with `kubectl proxy`. Omit `--server` to retain kubeconfig credentials and CA settings. The manager requests 60-second watches. Idle reads yield every second so the informer can check cancellation without reopening a watch. The native driver times out after 90 seconds without data.
 
 Active CronJobs requeue at their next scheduled UTC tick. Suspended CronJobs wait for changes. Periodic resync is off by default. Use `--resync-secs 2` to opt into the previous two-second resync. Two objects are reconciled at the same time (`--concurrency`), each for at most 30 seconds (`--reconcile-timeout-secs`). With `--leader-elect`, several managers can run and one works.
 

@@ -248,3 +248,24 @@ test "An object that does not fit the type is refused with the reason, not with 
         assert refusal_of(handle_validate_with_schema(review, marrow.schema.Schema.object())?)?.contains("nesting exceeds maximum depth")
     }
 }
+
+test "An admission review nested past what the parser reads is refused with the reason" {
+    let deep = "{\"spec\":${std.text.repeat("[", 200)}${std.text.repeat("]", 200)}}"
+    let review = make_review_json("uid-bad", "CREATE", deep, .None)
+    // The call must return a refusal. An error here becomes HTTP 400, and failurePolicy Ignore
+    // then lets the object through with no reason for the user.
+    assert refusal_of(handle_mutate<TestWidget>(review) { obj, _op => obj.clone() }?)?.contains("nesting exceeds maximum depth")
+    assert refusal_of(allow_widget(review)?)?.contains("nesting exceeds maximum depth")
+    assert refusal_of(handle_validate_raw(review) { _req => ValidationDecision.allow() }?)?.contains("nesting exceeds maximum depth")
+    assert refusal_of(handle_validate_with_schema(review, marrow.schema.Schema.object())?)?.contains("nesting exceeds maximum depth")
+
+    // Around the depth where the parser gives up, no level may fall between the two checks.
+    for levels in 110..150 {
+        let near = "{\"spec\":${std.text.repeat("[", levels)}${std.text.repeat("]", levels)}}"
+        let edge = make_review_json("uid-bad", "CREATE", near, .None)
+        assert refusal_of(handle_validate_raw(edge) { _req => ValidationDecision.allow() }?)?.contains("nesting exceeds maximum depth")
+    }
+
+    let stored = make_review_json("uid-bad", "UPDATE", "{\"apiVersion\":\"example.io/v1\",\"kind\":\"Widget\",\"spec\":{\"image\":\"nginx\"}}", .Some(deep))
+    assert refusal_of(allow_widget(stored)?)?.contains("nesting exceeds maximum depth")
+}

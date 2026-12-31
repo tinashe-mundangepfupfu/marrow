@@ -116,6 +116,28 @@ test "AC-505 CertReloader returns a pair until it is accepted, then only a diffe
     }
 }
 
+test "CertReloader returns a new bundle when only the client CA changes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/certs")?
+        std.sys.write_text("/certs/tls.crt", sample_cert_pem("CERT"))?
+        std.sys.write_text("/certs/tls.key", sample_key_pem("KEY"))?
+        std.sys.write_text("/certs/ca.crt", sample_cert_pem("CA1"))?
+        let reloader = CertReloader.new("/certs/tls.crt", "/certs/tls.key").with_client_ca("/certs/ca.crt")
+        let .Some(first) = reloader.next()? else { assert false; return }
+        assert first.ca_pem.contains("CA1")
+        reloader.accept(first.generation)
+        assert reloader.next()? is .None
+
+        std.sys.write_text("/certs/ca.crt", sample_cert_pem("CA2"))?
+        let .Some(second) = reloader.next()? else { assert false; return }
+        assert second.generation == first.generation + 1u64
+        assert second.ca_pem.contains("CA2")
+
+        std.sys.write_text("/certs/ca.crt", "not-a-valid-pem")?
+        assert (try reloader.next()).is_err()
+    }
+}
+
 test "the private key is neither shown nor kept after wiping" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/certs")?
@@ -338,4 +360,10 @@ test "ServerConfig defaults and validation" {
     // Mismatched cert without key is rejected
     let half_cfg = ServerConfig { bind_addr: "127.0.0.1:9443", cert_path: .Some("/certs/tls.crt"), key_path: .None }
     assert (try validate_server_config(half_cfg)).is_err()
+
+    let named = ServerConfig.new("127.0.0.1:9443").with_client_names(["apiserver"])
+    assert (try validate_server_config(named)).is_err()
+    let with_ca = ServerConfig.new("127.0.0.1:9443").with_tls_files("/certs/tls.crt", "/certs/tls.key")
+        .with_client_ca("/certs/ca.crt").with_client_names(move ["apiserver"])
+    validate_server_config(with_ca)?
 }

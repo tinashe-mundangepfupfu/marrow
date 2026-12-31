@@ -84,7 +84,7 @@ priv fn cmp_jobs_oldest_first(a: marrow.k8s.Job, b: marrow.k8s.Job) -> Ordering 
 }
 
 priv fn delete_job_if_exists(ns: str, name: str) needs { marrow.kube.Api } fails { marrow.ctrl.Error } {
-    if (try marrow.kube.delete<marrow.k8s.Job>(ns, name, marrow.kube.DeleteOptions.new())) is .Err(err) {
+    if (try marrow.kube.delete<marrow.k8s.Job>(ns, name)) is .Err(err) {
         if !err.is_not_found() { fail marrow.ctrl.Error.from_api(err) }
     }
 }

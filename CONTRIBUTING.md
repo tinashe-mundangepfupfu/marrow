@@ -6,7 +6,7 @@ Thank you for contributing to Marrow! Marrow is built on strict compile-time gua
 
 ## Local Development Workflow
 
-1. Install the pinned Blood toolchain listed in [`workspace.blood`](workspace.blood) (`0.0.26`).
+1. Install the pinned Blood toolchain listed in [`workspace.blood`](workspace.blood) (`0.0.28`).
 2. Run fast inner-loop tests on the package you are editing:
    ```sh
    blood test pkg/core
@@ -27,6 +27,8 @@ Thank you for contributing to Marrow! Marrow is built on strict compile-time gua
    python3 scripts/test_k8s_types.py && python3 scripts/k8s_types.py --check   # downloads the API definition
    python3 scripts/test_verify_release.py && python3 scripts/test_release_order.py
    python3 scripts/load/run.py soak --minutes 1      # after make manager
+   python3 scripts/load/run.py tls                   # needs a Python with TLS 1.3
+   python3 scripts/load/run.py one-cpu               # Linux only
    scripts/test-webhook-tls.sh plain                 # Linux containers
    make test-e2e IMG=marrow-cronjob:dev              # three disposable kind clusters
    ```
@@ -63,7 +65,7 @@ Every pull request must uphold these invariants:
 
 ## Security & Pre-Alpha TLS Note
 
-Blood `0.0.26`'s native `pkg/tls` and `pkg/http/tls` are unaudited pre-alpha. Do not expose `pkg/tls` internals in public Marrow APIs; production TLS work should target the `marrow.kube.http.FfiTlsDriver` boundary (`pkg/kube_http/ffitls.blood`).
+Blood `0.0.28`'s `pkg/tls`, its AWS-LC binding `tls.awslc` and `pkg/http/tls` are unaudited pre-alpha. Do not expose `pkg/tls` internals in public Marrow APIs; TLS clients implement `marrow.kube.http.FfiTlsDriver` (`pkg/kube_http/ffitls.blood`), as `LibcurlDriver` and `AwsLcDriver` do. A program can provide `AwsLcDriver` only directly in `main`, and its package has to list `tls.awslc`.
 
 ## CI and release integrity
 

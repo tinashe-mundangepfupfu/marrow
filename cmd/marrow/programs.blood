@@ -3,8 +3,8 @@ namespace marrow.cli
 // The programs and the image that `marrow create` writes. The CronJob example is rendered from the
 // same templates, and a test compares them, so change a template and the example together.
 
-priv const AMD64_DIGEST: str = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
-priv const ARM64_DIGEST: str = "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+priv const AMD64_DIGEST: str = "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+priv const ARM64_DIGEST: str = "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
 
 priv const MANAGER_TEMPLATE: str = r#"namespace @NAMESPACE@
 
@@ -23,7 +23,7 @@ impl cli.Command for ManagerArgs {
         cli.Command.spec<marrow.ctrl.http.OperatorArgs>(mut s, cmd)
         let _ = cli.arg(mut s, cmd, "blood_tls", .Flag, cli.Attrs {
             role: .Flag { long: "blood-tls" },
-            help: "Development only: use Blood's own TLS, which is not audited, instead of libcurl.",
+            help: "Use Blood's HTTP client with AWS-LC instead of libcurl. TLS 1.3 only, without client certificates.",
             opts: cli.ArgOptions { conflicts: ["ffi_tls"] },
         })
     }
@@ -94,11 +94,19 @@ priv fn dispatch(args: ManagerArgs) -> u8 needs {
     let cluster = rt.cluster_config()
     // Without HTTPS there is no TLS client to choose, for example behind `kubectl proxy`.
     let https = cluster.server_url.starts_with("https://")
-    if args.operator.ffi_tls && !https {
-        std.sys.Stdio.eprintln("${NAME}: --ffi-tls requires an HTTPS server. Check KUBECONFIG or --server.")
+    if (args.operator.ffi_tls || args.blood_tls) && !https {
+        let flag = if args.blood_tls { "--blood-tls" } else { "--ffi-tls" }
+        std.sys.Stdio.eprintln("${NAME}: ${flag} requires an HTTPS server. Check KUBECONFIG or --server.")
         return 1u8
     }
-    let run_res: Result<(), marrow.ctrl.Error> = if https && !args.blood_tls {
+    if args.blood_tls {
+        // Refuse now instead of at the first request.
+        if (try marrow.kube.http.validate_awslc_config(cluster)) is .Err(err) {
+            std.sys.Stdio.eprintln("${NAME}: --blood-tls: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    let run_res: Result<(), marrow.ctrl.Error> = if https {
         let config = marrow.kube.ffitls.build_ffitls_config(cluster)
         provide { marrow.kube.http.FfiTls(config) } {
             run_operator(rt)
@@ -114,8 +122,13 @@ priv fn dispatch(args: ManagerArgs) -> u8 needs {
 
 /// Entrypoint of the `@TITLE@` operator manager.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, marrow.kube.ffitls.LibcurlDriver } {
-        cli.run_as<ManagerArgs>("${NAME}-manager", @VERSION@) { args => dispatch(args) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = cli.try_parse_env_as<ManagerArgs>("${NAME}-manager", @VERSION@) catch { usage => return cli.report(usage) }
+        if args.blood_tls {
+            provide { marrow.kube.http.AwsLcDriver } { dispatch(args) }
+        } else {
+            provide { marrow.kube.ffitls.LibcurlDriver } { dispatch(args) }
+        }
     }
 }
 "#
@@ -139,6 +152,10 @@ pub struct WebhookArgs {
     pub health_addr: str = "0.0.0.0:8081",
     /// IPv4 address and TCP port that answer /metrics over plain HTTP, such as 0.0.0.0:8080 (empty turns it off).
     pub metrics_addr: str = "",
+    /// PEM file of CAs for client certificates. Empty leaves client certificates off. Re-read every 10 seconds.
+    pub client_ca_path: str = "",
+    /// Comma-separated names a client certificate may carry. Empty accepts any certificate from the CA.
+    pub client_names: str = "",
 }
 
 @HANDLERS@priv fn build_router() -> marrow.webhook.http.Router {
@@ -154,6 +171,9 @@ priv fn serve_until_signal(args: WebhookArgs, signals: std.sys.SignalWatcher) ->
         .with_tls_files(args.cert_path, args.key_path)
         .with_health_addr(args.health_addr)
     if !args.metrics_addr.is_empty() { config = config.with_metrics_addr(args.metrics_addr) }
+    if !args.client_ca_path.is_empty() { config = config.with_client_ca(args.client_ca_path) }
+    // Also without a CA, so that the server refuses to start instead of checking nobody.
+    if !args.client_names.is_empty() { config = config.with_client_names(args.client_names.split(",")) }
     let source = std.tasks.CancelSource.new()
     defer source.close()
     let finished = std.sync.Atomic.new<bool>(false)
@@ -312,6 +332,8 @@ priv fn render_manager_package(m: ManagerSpec) -> str {
     out.push("        Dep { name: \"marrow_kube\", caps: [] }\n")
     out.push("        Dep { name: \"marrow_kube_http\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
     out.push("        Dep { name: \"marrow_kube_ffitls\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("        // Provided in main through marrow.kube.http.AwsLcDriver, which needs it to be named here.\n")
+    out.push("        Dep { name: \"tls.awslc\", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }\n")
     out.push("        Dep { name: \"marrow_ctrl\", caps: [] }\n")
     out.push("        Dep { name: \"marrow_ctrl_http\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }\n")
     out.push("        Dep { name: \"${m.api_package}\", caps: [] }\n")

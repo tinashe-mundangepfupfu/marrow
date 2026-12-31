@@ -39,58 +39,48 @@ priv fn str_bytes(s: str) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
-test "validate_blood_http_config accepts supported configs and rejects ClientCert and insecure TLS" {
-    let http_cfg = marrow.kube.ClusterConfig.new("http://127.0.0.1:8001")
-    validate_blood_http_config(http_cfg)?
+test "BloodHttp takes plain HTTP only, and AwsLcDriver HTTPS only, without what neither can do" {
+    let plain = marrow.kube.ClusterConfig.new("http://127.0.0.1:8001")
+    validate_plain_http_config(plain)?
+    let .Err(no_tls) = try validate_awslc_config(plain) else { assert false }
+    // A driver that sent the token to an http:// server would show it to everyone on the way.
+    assert no_tls is .InvalidUrl { .. }
 
-    let bearer_cfg = marrow.kube.ClusterConfig {
+    let bearer = marrow.kube.ClusterConfig {
         server_url: "https://10.96.0.1:443",
         auth: marrow.kube.AuthConfig.BearerToken("sa-token"),
         ca_pem: .Some("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n"),
     }
-    validate_blood_http_config(bearer_cfg)?
-
-    let basic_cfg = marrow.kube.ClusterConfig {
+    validate_awslc_config(bearer)?
+    let .Err(only_plain) = try validate_plain_http_config(bearer) else { assert false }
+    assert std.text.show(only_plain).contains("AwsLcDriver")
+    validate_awslc_config(marrow.kube.ClusterConfig {
         server_url: "https://k8s.local:6443",
         auth: marrow.kube.AuthConfig.Basic { username: "admin", password: "pw" },
+    })?
+
+    let bad_urls = ["ftp://127.0.0.1:6443", "http://", "https://", ""]
+    for i in 0..bad_urls.len() {
+        let bad = marrow.kube.ClusterConfig.new(bad_urls[i])
+        assert (try validate_plain_http_config(bad)).is_err()
+        assert (try validate_awslc_config(bad)).is_err()
     }
-    validate_blood_http_config(basic_cfg)?
 
-    // Invalid scheme rejected with InvalidUrl.
-    let bad_scheme = marrow.kube.ClusterConfig.new("ftp://127.0.0.1:6443")
-    let r_bad = try validate_blood_http_config(bad_scheme)
-    let .Err(e_bad) = r_bad else { assert false }
-    assert e_bad is .InvalidUrl { .. }
-
-    // ClientCert rejected with UnsupportedAuth referencing DEBT-005.
-    let mtls_cfg = marrow.kube.ClusterConfig {
+    let cert = marrow.kube.AuthConfig.ClientCert { cert_pem: "C", key_pem: "K" }
+    let .Err(mtls) = try validate_awslc_config(marrow.kube.ClusterConfig {
         server_url: "https://127.0.0.1:6443",
-        auth: marrow.kube.AuthConfig.ClientCert { cert_pem: "C", key_pem: "K" },
-    }
-    let r_mtls = try validate_blood_http_config(mtls_cfg)
-    let .Err(e_mtls) = r_mtls else { assert false }
-    match e_mtls {
-        .UnsupportedAuth { detail, hint } => {
-            assert detail.contains("DEBT-005")
-            assert hint.contains("kubectl proxy")
-        }
-        _ => assert false
-    }
+        auth: cert.clone(),
+    }) else { assert false }
+    let .UnsupportedAuth { detail, hint } = mtls else { assert false }
+    assert detail.contains("DEBT-005")
+    assert hint.contains("LibcurlDriver")
+    assert (try validate_plain_http_config(marrow.kube.ClusterConfig { server_url: "http://127.0.0.1:8001", auth: cert })).is_err()
 
-    // insecure_skip_tls_verify rejected with UnsupportedAuth referencing DEBT-005.
-    let insecure_cfg = marrow.kube.ClusterConfig {
+    let .Err(insecure) = try validate_awslc_config(marrow.kube.ClusterConfig {
         server_url: "https://127.0.0.1:6443",
         insecure_skip_tls_verify: true,
-    }
-    let r_ins = try validate_blood_http_config(insecure_cfg)
-    let .Err(e_ins) = r_ins else { assert false }
-    match e_ins {
-        .UnsupportedAuth { detail, hint } => {
-            assert detail.contains("DEBT-005")
-            assert hint.contains("FfiTls")
-        }
-        _ => assert false
-    }
+    }) else { assert false }
+    assert insecure is .UnsupportedAuth { .. }
 }
 
 test "KubeCaRoots returns RootSource.Pem with exact CA bytes" {
@@ -366,12 +356,9 @@ test "BloodHttpOverClient preserves final bytes when chunk.done is true and hand
     }
 }
 
-test "BloodHttp layer eagerly rejects unsupported config and compiles directly with Api.Live" {
+test "BloodHttp refuses an HTTPS server when it is provided" {
     provide { std.sys.Host } {
-        let bad_cfg = marrow.kube.ClusterConfig {
-            server_url: "https://127.0.0.1:6443",
-            insecure_skip_tls_verify: true,
-        }
+        let bad_cfg = marrow.kube.ClusterConfig.new("https://127.0.0.1:6443")
         let r: Result<u64, marrow.kube.TransportError> = try {
             provide { BloodHttp(bad_cfg), marrow.kube.Api.Live } {
                 let _ = try marrow.kube.Api.get(marrow.core.Gvr.core("v1", "configmaps"), "default", "x")
@@ -379,7 +366,7 @@ test "BloodHttp layer eagerly rejects unsupported config and compiles directly w
             }
         }
         let .Err(e) = r else { assert false }
-        assert e is .UnsupportedAuth { .. }
+        assert e is .InvalidUrl { .. }
     }
 }
 

@@ -58,8 +58,7 @@ jobs:
           git fsck --strict --no-dangling
           git diff --exit-code HEAD --
           # Keep the version and the Linux release digests in one reviewed change.
-          test "$(grep -Ec '^[[:space:]]*toolchain:' workspace.blood)" = 1
-          grep -Eq '^[[:space:]]*toolchain:[[:space:]]*"0[.]0[.]26"[[:space:]]*$' workspace.blood
+          scripts/toolchain-pins.sh
 
       - name: Install Clang and the libcurl and OpenSSL headers
         run: |
@@ -210,7 +209,10 @@ jobs:
           manager="$RUNNER_TEMP/marrow-cronjob-manager"
           python3 scripts/load/test_load.py
           python3 scripts/load/run.py scale --manager "$manager" --objects 2000 --max-cpu-secs 10
+          python3 scripts/load/run.py one-cpu --manager "$manager"
           python3 scripts/load/run.py soak --manager "$manager" --minutes 1
+          python3 scripts/load/run.py soak --manager "$manager" --minutes 1 --tls blood
+          sudo python3 scripts/load/run.py tls --manager "$manager"  # root, to add a CA to the system
 
   # The image is built inside Docker, so these jobs need no compiler on the runner.
   kind:
@@ -239,6 +241,9 @@ jobs:
           scripts/bundle.sh
       - name: Run the scenario on a disposable cluster
         run: scripts/e2e-kind.sh ${{ matrix.scenario }}
+      - name: Require a client certificate from the API server
+        if: matrix.scenario == 'webhook'
+        run: scripts/e2e-webhook-package1.sh
 
   webhook-tls:
     name: Webhook TLS and sanitizers (${{ matrix.arch }})

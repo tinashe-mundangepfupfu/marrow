@@ -46,23 +46,28 @@ pub fn BackoffConfig.with_jitter(move config: BackoffConfig, bps: u64, seed: u64
     config
 }
 
-/// Combined per-key exponential backoff and global token-bucket rate-limiter configuration.
+/// How a failed key is retried: with its own exponential backoff, and optionally with a limit on the
+/// retries of all keys together.
+///
+/// That limit is off by default, as in controller-runtime since it has a priority queue. Every failed
+/// attempt takes a place in it, also when the key is reconciled earlier for another reason. So a short
+/// outage that fails many keys delays all of them for minutes, and their objects pile up meanwhile.
 @derive(std.Eq, std.Show, Copy)
 pub struct RateLimiterConfig {
     /// Per-key exponential backoff settings.
     pub backoff: BackoffConfig = BackoffConfig {},
-    /// Sustained refill rate in tokens per second (`0` disables token-bucket throttling).
-    pub bucket_qps: u64 = 10,
-    /// Maximum burst tokens available in the token bucket (`0` disables token-bucket throttling).
-    pub bucket_burst: u64 = 100,
+    /// Retries per second of all keys together, after a burst. `0` means no limit.
+    pub bucket_qps: u64 = 0,
+    /// Retries that may run at once before `bucket_qps` applies. `0` means no limit.
+    pub bucket_burst: u64 = 0,
 }
 
 impl std.Default for RateLimiterConfig {
     fn default() -> RateLimiterConfig {
         RateLimiterConfig {
             backoff: std.Default.default(),
-            bucket_qps: 10,
-            bucket_burst: 100,
+            bucket_qps: 0,
+            bucket_burst: 0,
         }
     }
 }
