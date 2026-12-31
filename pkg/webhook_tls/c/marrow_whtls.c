@@ -126,8 +126,14 @@
 #define STACK_BYTES (256 * 1024)
 #endif
 
-/* Clang diagnoses a guarded field that is read or written without its mutex. */
-#if defined(__clang__)
+/* Clang diagnoses a guarded field that is read or written without its mutex. In C, only version 19 and
+   later can name a mutex of the same struct. Apple's 17 is based on it; Ubuntu 24.04 has 18. */
+#if defined(__apple_build_version__) && __clang_major__ >= 17
+#define THREAD_SAFETY 1
+#elif defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 19
+#define THREAD_SAFETY 1
+#endif
+#ifdef THREAD_SAFETY
 #define CAPABILITY(x) __attribute__((capability(x)))
 #define GUARDED_BY(x) __attribute__((guarded_by(x)))
 #define REQUIRES(...) __attribute__((requires_capability(__VA_ARGS__)))
