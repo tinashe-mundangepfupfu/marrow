@@ -272,7 +272,7 @@ Before Product Owner sign-off on **Phases 2, 3, 4, 5, and 6**, **all four** stan
 
 ### 6.4 v0.2 implementation and acceptance
 
-All six items have code or documentation in the workspace. The [live v0.2 report](./benchmark-report-v0.2.html) records the acceptance results and [raw measurements](./benchmark-v0.2.json). The [Blood upgrade guide](./UPGRADING_BLOOD.md) covers verification tiers and the [upstream feedback](./BLOOD_UPSTREAM_FEEDBACK.md) tracks remaining compiler and library limitations.
+All six items have code or documentation in the workspace. The [live v0.2 report](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.5.0/docs/benchmark-report-v0.2.html) records the acceptance results and [raw measurements](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.5.0/docs/benchmark-v0.2.json). The [Blood upgrade guide](./UPGRADING_BLOOD.md) covers verification tiers and the [upstream feedback](./BLOOD_UPSTREAM_FEEDBACK.md) tracks remaining compiler and library limitations.
 
 | Item | Implementation |
 |---|---|
@@ -283,11 +283,11 @@ All six items have code or documentation in the workspace. The [live v0.2 report
 | IMP-05 | `ApiRateLimit` provides optional client-side throttling. |
 | IMP-06 | `marrow verify` accepts engine, release and target options. `marrow doctor` recognizes binary entry points and the new packages. |
 
-Managers use `FfiTls` and `LibcurlDriver` for HTTPS by default, with kubeconfig support. `--blood-tls` selects `FfiTls` with `AwsLcDriver`. `BloodHttp` speaks plain HTTP only. `--ffi-tls` is still accepted and refuses a server without HTTPS. The [v0.1 benchmark](./benchmark-report.html) predates these changes.
+Managers use `FfiTls` and `LibcurlDriver` for HTTPS by default, with kubeconfig support. `--blood-tls` selects `FfiTls` with `AwsLcDriver`. `BloodHttp` speaks plain HTTP only. `--ffi-tls` is still accepted and refuses a server without HTTPS. The [v0.1 benchmark](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.5.0/docs/benchmark-report.html) predates these changes.
 
 #### Live acceptance review · 28 December 2026
 
-The release candidate at `444ada1` supersedes the first v0.2 measurements at `03f0e99`. The [evidence file](./benchmark-v0.2.json) retains both runs and the v0.1 baseline.
+The release candidate at `444ada1` supersedes the first v0.2 measurements at `03f0e99`. The [evidence file](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.5.0/docs/benchmark-v0.2.json) retains both runs and the v0.1 baseline.
 
 - [x] All nine functional checks passed for Marrow and Go on direct kind mTLS. Both recorded zero writes during the 20-second steady window. Marrow reconciled zero times and Go reconciled 50 times.
 - [x] IMP-01 scheduling and API budget passed. Active schedules fired with periodic resync disabled. Two initial lists, four watch opens and 196 writes totaled **202 requests**, below 210. Non-mutating traffic fell 99.8% from v0.1. In two extra runs with two-second resync, the cache eliminated 100 of 100 GET/LIST calls over 50 reconciles.

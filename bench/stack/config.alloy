@@ -1,0 +1,23 @@
+discovery.kubernetes "operators" {
+  role = "pod"
+  namespaces { names = ["bench-marrow", "bench-kubebuilder"] }
+}
+discovery.relabel "operators" {
+  targets = discovery.kubernetes.operators.targets
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_operator"]
+    regex         = "(.+)"
+    target_label  = "operator"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label  = "pod"
+  }
+}
+loki.source.kubernetes "operators" {
+  targets    = discovery.relabel.operators.output
+  forward_to = [loki.write.default.receiver]
+}
+loki.write "default" {
+  endpoint { url = "http://loki.observability:3100/loki/api/v1/push" }
+}

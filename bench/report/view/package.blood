@@ -1,0 +1,9 @@
+/// Draws the views of the report. The same code makes the finished page and, as WebAssembly, answers
+/// to clicks in it. It needs no rights at all.
+Package {
+    name: "bench_view"
+    src: "."
+    entry: "bench.view.root"
+    caps: []
+    ffi: Ffi { symbols: ["bench_*"] }
+}

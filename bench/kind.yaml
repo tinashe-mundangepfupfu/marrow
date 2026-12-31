@@ -1,0 +1,17 @@
+# One node for the operator under test and one for everything that measures it. The ports are on
+# localhost only.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    image: &node kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    extraPortMappings:
+      - {containerPort: 30300, hostPort: 13000, listenAddress: 127.0.0.1}  # Grafana
+      - {containerPort: 30090, hostPort: 19090, listenAddress: 127.0.0.1}  # Prometheus
+      - {containerPort: 30310, hostPort: 13100, listenAddress: 127.0.0.1}  # Loki
+  - role: worker
+    image: *node
+    labels: {bench: operator}
+  - role: worker
+    image: *node
+    labels: {bench: observability}

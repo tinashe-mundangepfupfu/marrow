@@ -1,0 +1,271 @@
+{
+ "title": "Half the memory. The same speed.",
+ "lead": "The same CronJob operator, written once with Marrow and once with Kubebuilder's libraries, on the same cluster with the same limits. Marrow needs half the memory, and less CPU when much changes. Kubebuilder costs less when nothing changes.",
+ "stamps": [
+  {
+   "value": "30 MiB",
+   "who": "marrow",
+   "text": "of memory at 400 changes per second. Kubebuilder needs 60 MiB."
+  },
+  {
+   "value": "14% less",
+   "who": "marrow",
+   "text": "CPU time at 400 changes per second. Up to 200 there is no clear difference."
+  },
+  {
+   "value": "28 ms",
+   "who": "both",
+   "text": "until 99% of 400 changes per second are live. Kubebuilder: 29 ms, no clear difference."
+  },
+  {
+   "value": "83% less",
+   "who": "kubebuilder",
+   "text": "CPU when nothing changes, and half the API requests."
+  }
+ ],
+ "fair": [
+  {
+   "title": "The same work under the same conditions",
+   "text": "The same manifests, limits of 0.5 CPU and 512 MiB, probes and node. 2 reconciles at a time, leader election, no limit on API requests. Only one operator runs at a time, and they take turns at going first."
+  },
+  {
+   "title": "Kubebuilder is tuned",
+   "text": "Its cache drops managedFields, and its own status updates do not reconcile an object again. Marrow always works that way, Kubebuilder leaves it to you. With its defaults, Kubebuilder took 68 MiB in an earlier run."
+  },
+  {
+   "title": "Measured from outside",
+   "text": "A change is live when the status of the object shows it. The load generator measures that from the moment it sends the change."
+  },
+  {
+   "title": "A winner has to be clear",
+   "text": "The report names one only when no run of one operator reaches into the range of the other, and the difference is 5% or more."
+  }
+ ],
+ "limits": [
+  {
+   "title": "No upper limit",
+   "text": "Both kept up with every rate. This does not show where either of them breaks."
+  },
+  {
+   "title": "One computer",
+   "text": "The API server, etcd and the operators share one laptop. Compare the two operators, and not these numbers with those of a real cluster."
+  },
+  {
+   "title": "Small objects, one controller",
+   "text": "Nothing about large objects, many controllers or webhooks."
+  },
+  {
+   "title": "How fast each recovers",
+   "text": "Both retry an object after 5 ms, then after twice as long each time. These delays decide when everything is live again after the outage, not the operators."
+  },
+  {
+   "title": "Three runs",
+   "text": "One operator goes first twice. Rounds 2 and 3 ran after a pause, because a check of the benchmark itself had stopped it."
+  }
+ ],
+ "shots": [
+  {
+   "id": "memory",
+   "tab": "Memory",
+   "title": "Memory. Solid is the process, dashed is the container, which the limit applies to.",
+   "marks": [
+    {
+     "x": 489,
+     "y": 352,
+     "who": "marrow",
+     "title": "30 MiB, and flat.",
+     "text": "The process keeps the same size from the first change to the outage."
+    },
+    {
+     "x": 739,
+     "y": 143,
+     "who": "kubebuilder",
+     "title": "59 to 64 MiB, and rising slowly.",
+     "text": "About twice as much for the same objects."
+    },
+    {
+     "x": 489,
+     "y": 560,
+     "who": "marrow",
+     "title": "About 30 MiB for the container, then 23.",
+     "text": "It counts other things than the process does, so it can be lower."
+    },
+    {
+     "x": 795,
+     "y": 425,
+     "who": "kubebuilder",
+     "title": "38 to 49 MiB for the container.",
+     "text": "By this figure the gap is smaller: 31 against 40 MiB at 400 changes per second."
+    }
+   ]
+  },
+  {
+   "id": "cpu",
+   "tab": "CPU",
+   "title": "CPU. The limit is 0.5.",
+   "marks": [
+    {
+     "x": 358,
+     "y": 205,
+     "who": "marrow",
+     "title": "0.22 CPU at 400 changes per second.",
+     "text": "The four steps before it are 50, 100 and 200 changes per second, and idle."
+    },
+    {
+     "x": 824,
+     "y": 130,
+     "who": "kubebuilder",
+     "title": "0.25 CPU for the same work.",
+     "text": "For 1,000 changes that is 0.63 s, and 0.54 s for Marrow. At the lower steps the two are about equal."
+    },
+    {
+     "x": 199,
+     "y": 630,
+     "who": "marrow",
+     "title": "0.016 CPU when idle.",
+     "text": "Marrow wakes up more often to look at its watches. It also reads its lease before each renewal, where Kubebuilder only renews it."
+    },
+    {
+     "x": 668,
+     "y": 655,
+     "who": "kubebuilder",
+     "title": "0.003 CPU when idle.",
+     "text": "Kubebuilder is clearly better here."
+    },
+    {
+     "x": 530,
+     "y": 440,
+     "who": "marrow",
+     "title": "The outage.",
+     "text": "Marrow uses 9% more CPU, and writes five times as many log lines meanwhile."
+    }
+   ]
+  },
+  {
+   "id": "reconciles",
+   "tab": "Reconciles",
+   "title": "Reconciles per second.",
+   "marks": [
+    {
+     "x": 375,
+     "y": 295,
+     "who": "marrow",
+     "title": "400 per second.",
+     "text": "One reconcile for each change, without falling behind."
+    },
+    {
+     "x": 827,
+     "y": 295,
+     "who": "kubebuilder",
+     "title": "400 per second as well.",
+     "text": "Both do the same work, so the other charts can be compared."
+    },
+    {
+     "x": 142,
+     "y": 650,
+     "who": "both",
+     "title": "Not idle yet.",
+     "text": "After the start, Kubernetes updates the 2,000 new Jobs for two minutes. The idle measurement waits until that ends."
+    },
+    {
+     "x": 545,
+     "y": 250,
+     "who": "both",
+     "title": "The outage.",
+     "text": "Every write fails, and each object is retried again and again."
+    }
+   ]
+  },
+  {
+   "id": "failed",
+   "tab": "Failures",
+   "title": "Failed reconciles per second.",
+   "marks": [
+    {
+     "x": 545,
+     "y": 250,
+     "who": "marrow",
+     "title": "All writes fail for 15 seconds.",
+     "text": "About 8,000 failed reconciles, with growing pauses."
+    },
+    {
+     "x": 925,
+     "y": 300,
+     "who": "kubebuilder",
+     "title": "The same for Kubebuilder.",
+     "text": "Also about 8,000. Both use the same retry delays."
+    },
+    {
+     "x": 865,
+     "y": 630,
+     "who": "kubebuilder",
+     "title": "Some failures without an outage.",
+     "text": "While objects come and go, Kubebuilder updates from a cache that is a moment old. The API server refuses that, and a retry succeeds. No harm is done."
+    }
+   ]
+  },
+  {
+   "id": "logs",
+   "tab": "Logs",
+   "title": "Log lines per second, from Loki.",
+   "marks": [
+    {
+     "x": 530,
+     "y": 250,
+     "who": "marrow",
+     "title": "533 lines per second.",
+     "text": "Marrow writes a line for every failed reconcile. That is 8,000 in this outage."
+    },
+    {
+     "x": 935,
+     "y": 560,
+     "who": "kubebuilder",
+     "title": "104 lines per second.",
+     "text": "Kubebuilder's logger drops repeated lines, and writes 1,564 in all. Easier on the log store, but some failures are not in the log."
+    }
+   ]
+  },
+  {
+   "id": "overview",
+   "tab": "Dashboard",
+   "title": "The whole dashboard. Marrow ran first in this round, then Kubebuilder.",
+   "marks": [
+    {
+     "x": 148,
+     "y": 122,
+     "who": "both",
+     "title": "The same load.",
+     "text": "Both reconcile as often."
+    },
+    {
+     "x": 160,
+     "y": 600,
+     "who": "both",
+     "title": "CPU follows the load.",
+     "text": "Marrow is a little lower at the top, Kubebuilder is lower at rest."
+    },
+    {
+     "x": 560,
+     "y": 595,
+     "who": "both",
+     "title": "Memory does not.",
+     "text": "Marrow stays at half of Kubebuilder's."
+    },
+    {
+     "x": 861,
+     "y": 650,
+     "who": "both",
+     "title": "No throttling.",
+     "text": "Neither reached its CPU limit, so the limit did not shape the results."
+    },
+    {
+     "x": 205,
+     "y": 850,
+     "who": "marrow",
+     "title": "The one clear peak.",
+     "text": "Marrow's log lines during the outage."
+    }
+   ]
+  }
+ ]
+}

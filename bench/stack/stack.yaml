@@ -1,0 +1,125 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: observability}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: collector, namespace: observability}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: bench-collector}
+rules:
+  - {apiGroups: [""], resources: [pods, nodes, namespaces], verbs: [get, list, watch]}
+  - {apiGroups: [""], resources: [pods/log, nodes/metrics, nodes/proxy], verbs: [get, list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: bench-collector}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: bench-collector}
+subjects: [{kind: ServiceAccount, name: collector, namespace: observability}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prometheus, namespace: observability}
+spec:
+  selector: {matchLabels: {app: prometheus}}
+  template:
+    metadata: {labels: {app: prometheus}}
+    spec:
+      serviceAccountName: collector
+      nodeSelector: {bench: observability}
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+          args: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/data, --storage.tsdb.retention.time=7d]
+          ports: [{containerPort: 9090}]
+          readinessProbe: {httpGet: {path: /-/ready, port: 9090}}
+          volumeMounts: [{name: config, mountPath: /etc/prometheus}, {name: data, mountPath: /data}]
+      volumes:
+        - {name: config, configMap: {name: prometheus}}
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prometheus, namespace: observability}
+spec: {type: NodePort, selector: {app: prometheus}, ports: [{port: 9090, nodePort: 30090}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: loki, namespace: observability}
+spec:
+  selector: {matchLabels: {app: loki}}
+  template:
+    metadata: {labels: {app: loki}}
+    spec:
+      nodeSelector: {bench: observability}
+      securityContext: {fsGroup: 10001}
+      containers:
+        - name: loki
+          image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
+          args: [-config.file=/etc/loki/loki.yaml]
+          ports: [{containerPort: 3100}]
+          readinessProbe: {httpGet: {path: /ready, port: 3100}}
+          volumeMounts: [{name: config, mountPath: /etc/loki}, {name: data, mountPath: /loki}]
+      volumes:
+        - {name: config, configMap: {name: loki}}
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: loki, namespace: observability}
+spec: {type: NodePort, selector: {app: loki}, ports: [{port: 3100, nodePort: 30310}]}
+---
+# Reads the logs of the operators through the Kubernetes API and sends them to Loki.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: alloy, namespace: observability}
+spec:
+  selector: {matchLabels: {app: alloy}}
+  template:
+    metadata: {labels: {app: alloy}}
+    spec:
+      serviceAccountName: collector
+      nodeSelector: {bench: observability}
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74
+          args: [run, /etc/alloy/config.alloy, --storage.path=/tmp/alloy, --disable-reporting]
+          volumeMounts: [{name: config, mountPath: /etc/alloy}]
+      volumes: [{name: config, configMap: {name: alloy}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: grafana, namespace: observability}
+spec:
+  selector: {matchLabels: {app: grafana}}
+  template:
+    metadata: {labels: {app: grafana}}
+    spec:
+      nodeSelector: {bench: observability}
+      containers:
+        - name: grafana
+          image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
+          env:
+            # Only reachable from this computer, and only for reading.
+            - {name: GF_AUTH_ANONYMOUS_ENABLED, value: "true"}
+            - {name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Viewer}
+            - {name: GF_AUTH_DISABLE_LOGIN_FORM, value: "true"}
+            - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
+            - {name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH, value: /etc/dashboards/operators.json}
+          ports: [{containerPort: 3000}]
+          readinessProbe: {httpGet: {path: /api/health, port: 3000}}
+          volumeMounts:
+            - {name: provisioning, mountPath: /etc/grafana/provisioning/datasources/bench.yaml, subPath: datasources.yaml}
+            - {name: provisioning, mountPath: /etc/grafana/provisioning/dashboards/bench.yaml, subPath: dashboards.yaml}
+            - {name: dashboards, mountPath: /etc/dashboards}
+      volumes:
+        - {name: provisioning, configMap: {name: grafana}}
+        - {name: dashboards, configMap: {name: dashboards}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: grafana, namespace: observability}
+spec: {type: NodePort, selector: {app: grafana}, ports: [{port: 3000, nodePort: 30300}]}
