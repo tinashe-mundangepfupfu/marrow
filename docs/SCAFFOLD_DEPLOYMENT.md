@@ -55,11 +55,20 @@ On GitHub, `ubuntu-24.04-arm` is a native ARM64 runner, free for public reposito
 
 Your programs, the libraries they load, and the public CAs. There is no shell and no package manager, which keeps the image at about 10 MB to download and leaves an attacker little to work with.
 
-- **Look into a running Pod:** `kubectl debug -it <pod> --image=busybox:1.37.0 --target=manager`
-- **Add a file or a program:** copy it to `/out` in the build stage, after the `collect` line. `collect` takes several programs, and finds the libraries of each.
+- **Add a file or a program:** copy it to `/out` in the build stage, after the `collect` line. `collect` takes several programs, and finds the libraries of each, also your own. A `RUN` in the last stage does not work, because there is no shell.
+- **Not there:** `/tmp`, `/etc/passwd` and time zones. Marrow needs none of them. If your code does, copy them to `/out` or mount a volume.
 - **A library that a program loads by name at run time** (`dlopen`) is not found this way. Copy it yourself.
-- **Security scanners** find the Debian packages in `/var/lib/dpkg/status.d`.
+- **Security scanners** find the Debian packages in `/var/lib/dpkg/status.d`. They do not see AWS-LC, which is part of `/manager`.
 - **Updates:** a new build takes the current Debian packages. libcurl is built from Debian's source of the same version, without the protocols that an operator does not use. Build without Docker's cache to be sure: `docker build --no-cache`.
+
+To look into a running Pod, attach a container with a shell. The Pod refuses root, so it needs the user of the operator. For the webhook server the target is `webhook`.
+
+```sh
+echo '{"securityContext": {"runAsUser": 65532}}' > debug.json
+kubectl debug -it "$POD" --image=busybox:1.37.0 --target=manager --custom=debug.json -- sh
+```
+
+The files of the operator are then in `/proc/1/root`.
 
 ## Install
 
