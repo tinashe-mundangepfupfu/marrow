@@ -219,8 +219,19 @@ pub linear struct LeaseGuard {
     priv cfg: LeaseConfig,
     /// The `Lease` as the API server last returned it.
     priv last: Lease,
+    /// Whether the next renewal reads the `Lease` first, because `last` may not be what is stored.
+    priv must_read: bool,
     priv valid: bool,
     priv acquire_time: str,
+}
+
+/// Whether a renewal can write on top of `lease` without reading it again. Without the
+/// resourceVersion the API server would overwrite a newer `Lease`, and without the uid it would
+/// create a deleted one again.
+priv fn is_safe_base(lease: Lease, holder: str) -> bool {
+    !lease.metadata.resource_version.is_empty()
+        && !lease.metadata.uid.is_empty()
+        && (lease.spec.holder_identity ?? "") == holder
 }
 
 /// Attempts to acquire or take over the `Lease` described by `config`.
@@ -263,6 +274,7 @@ pub fn LeaseGuard.try_acquire(
             .Ok(created) => {
                 return .Some(LeaseGuard {
                     cfg: config.clone(),
+                    must_read: true,
                     last: move created,
                     valid: true,
                     acquire_time: move now_rfc,
@@ -323,6 +335,7 @@ pub fn LeaseGuard.try_acquire(
         .Ok(saved) => {
             .Some(LeaseGuard {
                 cfg: config.clone(),
+                must_read: true,
                 last: move saved,
                 valid: true,
                 acquire_time: move next_acquire,
@@ -343,7 +356,8 @@ priv const MAX_RENEW_ATTEMPTS: u64 = 3u64
 /// Renews `g` at epoch timestamp `now_secs` using optimistic concurrency (`resourceVersion`).
 ///
 /// Writes on top of the last known `Lease`, so a renewal is one request. The API server refuses that
-/// write with a conflict if anything changed since, and only then the `Lease` is read.
+/// write with a conflict if anything changed since. The `Lease` is read only for the first renewal,
+/// and after a write that failed or got an incomplete reply.
 ///
 /// Returns `true` on success. Only a different holder or an absent `Lease` ends leadership: `g`
 /// becomes invalid and the result is `false`. A newer `resourceVersion` with our own identity is
@@ -359,10 +373,9 @@ pub fn LeaseGuard.renew(
     }
 
     let attempt = 0u64
-    let must_read = false
     while true {
         attempt += 1
-        if must_read {
+        if g.must_read {
             let existing_opt = marrow.kube.get_opt<Lease>(g.cfg.ns, g.cfg.name) catch {
                 err => fail Error.from_api(err)
             }
@@ -393,16 +406,17 @@ pub fn LeaseGuard.renew(
         let save_res = try marrow.kube.replace<Lease>(updated)
         match save_res {
             .Ok(saved) => {
+                g.must_read = !is_safe_base(saved, g.cfg.holder_identity)
                 g.last = move saved
                 return true
             }
             .Err(err) => {
+                g.must_read = true
                 // The next read tells a takeover or deletion apart from a harmless change.
                 let changed = err.is_conflict() || err.is_not_found()
                 if !changed || attempt >= MAX_RENEW_ATTEMPTS {
                     fail Error.from_api(err)
                 }
-                must_read = true
             }
         }
     }
@@ -433,7 +447,7 @@ pub fn LeaseGuard.is_valid(g: LeaseGuard) -> bool {
 /// best-effort basis so a standby replica can take over immediately.
 /// Never fails or panics during shutdown.
 pub fn LeaseGuard.release(move g: LeaseGuard) needs { marrow.kube.Api } {
-    let LeaseGuard { cfg, last: _, valid, acquire_time } = move g
+    let LeaseGuard { cfg, last: _, must_read: _, valid, acquire_time } = move g
     if !valid {
         return
     }

@@ -407,6 +407,7 @@ test "A renewal reads the Lease only after someone else changed it" {
                 let opt = LeaseGuard.try_acquire(cfg, mut seen, 1000u64, 0u64)?
                 let .Some(guard) = move opt else { assert false; return }
                 defer LeaseGuard.release(move guard)
+                assert guard.renew(1000u64)?
                 cluster.reset_counters()
                 for i in 1u64..6u64 { assert guard.renew(1000u64 + i * 2)? }
                 assert cluster.write_count() == 5
@@ -453,6 +454,95 @@ test "A takeover or a deleted Lease ends leadership" {
                 assert !guard.is_valid()
             }
             assert marrow.kube.get<Lease>("default", "taken")?.spec.holder_identity == .Some("pod-b")
+        }
+    }
+}
+
+priv enum LeaseReply { Whole, NoUid, NoVersion, WrittenFor(str) }
+
+/// Updates a Lease by the rules of a real API server, which the in-memory one does not know: an
+/// update creates a missing Lease, unless it names a uid. `reply` says what is odd about the answer.
+priv layer ServerLeaseUpdates(reply: LeaseReply): marrow.kube.Api needs { marrow.kube.Api } {
+    fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.get(gvr, ns, name)? }
+    fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } { marrow.kube.Api.list(gvr, ns, options)? }
+    fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.create(gvr, ns, body)? }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
+        let sent = lease_from(body)?
+        if reply is .WrittenFor(other) { sent.spec.holder_identity = .Some(other.clone()) }
+        if marrow.kube.get_opt<Lease>(ns, name)? is .None {
+            if !sent.metadata.uid.is_empty() {
+                fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(409, "uid in precondition"))
+            }
+            return marrow.kube.Api.create(gvr, ns, body)?
+        }
+        let saved = lease_from(marrow.kube.Api.update(gvr, ns, name, std.json.encode(sent))?)?
+        if reply is .NoUid { saved.metadata.uid = "" }
+        if reply is .NoVersion { saved.metadata.resource_version = "" }
+        std.json.encode(saved)
+    }
+    fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
+    fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch_status(gvr, ns, name, kind, body)? }
+    fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update_status(gvr, ns, name, body)? }
+    fn apply(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.core.ApplyOptions, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.apply(gvr, ns, name, options, body)? }
+    fn delete(gvr: marrow.core.Gvr, ns: str, name: str, options: marrow.kube.DeleteOptions) -> () fails { marrow.kube.Error } { marrow.kube.Api.delete(gvr, ns, name, options)? }
+    fn watch(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.WatchOptions) -> marrow.kube.WatchHandle fails { marrow.kube.Error } { marrow.kube.Api.watch(gvr, ns, options)? }
+    fn watch_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_next(id)? }
+    fn watch_try_next(id: u64) -> Option<marrow.kube.RawWatchEvent> fails { marrow.kube.Error } { marrow.kube.Api.watch_try_next(id)? }
+    fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
+}
+
+priv fn lease_from(raw: str) -> Lease fails { marrow.kube.Error } {
+    std.json.decode<Lease>(raw) catch {
+        bad => fail marrow.kube.Error.InvalidRequest { message: bad.format(), hint: "" }
+    }
+}
+
+test "A renewal does not create a deleted Lease again or trust an odd reply" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        for reply in [LeaseReply.Whole, LeaseReply.NoUid, LeaseReply.NoVersion] {
+            let cluster = make_lease_cluster()
+            defer marrow.kube.MemoryCluster.close(move cluster)
+            provide { marrow.kube.Api.Memory(cluster), ServerLeaseUpdates(reply) } {
+                for taken in [false, true] {
+                    let name = "odd-${taken}"
+                    let cfg = LeaseConfig.new("default", name, "pod-a").with_timings(10, 6, 2)
+                    let seen = LeaseObservation.new()
+                    let opt = LeaseGuard.try_acquire(cfg, mut seen, 1000u64, 0u64)?
+                    let .Some(guard) = move opt else { assert false; return }
+                    defer LeaseGuard.release(move guard)
+                    assert guard.renew(1002u64)?
+                    assert guard.renew(1004u64)?
+                    marrow.kube.delete<Lease>("default", name, marrow.kube.DeleteOptions.new())?
+                    if taken {
+                        let other = Lease.new("default", name)
+                        other.spec.holder_identity = .Some("pod-b")
+                        let _ = marrow.kube.create<Lease>("default", other)?
+                    }
+                    assert !guard.renew(1006u64)?
+                    assert !guard.is_valid()
+                    let stored = marrow.kube.get_opt<Lease>("default", name)?
+                    assert stored is .Some(_) == taken
+                    if stored is .Some(l) { assert l.spec.holder_identity == .Some("pod-b") }
+                }
+            }
+        }
+    }
+}
+
+test "A renewal that was saved for another holder ends leadership at the next one" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let cfg = LeaseConfig.new("default", "webhook", "pod-a").with_timings(10, 6, 2)
+        provide { marrow.kube.Api.Memory(cluster), ServerLeaseUpdates(.WrittenFor("pod-b")) } {
+            let seen = LeaseObservation.new()
+            let opt = LeaseGuard.try_acquire(cfg, mut seen, 1000u64, 0u64)?
+            let .Some(guard) = move opt else { assert false; return }
+            defer LeaseGuard.release(move guard)
+            let _ = guard.renew(1002u64)?
+            assert !guard.renew(1004u64)?
         }
     }
 }
