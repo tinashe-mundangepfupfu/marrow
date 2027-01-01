@@ -6,9 +6,6 @@ priv const SHORT_WATCH_NS: u64 = 1_000_000_000u64
 /// Longest wait between two checks for scope cancellation while waiting to retry.
 priv const RETRY_POLL_NS: u64 = 500_000_000u64
 
-/// How often a held informer checks for its start signal.
-priv const START_POLL_NS: u64 = 50_000_000u64
-
 /// Work-queue backoff runs from 5 ms to 1,000 s, which would hammer a failing API server and then
 /// ignore a recovered one for minutes.
 priv fn default_reconnect_backoff() -> BackoffConfig {
@@ -685,7 +682,7 @@ priv fn run_until_start<T: marrow.kube.Resource + std.Json + std.Clone + std.Sto
                 let s = phase_src.share()
                 defer s.close()
                 while !phase.is_cancelled() {
-                    if start.wait_timeout(START_POLL_NS) || cancel.is_cancelled() { s.cancel() }
+                    if start.wait_timeout(IDLE_CHECK_NS) || cancel.is_cancelled() { s.cancel() }
                 }
                 watch_tok.cancel()
             }

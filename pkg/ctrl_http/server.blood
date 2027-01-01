@@ -2,7 +2,8 @@ namespace marrow.ctrl.http
 
 priv const PROMETHEUS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
 priv const TEXT_CONTENT_TYPE: str = "text/plain; charset=utf-8"
-priv const SERVER_CANCEL_POLL_NS: u64 = 20_000_000u64
+/// How often an idle server looks whether it must stop. Requests wake it at once.
+priv const STOP_CHECK_MS: u64 = 250u64
 
 /// Configuration for the controller liveness (`/healthz`), readiness (`/readyz`), and Prometheus
 /// metrics (`/metrics`) HTTP server (`namespace marrow.ctrl.http`).
@@ -368,7 +369,7 @@ priv fn run_probe_http_loop(
     let (addr, port) = parse_bind_addr(config.bind_addr)?
     let opts = http.ServeOptions {
         addr: addr,
-        tick_ms: .Some(50u64),
+        tick_ms: .Some(STOP_CHECK_MS),
         drain_ms: 5000u64,
     }
 
@@ -378,7 +379,7 @@ priv fn run_probe_http_loop(
     scope {
         let cancel_watcher = fork {
             while !stopped.load(std.sync.Ordering.SeqCst) && !std.tasks.scope_cancelled() {
-                if cancel.wait_timeout(SERVER_CANCEL_POLL_NS) {
+                if cancel.wait_timeout(STOP_CHECK_MS * 1_000_000u64) {
                     stopped.store(true, std.sync.Ordering.SeqCst)
                     break
                 }

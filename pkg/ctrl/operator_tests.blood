@@ -289,6 +289,8 @@ priv struct LabRun {
     ready: ProbeReport,
     /// Virtual seconds from the stop to the return.
     stop_secs: u64,
+    /// The same in milliseconds.
+    stop_ms: u64,
     /// Virtual second of the return.
     returned: u64,
     prometheus: str,
@@ -335,6 +337,7 @@ priv fn run_lab(
                 result: move result,
                 ready: move ready,
                 stop_secs: if returned > asked { (returned - asked) / SEC } else { 0u64 },
+                stop_ms: if returned > asked { (returned - asked) / 1_000_000u64 } else { 0u64 },
                 returned: returned / SEC,
                 prometheus: metrics.render_prometheus(),
             }
@@ -383,6 +386,50 @@ test "Two controllers share one lease, taken once and only after every cache has
         assert second_of(lab, "begin site") == .Some(7u64)
         assert events_of(lab, "begin") .len() == 2
         assert run.prometheus.contains("leader_election_master_status{name=\"op-leader\"} 0\n")
+    }
+}
+
+test "A stop ends an idle operator at once" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = lab_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        for leased in [true, false] {
+            let lab = lab_new()
+            defer lab_close(move lab)
+            let options = if leased { leased_options() } else { RunOptions.new("op") }
+            let run = run_lab(lab, cluster, options, [Part.Sites, Part.Databases]) { => wait_secs(5) }
+            assert run.result is .Ok(_)
+            assert run.stop_ms <= 50
+        }
+    }
+}
+
+/// VM steps that a leading operator with these controllers takes in 10 seconds without any change.
+priv fn idle_steps(parts: [Part]) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { marrow.kube.Error } {
+    let cluster = lab_cluster()
+    defer marrow.kube.MemoryCluster.close(move cluster)
+    let lab = lab_new()
+    defer lab_close(move lab)
+    let steps = 0u64
+    let run = run_lab(lab, cluster, leased_options(), parts) { =>
+        wait_secs(5)
+        let before = std.perf.steps()
+        wait_secs(10)
+        steps = std.perf.steps() - before
+    }
+    assert run.result is .Ok(_)
+    steps
+}
+
+test "An idle operator hardly wakes, however many controllers it has" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let one = idle_steps([Part.Sites])?
+        let two = idle_steps([Part.Sites, Part.Databases])?
+        // Most of it is the lease. One task that looks around every 10 ms would take 1,800,000 more.
+        assert one < 2_000_000
+        assert two < one + 300_000
     }
 }
 

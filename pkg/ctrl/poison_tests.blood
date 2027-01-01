@@ -137,6 +137,7 @@ priv fn run_poisoned(
                 result: move result,
                 ready: move ready,
                 stop_secs: if returned > asked { (returned - asked) / SEC } else { 0u64 },
+                stop_ms: if returned > asked { (returned - asked) / 1_000_000u64 } else { 0u64 },
                 returned: returned / SEC,
                 prometheus: metrics.render_prometheus(),
             }

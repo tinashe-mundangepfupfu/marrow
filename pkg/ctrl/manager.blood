@@ -1,6 +1,12 @@
 namespace marrow.ctrl
 
+/// How often a task looks around while the manager starts or stops.
 priv const CANCEL_POLL_NS: u64 = 10_000_000u64
+
+/// How often a task that waits for a stop also looks whether it is still needed. The stop itself
+/// wakes it at once, so this delays only the end of work that ended by itself. An operator has
+/// several such tasks, and a short interval here is what it would spend its idle CPU on.
+priv const IDLE_CHECK_NS: u64 = 250_000_000u64
 
 /// Configuration for `run_managed` and `run_controller`.
 @derive(std.Eq, std.Show)
@@ -126,6 +132,14 @@ priv fn run_lease_renew_loop(
     Option.Some(move g)
 }
 
+/// How long a task can wait until it must look at the renew deadline again. A renewal only moves the
+/// deadline further away, so the wait never ends too late.
+priv fn until_renew_deadline(last_renew_ns: std.sync.Atomic<u64>, deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let ends_ns = last_renew_ns.load(std.sync.Ordering.SeqCst) + deadline_ns
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= ends_ns { 0u64 } else { std.num.min<u64>(ends_ns - now_ns, IDLE_CHECK_NS) }
+}
+
 priv fn renew_deadline_passed(
     last_renew_ns: std.sync.Atomic<u64>,
     deadline_ns: u64,
@@ -199,14 +213,14 @@ priv fn drop_send_guard(move res: std.Result<(), std.sync.SendError<LeaseGuard>>
     }
 }
 
-/// Waits for `cancel` and returns `true`, or returns `false` once `done` fires. Helper tasks end
-/// this way because `Task.cancel` would cancel every task in their scope.
+/// Waits for `cancel` and returns `true`, or returns `false` up to `IDLE_CHECK_NS` after `done`
+/// fires. Helper tasks end this way because `Task.cancel` would cancel every task in their scope.
 priv fn cancelled_before(
     cancel: std.tasks.CancelToken,
     done: std.tasks.CancelToken,
 ) -> bool needs { std.tasks.Tasks } {
     while !done.is_cancelled() {
-        if cancel.wait_timeout(CANCEL_POLL_NS) {
+        if cancel.wait_timeout(IDLE_CHECK_NS) {
             return true
         }
     }
@@ -339,12 +353,13 @@ pub fn run_managed(
             let rs = renew_stop_src.share()
             defer rs.close()
             while !renew_stop_tok.is_cancelled() && !std.tasks.scope_cancelled() {
+                let wait_ns = until_renew_deadline(last_renew_ns, deadline_ns)
                 if cancel.is_cancelled() {
                     // Keep watching the deadline until the workload has drained.
                     ws.cancel()
-                    let _ = renew_stop_tok.wait_timeout(CANCEL_POLL_NS)
+                    let _ = renew_stop_tok.wait_timeout(wait_ns)
                 } else {
-                    let _ = cancel.wait_timeout(CANCEL_POLL_NS)
+                    let _ = cancel.wait_timeout(wait_ns)
                 }
                 // A renewal can block in the transport for longer than the lease lasts, so the
                 // deadline is enforced here rather than only when the request returns.

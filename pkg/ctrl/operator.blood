@@ -169,7 +169,7 @@ priv fn run_slot<
     })
 
     let gate = run.gate.token()
-    while !gate.wait_timeout(CANCEL_POLL_NS) {}
+    gate.wait()
     if !run.leading.load(std.sync.Ordering.SeqCst) { return }
 
     let config = ControllerConfig.new(spec.name)
@@ -188,7 +188,16 @@ priv fn run_slot<
         let work_tok = std.tasks.scope_token()
         scope {
             let killer = fork {
-                if cancelled_before(kill, done) { work_tok.cancel() }
+                // `drain` always fires first. From then on `done` must be noticed soon, because the
+                // lease is given up only after it.
+                if cancelled_before(drain, done) {
+                    while !done.is_cancelled() {
+                        if kill.wait_timeout(CANCEL_POLL_NS) {
+                            work_tok.cancel()
+                            break
+                        }
+                    }
+                }
             }
             let workers = fork {
                 ctrl.run_workers(drain)
@@ -308,6 +317,10 @@ priv fn lead_controllers(
     }
     run.leading.store(true, std.sync.Ordering.SeqCst)
     run.gate.cancel()
+    let stopping = false
+    while !stopping && run.ended.load(std.sync.Ordering.SeqCst) < controllers {
+        stopping = cancel.wait_timeout(IDLE_CHECK_NS) || paused_or_cancelled(0u64)
+    }
     let killed = false
     while run.ended.load(std.sync.Ordering.SeqCst) < controllers {
         if cancel.is_cancelled() { run.drain.cancel() }

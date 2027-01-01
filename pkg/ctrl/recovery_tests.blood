@@ -283,7 +283,7 @@ test "A renewal that hangs stops the workload before another candidate can take 
         for reply_ns in [0u64, 4_000_000_000u64] {
             let .Some(stopped) = workload_stopped_after(reply_ns, false)? else { assert false; return }
             assert stopped >= 6_000_000_000u64
-            assert stopped < 8_000_000_000u64
+            assert stopped < 6_050_000_000u64
         }
     }
 }
