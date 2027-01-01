@@ -432,6 +432,29 @@ test "A renewal reads the Lease only after someone else changed it" {
     }
 }
 
+test "A refused renewal whose next read fails is an error and keeps leadership" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        // The first read acquires the lease and the second belongs to the first renewal.
+        let faults = marrow.kube.FaultPlan.new()
+            .on_op(.Update, 2, .Conflict409)
+            .on_op(.Get, 3, .ServiceUnavailable503 { retry_after_seconds: .None })
+        let cfg = LeaseConfig.new("default", "unread", "pod-a").with_timings(10, 6, 2)
+        provide { marrow.kube.Api.Memory(cluster), marrow.kube.Api.Faults(faults) } {
+            let seen = LeaseObservation.new()
+            let opt = LeaseGuard.try_acquire(cfg, mut seen, 1000u64, 0u64)?
+            let .Some(guard) = move opt else { assert false; return }
+            defer LeaseGuard.release(move guard)
+            assert guard.renew(1002u64)?
+            assert (try guard.renew(1004u64)).is_err()
+            assert guard.is_valid()
+            assert guard.renew(1006u64)?
+        }
+    }
+}
+
 test "A takeover or a deleted Lease ends leadership" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
