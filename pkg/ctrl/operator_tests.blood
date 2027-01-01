@@ -406,7 +406,7 @@ test "A stop ends an idle operator at once" {
 }
 
 /// VM steps that a leading operator with these controllers takes in 10 seconds without any change.
-priv fn idle_steps(parts: [Part]) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { marrow.kube.Error } {
+priv fn idle_steps(parts: [Part]) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
     let cluster = lab_cluster()
     defer marrow.kube.MemoryCluster.close(move cluster)
     let lab = lab_new()
@@ -425,8 +425,8 @@ priv fn idle_steps(parts: [Part]) -> u64 needs { std.tasks.Tasks, std.sys.Clock 
 test "An idle operator hardly wakes, however many controllers it has" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()
-        let one = idle_steps([Part.Sites])?
-        let two = idle_steps([Part.Sites, Part.Databases])?
+        let one = idle_steps([Part.Sites])
+        let two = idle_steps([Part.Sites, Part.Databases])
         // Most of it is the lease. One task that looks around every 10 ms would take 1,800,000 more.
         assert one < 2_000_000
         assert two < one + 300_000
