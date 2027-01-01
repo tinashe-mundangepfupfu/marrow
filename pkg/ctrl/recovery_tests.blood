@@ -394,6 +394,43 @@ test "A conflicting Lease write is retried while the holder is unchanged" {
     }
 }
 
+test "A renewal reads the Lease only after someone else changed it" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = std.sys.Clock.now()
+        let cluster = make_lease_cluster()
+        defer marrow.kube.MemoryCluster.close(move cluster)
+        let cfg = LeaseConfig.new("default", "quiet", "pod-a").with_timings(10, 6, 2)
+        provide { marrow.kube.Api.Memory(cluster) } {
+            // The first round creates the Lease, the second takes over one that was released.
+            for round in 0u64..2u64 {
+                let seen = LeaseObservation.new()
+                let opt = LeaseGuard.try_acquire(cfg, mut seen, 1000u64, 0u64)?
+                let .Some(guard) = move opt else { assert false; return }
+                defer LeaseGuard.release(move guard)
+                cluster.reset_counters()
+                for i in 1u64..6u64 { assert guard.renew(1000u64 + i * 2)? }
+                assert cluster.write_count() == 5
+                assert cluster.read_count() == 0
+                let renewed = marrow.kube.get<Lease>("default", "quiet")?
+                assert renewed.spec.renew_time == .Some(secs_to_micro_time(1010u64))
+                assert renewed.spec.acquire_time == .Some(secs_to_micro_time(1000u64))
+                assert renewed.metadata.resource_version == "${guard.resource_version()}"
+
+                // What someone else wrote stays, and costs one read.
+                let note = "round-${round}"
+                renewed.metadata.labels.set(note, "kept")
+                let _ = marrow.kube.replace<Lease>(renewed)?
+                cluster.reset_counters()
+                assert guard.renew(1012u64)?
+                assert cluster.read_count() == 1
+                assert guard.renew(1014u64)?
+                assert cluster.read_count() == 1
+                assert marrow.kube.get<Lease>("default", "quiet")?.metadata.labels.get_view(note) is .Some(_)
+            }
+        }
+    }
+}
+
 test "A takeover or a deleted Lease ends leadership" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let _ = std.sys.Clock.now()

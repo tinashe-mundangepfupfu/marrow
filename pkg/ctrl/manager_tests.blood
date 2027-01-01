@@ -506,23 +506,36 @@ priv fn count_call(calls: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
     calls.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
 }
 
-/// Fails `denied` reads of a Lease after the first `allow_first`, the way an API server does when credentials lapse.
-priv layer DeniedLeaseReads(
+priv fn deny_lease(
+    calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    gvr: marrow.core.Gvr,
+    allow_first: u64,
+    denied: u64,
+) -> () fails { marrow.kube.Error } {
+    if gvr.resource != "leases" { return }
+    let n = count_call(calls)
+    if n >= allow_first && n < allow_first + denied {
+        let code = if n % 2 == 0 { 401u16 } else { 403u16 }
+        fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(code, "denied"))
+    }
+}
+
+/// Fails `denied` reads and updates of a Lease after the first `allow_first`, the way an API server does when credentials lapse.
+priv layer DeniedLeaseRequests(
     calls: std.sync.Shared<std.sync.Atomic<u64>>,
     allow_first: u64,
     denied: u64,
 ): marrow.kube.Api needs { marrow.kube.Api } {
     fn get(gvr: marrow.core.Gvr, ns: str, name: str) -> str fails { marrow.kube.Error } {
-        let n = count_call(calls)
-        if gvr.resource == "leases" && n >= allow_first && n < allow_first + denied {
-            let code = if n % 2 == 0 { 401u16 } else { 403u16 }
-            fail marrow.kube.Error.Status(marrow.core.StatusError.from_http_status(code, "denied"))
-        }
+        deny_lease(calls, gvr, allow_first, denied)?
         marrow.kube.Api.get(gvr, ns, name)?
     }
     fn list(gvr: marrow.core.Gvr, ns: str, options: marrow.kube.ListOptions) -> marrow.kube.RawList fails { marrow.kube.Error } { marrow.kube.Api.list(gvr, ns, options)? }
     fn create(gvr: marrow.core.Gvr, ns: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.create(gvr, ns, body)? }
-    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update(gvr, ns, name, body)? }
+    fn update(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } {
+        deny_lease(calls, gvr, allow_first, denied)?
+        marrow.kube.Api.update(gvr, ns, name, body)?
+    }
     fn patch(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch(gvr, ns, name, kind, body)? }
     fn patch_status(gvr: marrow.core.Gvr, ns: str, name: str, kind: marrow.core.PatchType, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.patch_status(gvr, ns, name, kind, body)? }
     fn update_status(gvr: marrow.core.Gvr, ns: str, name: str, body: str) -> str fails { marrow.kube.Error } { marrow.kube.Api.update_status(gvr, ns, name, body)? }
@@ -534,9 +547,9 @@ priv layer DeniedLeaseReads(
     fn watch_close(id: u64) { marrow.kube.Api.watch_close(id) }
 }
 
-/// Leads for `lead_secs` while `denied` Lease reads fail after the first `allow_first`. Returns
+/// Leads for `lead_secs` while `denied` Lease requests fail after the first `allow_first`. Returns
 /// the outcome, when the workload started, and the warnings logged.
-priv fn lead_with_denied_reads(
+priv fn lead_with_denied_requests(
     lease: LeaseConfig,
     allow_first: u64,
     denied: u64,
@@ -558,7 +571,7 @@ priv fn lead_with_denied_reads(
     let config = ManagerConfig.new("denied").with_leader_election(lease)
     let outcome = provide {
         marrow.kube.Api.Memory(cluster),
-        DeniedLeaseReads(calls, allow_first, denied),
+        DeniedLeaseRequests(calls, allow_first, denied),
         CaptureLog(logs),
     } {
         run_managed(config, probes, metrics, cancel_src.token()) { workload =>
@@ -572,7 +585,7 @@ priv fn lead_with_denied_reads(
 test "A standby keeps trying through 401 and 403 and logs each failure" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let lease = LeaseConfig.new("default", "denied", "pod-a").with_timings(10, 6, 2)
-        let (outcome, started_ns, warnings) = lead_with_denied_reads(lease, 0, 3, 1)?
+        let (outcome, started_ns, warnings) = lead_with_denied_requests(lease, 0, 3, 1)?
         assert outcome == .Stopped
         // Three failures, one retry period apart.
         assert started_ns >= 6_000_000_000u64
@@ -582,15 +595,15 @@ test "A standby keeps trying through 401 and 403 and logs each failure" {
 
         // A lease that can never be valid is a mistake to report, not to retry.
         let invalid = LeaseConfig.new("default", "denied", "pod-a").with_timings(5, 6, 2)
-        assert (try lead_with_denied_reads(invalid, 0, 0, 1)) is .Err(Error.LeaseInvalid { .. })
+        assert (try lead_with_denied_requests(invalid, 0, 0, 1)) is .Err(Error.LeaseInvalid { .. })
     }
 }
 
 test "A failed renewal is logged and does not end leadership before the deadline" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let lease = LeaseConfig.new("default", "denied", "pod-a").with_timings(10, 6, 2)
-        // The first read acquires the lease; the next two are renewals.
-        let (outcome, _, warnings) = lead_with_denied_reads(lease, 1, 2, 9)?
+        // The first read acquires the lease; the next two requests are renewals.
+        let (outcome, _, warnings) = lead_with_denied_requests(lease, 1, 2, 9)?
         assert outcome == .Stopped
         assert warnings.len() == 2
         assert warnings[0] == "lease not renewed, retrying"
