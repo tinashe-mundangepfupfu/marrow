@@ -51,7 +51,7 @@ The manifests run two replicas with `--leader-elect`. One leads and does the wor
 
 - **Ready** means that a replica has loaded its data and can take over. It does not mean that it leads. Readiness stays true through a later API outage. Look at `leader_election_master_status` to find the leader.
 - **Handover.** A leader that is stopped finishes its work, for at most 25 seconds, and releases the lease. The next one takes over within a few seconds. After a crash it takes about 15 seconds, the lease duration.
-- **API outage.** A leader that cannot renew its lease for 10 seconds ends its process, and Kubernetes restarts the container. The standby keeps running. Expect one restart of the leader for each longer outage.
+- **API outage.** A leader that cannot renew its lease for 10 seconds stops leading and ends its process, and Kubernetes restarts the container. When the API server gives no answer at all, the process can take 30 seconds longer to end. A write that was already on its way can still be applied then, after another replica has taken over. The standby keeps running. Expect one restart of the leader for each longer outage.
 - **Rolling update.** New replicas start before old ones stop. A version that cannot read the API never becomes ready, so its rollout stalls while the old replicas keep working.
 - **One replica** works too, with `replicaCount=1` in the chart. It still uses the lease, and the chart then leaves out the PodDisruptionBudget, which would block node drains. With Kustomize, remove the budget yourself.
 
@@ -60,6 +60,8 @@ The lease is in the namespace given with `--ns`. An operator that watches severa
 ## Metrics
 
 `/metrics` on port 8081 has the metrics of controller-runtime under the same names, so dashboards and alerts for Kubebuilder operators work. [METRICS.md](METRICS.md) lists them all, with the differences and example alerts. Scrape each pod, not the Service, which answers for a random replica.
+
+**HTTPS and login for the metrics are still outstanding.** Whoever can reach port 8081 can read them, so restrict access to it, for example with a NetworkPolicy.
 
 | Metric | Watch for |
 |---|---|
@@ -110,20 +112,20 @@ The version names the index, and each node pulls the image of its own architectu
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.5.0 \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.6.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
-sha256sum -c SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS   # checks the files you downloaded
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.5.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
+  --version 0.6.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
 ```
 
 From v0.5.0 on, check the image with its version or with the digest from `oci-digests.txt`. Its first line is the index, then come the AMD64 image, the ARM64 image and the chart. The signature of the index also covers the SBOM and provenance of both images, because the index names them by digest.
 
 ```sh
 IMAGE=ghcr.io/tinashe-mundangepfupfu/marrow-cronjob
-cosign verify "$IMAGE:0.5.0" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.5.0
-docker buildx imagetools inspect "$IMAGE:0.5.0"   # lists linux/amd64, linux/arm64 and an attestation for each
+cosign verify "$IMAGE:0.6.0" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.6.0
+docker buildx imagetools inspect "$IMAGE:0.6.0"   # lists linux/amd64, linux/arm64 and an attestation for each
 ```
 
 Choose one deployment owner. [Flux](../config/gitops/flux.yaml) uses an OCIRepository and HelmRelease. [Argo CD](../config/gitops/argocd.yaml) requires the GHCR chart repository configured for Helm OCI, an existing CRD installed separately with `make install`, and a manual sync. Both examples pin the chart version. Review CRD changes separately on upgrade.

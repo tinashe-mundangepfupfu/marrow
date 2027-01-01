@@ -1,6 +1,7 @@
 namespace marrow.ctrl.http
 
-priv const SIGNAL_POLL_NS: u64 = 50_000_000u64
+/// How often the signal task looks whether the manager has ended. A signal wakes it at once.
+priv const SIGNAL_POLL_NS: u64 = 250_000_000u64
 priv const SYNC_POLL_NS: u64 = 10_000_000u64
 /// Below the default 30 s pod grace period, so the lease can still be released before SIGKILL.
 priv const SHUTDOWN_GRACE_SECS: i64 = 25i64

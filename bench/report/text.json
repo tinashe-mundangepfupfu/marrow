@@ -1,6 +1,6 @@
 {
  "title": "Half the memory. The same speed.",
- "lead": "The same CronJob operator, written once with Marrow and once with Kubebuilder's libraries, on the same cluster with the same limits. Marrow needs half the memory, and less CPU when much changes. Kubebuilder costs less when nothing changes.",
+ "lead": "The same CronJob operator, written once with Marrow and once with Kubebuilder's libraries, on the same cluster with the same limits. Marrow needs half the memory, and less CPU when much changes. Kubebuilder costs less when nothing changes. Marrow v0.6.0, which came after this run, closed that gap.",
  "stamps": [
   {
    "value": "30 MiB",
@@ -20,7 +20,7 @@
   {
    "value": "83% less",
    "who": "kubebuilder",
-   "text": "CPU when nothing changes, and half the API requests."
+   "text": "CPU when nothing changes, and half the API requests. Level with Marrow v0.6.0."
   }
  ],
  "fair": [
@@ -42,6 +42,10 @@
   }
  ],
  "limits": [
+  {
+   "title": "Older than v0.6.0",
+   "text": "Two later changes made an idle Marrow cheaper. Measured once more on 1 January 2027, for 50 seconds each: 2.2 thousandths of a CPU for Marrow and 2.4 for Kubebuilder, and 30 API requests per minute for Marrow, as many as Kubebuilder made in this run."
+  },
   {
    "title": "No upper limit",
    "text": "Both kept up with every rate. This does not show where either of them breaks."

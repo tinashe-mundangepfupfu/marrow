@@ -50,6 +50,12 @@ if "login" in args: event("login")
 if line.startswith("gh api ") and "/git/ref/heads/main" in line: print(env["MAIN"])
 elif line.startswith("gh api ") and "/releases?" in line: print("\\n".join(["v9.8.6", *state["releases"]]))
 elif line.startswith("gh release create "):
+    # The signature covers SHA256SUMS, so a file that it does not list is a file nobody can check.
+    listed = [row.split()[1] for row in read("SHA256SUMS").splitlines()]
+    files = [arg for arg in args if os.path.isfile(arg) and arg != option("--notes-file")]
+    assert sorted(files) == sorted([*listed, "SHA256SUMS"]), files
+    assert args[-1] == "SHA256SUMS.sigstore.json", args
+    assert "benchmark-report.html" in files, files
     event("draft pre-release" if {{"--draft", "--prerelease"}} <= set(args) else "public release")
     state["releases"].append(args[2]); save()
 elif line.startswith(("docker login ", "helm registry login ")): sys.stdin.read()
@@ -160,6 +166,7 @@ esac
         self.write("scripts/e2e-kind.sh", 'exec e2e "$@"\n')
         self.write("scripts/bundle.sh", '#!/bin/sh\nprintf %s "$IMG" | tee dist/install.yaml > dist/webhook.yaml\n')
         self.write("docs/releases/v9.8.7.md", "notes")
+        self.write("docs/benchmark-report.html", "report")
         self.write("charts/marrow-cronjob/Chart.yaml", 'version: 9.8.7\nappVersion: "9.8.7"\n')
         self.done = {}
 

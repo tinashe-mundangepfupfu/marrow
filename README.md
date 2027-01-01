@@ -15,7 +15,7 @@ Marrow lets you run the same reconciler against an in-memory Kubernetes API and 
 
 ## What works and what is not ready
 
-This list is about v0.5.0 ([release notes](docs/releases/v0.5.0.md)).
+This list is about v0.6.0 ([release notes](docs/releases/v0.6.0.md)).
 
 Works, and is tested on disposable kind clusters:
 
@@ -29,6 +29,7 @@ Works, and is tested on disposable kind clusters:
 
 Not ready:
 
+- The metrics have no HTTPS and no login yet. This is the next planned step. [Until then](docs/DEPLOYMENT.md#metrics)
 - Blood is pre-1.0, so a compiler upgrade can break your code.
 - The C code for webhook HTTPS is new. Nobody outside the project has audited it.
 - Tested up to 5,000 CronJobs with 10,000 Jobs, against a fake API server. The longest soak test ran 15 minutes, so slow leaks and behavior over days are unknown.
@@ -36,7 +37,7 @@ Not ready:
 
 ## Install the CronJob operator
 
-[Marrow v0.5.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.5.0) runs on **Linux AMD64 and ARM64** nodes. One image name covers both, also in a cluster with both, without a node selector. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 before v0.5.0, [build locally with kind](#deploy-to-kind).
+[Marrow v0.6.0](https://github.com/tinashe-mundangepfupfu/marrow/releases/tag/v0.6.0) runs on **Linux AMD64 and ARM64** nodes. One image name covers both, also in a cluster with both, without a node selector. Marrow is pre-alpha, so APIs change between releases. You can install it without a Blood compiler or registry login. For ARM64 before v0.5.0, [build locally with kind](#deploy-to-kind).
 
 Check your target with `kubectl config current-context`, then choose **one** method. Both install the cluster-wide `cronjobs.batch.example.io` CRD and a controller that watches only the `marrow-system` namespace. Restrict write access to these custom resources because they can launch Jobs.
 
@@ -45,7 +46,7 @@ Check your target with `kubectl config current-context`, then choose **one** met
 ```sh
 helm upgrade --install marrow-cronjob \
   oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
-  --version 0.5.0 \
+  --version 0.6.0 \
   --namespace marrow-system --create-namespace \
   --wait --timeout 3m
 ```
@@ -53,7 +54,7 @@ helm upgrade --install marrow-cronjob \
 ### kubectl
 
 ```sh
-kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.5.0/install.yaml
+kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/download/v0.6.0/install.yaml
 ```
 
 ### Verify the installation
@@ -62,7 +63,7 @@ kubectl apply -f https://github.com/tinashe-mundangepfupfu/marrow/releases/downl
 kubectl -n marrow-system rollout status deployment/marrow-cronjob --timeout=3m
 ```
 
-[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.5.0/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
+[Helm values and CRD upgrades](charts/marrow-cronjob/README.md) · [Sample CronJob](https://github.com/tinashe-mundangepfupfu/marrow/blob/v0.6.0/config/samples/cronjob.yaml) · [Deployment guide](docs/DEPLOYMENT.md)
 
 ## Quickstart
 
@@ -267,7 +268,7 @@ The same CronJob operator, written with Marrow and with Kubebuilder, on one kind
 
 Both kept up with every rate, so this shows no upper limit. The Kubebuilder operator is tuned: its cache drops `managedFields`, and its own status updates do not reconcile an object again.
 
-Since that run, the leader renews its lease with one request instead of two. Counted again on 1 January 2027, with one replica as in the table, Marrow makes 30 API requests per minute when idle.
+Since that run, Marrow does less when idle. Measured again on 1 January 2027, with one replica as in the table, it makes 30 API requests per minute and uses 2.2 thousandths of a CPU. Kubebuilder used 2.4 that day. That was one run of 50 seconds each.
 
 [Interactive report with Grafana screenshots](docs/benchmark-report.html), drawn by Blood; download it and open it in a browser · [All results](bench/RESULTS.md) · [How it is measured, what it does not show, and how to run it](bench/README.md)
 
