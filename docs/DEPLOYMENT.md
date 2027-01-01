@@ -114,7 +114,7 @@ The version names the index, and each node pulls the image of its own architectu
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-identity https://github.com/tinashe-mundangepfupfu/marrow/.github/workflows/release.yml@refs/tags/v0.6.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
-sha256sum -c SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS   # checks the files you downloaded
 helm upgrade --install marrow-cronjob oci://ghcr.io/tinashe-mundangepfupfu/charts/marrow-cronjob \
   --version 0.6.0 --namespace marrow-system --create-namespace --kube-context "$CONTEXT" --wait
 ```

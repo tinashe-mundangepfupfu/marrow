@@ -171,15 +171,16 @@ publish() {
 
     # Only the immutable digest of the index goes into the published manifests.
     IMG="$ref" scripts/bundle.sh
+    cp docs/benchmark-report.html dist/
     cd dist
     printf '%s\n' "$ref" "${images[@]}" "$chart_ref" > oci-digests.txt
-    sha256sum install.yaml webhook.yaml "$archive" oci-digests.txt > SHA256SUMS
+    sha256sum install.yaml webhook.yaml "$archive" oci-digests.txt benchmark-report.html > SHA256SUMS
     cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
     cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "$identity" \
         --certificate-oidc-issuer "$issuer" SHA256SUMS
     gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease --notes-file "$notes" \
         --title "Marrow $RELEASE_TAG" \
-        install.yaml webhook.yaml "$archive" oci-digests.txt SHA256SUMS SHA256SUMS.sigstore.json
+        install.yaml webhook.yaml "$archive" oci-digests.txt benchmark-report.html SHA256SUMS SHA256SUMS.sigstore.json
 }
 
 if [[ "$step" == test ]]; then run_tests; else "$step"; fi
