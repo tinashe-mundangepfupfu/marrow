@@ -51,7 +51,7 @@ The manifests run two replicas with `--leader-elect`. One leads and does the wor
 
 - **Ready** means that a replica has loaded its data and can take over. It does not mean that it leads. Readiness stays true through a later API outage. Look at `leader_election_master_status` to find the leader.
 - **Handover.** A leader that is stopped finishes its work, for at most 25 seconds, and releases the lease. The next one takes over within a few seconds. After a crash it takes about 15 seconds, the lease duration.
-- **API outage.** A leader that cannot renew its lease for 10 seconds stops leading and ends its process, and Kubernetes restarts the container. When the API server gives no answer at all, the process can take 30 seconds longer to end. The standby keeps running. Expect one restart of the leader for each longer outage.
+- **API outage.** A leader that cannot renew its lease for 10 seconds stops leading and ends its process, and Kubernetes restarts the container. When the API server gives no answer at all, the process can take 30 seconds longer to end. A write that was already on its way can still be applied then, after another replica has taken over. The standby keeps running. Expect one restart of the leader for each longer outage.
 - **Rolling update.** New replicas start before old ones stop. A version that cannot read the API never becomes ready, so its rollout stalls while the old replicas keep working.
 - **One replica** works too, with `replicaCount=1` in the chart. It still uses the lease, and the chart then leaves out the PodDisruptionBudget, which would block node drains. With Kustomize, remove the budget yourself.
 
