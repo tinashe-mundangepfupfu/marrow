@@ -267,6 +267,8 @@ The same CronJob operator, written with Marrow and with Kubebuilder, on one kind
 
 Both kept up with every rate, so this shows no upper limit. The Kubebuilder operator is tuned: its cache drops `managedFields`, and its own status updates do not reconcile an object again.
 
+Since that run, Marrow renews its lease with one request instead of two. Measured again on 1 January 2027, it makes 30 API requests per minute when idle, with the same CPU time as before.
+
 [Interactive report with Grafana screenshots](docs/benchmark-report.html), drawn by Blood; download it and open it in a browser · [All results](bench/RESULTS.md) · [How it is measured, what it does not show, and how to run it](bench/README.md)
 
 ## Packages
