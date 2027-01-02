@@ -62,7 +62,7 @@ For such a rule, say the same thing yourself and confirm it. Marrow cannot check
 
 If a *required* field has such a rule, Marrow cannot find out the defaults of the other fields. The error then asks for `Schema.from_example(WebSpec { host: .. })`, with only the required fields set.
 
-Limits of Blood 0.0.28:
+Limits of Blood 0.0.30:
 
 - `Vec` cannot be refined. Use `.at("ports") { move f => f.max_items(10) }`.
 - A refined text, and a rule with `||` or `%`, cannot have a default. Make the field required, or use a plain type and `.at(..)`.

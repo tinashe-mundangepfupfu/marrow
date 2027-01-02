@@ -50,7 +50,7 @@ test "AC-604: CRD, RBAC, and webhook specs emit valid Kubernetes YAML parsed cle
     assert crd_yaml.contains("Suspend")
     assert crd_yaml.contains("Active")
     assert crd_yaml.contains("status: {}")
-    let _parsed_crd = yaml.parse(crd_yaml)?
+    let _parsed_crd = yaml.Doc.parse(crd_yaml)?
 
     let rbac = rbac_spec()
     rbac.validate()?
@@ -60,20 +60,20 @@ test "AC-604: CRD, RBAC, and webhook specs emit valid Kubernetes YAML parsed cle
     assert rbac_yaml.contains("cronjobs/status")
     assert rbac_yaml.contains("cronjobs/finalizers")
     assert rbac_yaml.contains("jobs")
-    let _parsed_rbac = yaml.parse(rbac_yaml)?
+    let _parsed_rbac = yaml.Doc.parse(rbac_yaml)?
 
     let svc = marrow.core.NamespacedName.new("cronjob-system", "cronjob-webhook-service")
     let mwh = mutating_webhook_spec(svc)
     mwh.validate()?
     let mwh_yaml = mwh.to_yaml()?
     assert mwh_yaml.contains("kind: MutatingWebhookConfiguration")
-    let _parsed_mwh = yaml.parse(mwh_yaml)?
+    let _parsed_mwh = yaml.Doc.parse(mwh_yaml)?
 
     let vwh = validating_webhook_spec(svc)
     vwh.validate()?
     let vwh_yaml = vwh.to_yaml()?
     assert vwh_yaml.contains("kind: ValidatingWebhookConfiguration")
-    let _parsed_vwh = yaml.parse(vwh_yaml)?
+    let _parsed_vwh = yaml.Doc.parse(vwh_yaml)?
 }
 
 // ---------------------------------------------------------------------------

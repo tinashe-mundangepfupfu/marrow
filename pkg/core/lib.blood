@@ -5,4 +5,4 @@ pub fn version() -> str { "0.6.0" }
 
 /// Returns the Blood version that this release of Marrow is built and tested with. It is the
 /// `toolchain` in workspace.blood.
-pub fn blood_version() -> str { "0.0.28" }
+pub fn blood_version() -> str { "0.0.30" }

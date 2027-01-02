@@ -6,14 +6,17 @@ Package {
         Dep { name: "marrow_webhook", caps: [] }
         Dep { name: "marrow_webhook_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    // Blood shows no warnings of a C build. scripts/test-webhook-tls.sh makes them errors.
     ffi: Ffi {
         symbols: ["marrow_whtls_*"]
-        linux: Link {
-            c_sources: ["c/marrow_whtls.c"]
-            // Blood shows no warnings of a C build. scripts/test-webhook-tls.sh makes them errors.
-            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-D_FORTIFY_SOURCE=2", "-Wthread-safety", "-Wno-thread-safety-precise"]
-            libs: ["ssl", "crypto"]
-            ld_flags: ["-pthread"]
-        }
+        links: [
+            Link {
+                target: "linux"
+                c_sources: ["c/marrow_whtls.c"]
+                c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-D_FORTIFY_SOURCE=2", "-Wthread-safety", "-Wno-thread-safety-precise"]
+                libs: ["ssl", "crypto"]
+                ld_flags: ["-pthread"]
+            }
+        ]
     }
 }

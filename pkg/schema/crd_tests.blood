@@ -68,7 +68,7 @@ test "AC-108 and AC-112 CronJob CRD emits valid apiextensions.k8s.io/v1 YAML and
     assert !yaml_text.contains("deprecated:")
     assert !yaml_text.contains("deprecationWarning:")
 
-    let doc = yaml.parse(yaml_text)?
+    let doc = yaml.Doc.parse(yaml_text)?
     let .Some(root) = doc.root_id() else { assert false; return }
 
     let .Some(api_ver) = doc.get(root, "apiVersion") else { assert false; return }
@@ -194,7 +194,7 @@ test "Multi-version deprecated Cluster-scoped CRD omits unused optional fields" 
     assert !yaml_text.contains("categories:")
     assert !yaml_text.contains("subresources:")
 
-    let doc = yaml.parse(yaml_text)?
+    let doc = yaml.Doc.parse(yaml_text)?
     let .Some(root) = doc.root_id() else { assert false; return }
     let .Some(spec) = doc.get(root, "spec") else { assert false; return }
     let .Some(scope) = doc.get(spec, "scope") else { assert false; return }

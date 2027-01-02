@@ -21,7 +21,7 @@ test "FR-505 ValidatingConfigSpec and MutatingConfigSpec emit deterministic admi
     assert !val_yaml.ends_with("\n\n")
 
     // Verify valid YAML via pkg/yaml test_dep
-    let doc = yaml.parse(val_yaml)?
+    let doc = yaml.Doc.parse(val_yaml)?
     let .Some(root) = doc.root_id() else { assert false; return }
     let .Some(api_ver) = doc.get(root, "apiVersion") else { assert false; return }
     let .Some(kind) = doc.get(root, "kind") else { assert false; return }
@@ -61,7 +61,7 @@ test "FR-505 ValidatingConfigSpec and MutatingConfigSpec emit deterministic admi
         .webhook(move mut_ep)
 
     let mut_yaml = mut_cfg.to_yaml()?
-    let mdoc = yaml.parse(mut_yaml)?
+    let mdoc = yaml.Doc.parse(mut_yaml)?
     let .Some(mroot) = mdoc.root_id() else { assert false; return }
     let .Some(mkind) = mdoc.get(mroot, "kind") else { assert false; return }
     assert mdoc.as_str(mkind) == .Some("MutatingWebhookConfiguration")

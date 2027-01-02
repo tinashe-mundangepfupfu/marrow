@@ -18,7 +18,7 @@ priv layer FakeProcessOk: std.sys.Process {
         if cmd.program == "blood" && cmd.args.len() > 0 && cmd.args[0] == "--version" {
             return std.sys.Output {
                 status: .Code { code: 0 },
-                stdout: "blood 0.0.28 (#test)\n",
+                stdout: "blood 0.0.30 (#test)\n",
                 stderr: "",
                 timed_out: false,
                 elapsed_ms: 1,
@@ -132,7 +132,7 @@ test "cli_parses_all_subcommands_and_flags" {
     let c_init = cli.parse_versioned<Command>(
         "marrow",
         marrow.core.version(),
-        ["init", "--domain", "example.io", "--name", "demo-op", "--dir", "/ws", "--toolchain", "0.0.28"],
+        ["init", "--domain", "example.io", "--name", "demo-op", "--dir", "/ws", "--toolchain", "0.0.30"],
     ) catch {
         u => {
             std.test.fail_msg("init parse failed: ${cli.show(move u)}")
@@ -143,7 +143,7 @@ test "cli_parses_all_subcommands_and_flags" {
         domain: "example.io",
         name: "demo-op",
         dir: "/ws",
-        toolchain: "0.0.28",
+        toolchain: "0.0.30",
         force: false,
     })
 
@@ -310,7 +310,7 @@ test "end_to_end_init_create_gen_drift_and_doctor_in_memfs" {
         assert_true(out1.contains("Initialized Marrow operator 'demo-op'"))
 
         let ws_blood = must_read_text("/ws/workspace.blood")
-        assert_true(ws_blood.contains("toolchain: \"0.0.28\""))
+        assert_true(ws_blood.contains("toolchain: \"0.0.30\""))
         assert_true(ws_blood.contains("\"pkg/reconciler\""))
         assert_true(ws_blood.contains("\"cmd/manager\""))
         assert_true(ws_blood.contains("\"cmd/manifests\""))
@@ -466,7 +466,7 @@ test "doctor_catches_non_empty_caps_and_duplicate_toolchain_pin" {
 
         must_write_text(
             "/ws/pkg/reconciler/package.blood",
-            "Package {\n    name: \"audit_op_reconciler\"\n    toolchain: \"0.0.28\"\n    caps: []\n}\n",
+            "Package {\n    name: \"audit_op_reconciler\"\n    toolchain: \"0.0.30\"\n    caps: []\n}\n",
         )
         let (c_dup, out_dup, _) = run_with_args(["doctor", "--dir", "/ws"])
         assert_true(c_dup == 1)
@@ -482,7 +482,7 @@ test "doctor_allows_http_host_adapter_packages_while_checking_pure_packages" {
         std.sys.Fs.make_dir_all("/repo/cmd/marrow") catch { err => std.test.fail_msg("mkdir marrow: ${err.kind.message()}") }
         must_write_text(
             "/repo/workspace.blood",
-            "Workspace {\n    members: [\"pkg/core\", \"pkg/kube_http\", \"cmd/marrow\"]\n    toolchain: \"0.0.28\"\n}\n",
+            "Workspace {\n    members: [\"pkg/core\", \"pkg/kube_http\", \"cmd/marrow\"]\n    toolchain: \"0.0.30\"\n}\n",
         )
         must_write_text("/repo/pkg/core/package.blood", "Package {\n    name: \"marrow_core\"\n    caps: []\n}\n")
         must_write_text(
@@ -588,7 +588,7 @@ test "doctor_classifies_binary_entry_and_manager_packages_vs_strict_pure_librari
 
         must_write_text(
             "/repo/workspace.blood",
-            "Workspace {\n    members: [\"pkg/core\", \"pkg/cron\", \"pkg/kube_ffitls\", \"examples/cronjob\", \"examples/cronjob_manager\", \"examples/custom_bin\"]\n    toolchain: \"0.0.28\"\n}\n",
+            "Workspace {\n    members: [\"pkg/core\", \"pkg/cron\", \"pkg/kube_ffitls\", \"examples/cronjob\", \"examples/cronjob_manager\", \"examples/custom_bin\"]\n    toolchain: \"0.0.30\"\n}\n",
         )
         must_write_text("/repo/pkg/core/package.blood", "Package {\n    name: \"marrow_core\"\n    caps: []\n}\n")
         must_write_text("/repo/pkg/cron/package.blood", "Package {\n    name: \"marrow_cron\"\n    caps: []\n}\n")
@@ -1065,6 +1065,7 @@ test "examples_and_repository_files_match_the_templates" {
         assert_rendered("examples/cronjob_webhook/main.blood", render_webhook_main(cronjob_webhook()))
         assert_rendered("examples/cronjob_webhook/package.blood", render_webhook_package(cronjob_webhook()))
 
+        assert_true(marrow.core.blood_version() == DEFAULT_TOOLCHAIN)
         let generated = render_dockerfile("demo_op", DEFAULT_TOOLCHAIN, true).split("RUN blood build")[0].clone()
         std.test.assert_msg(must_read_text("Dockerfile").starts_with(generated), "Dockerfile and DOCKERFILE_TEMPLATE differ")
         let rendered = render_workspace_blood(project_config_new("demo-op", "example.io", DEFAULT_TOOLCHAIN))

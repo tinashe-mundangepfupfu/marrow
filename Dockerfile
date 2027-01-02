@@ -4,10 +4,10 @@ RUN sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources 
         ca-certificates clang curl dpkg-dev git libc6-dev libcurl4-openssl-dev libnghttp2-dev libssl-dev make
 ARG TARGETARCH
 RUN set -eu; case "$TARGETARCH" in \
-    amd64) arch=x86_64; digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;; \
-    arm64) arch=arm64; digest=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;; \
+    amd64) arch=x86_64; digest=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab ;; \
+    arm64) arch=arm64; digest=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387 ;; \
     *) exit 1 ;; esac; \
-    curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-$arch.tar.gz" -o /tmp/blood.tar.gz; \
+    curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-$arch.tar.gz" -o /tmp/blood.tar.gz; \
     echo "$digest  /tmp/blood.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/blood.tar.gz -C /usr/local/bin
 

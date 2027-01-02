@@ -78,7 +78,7 @@ test "AC-110 ClusterRoleSpec, RoleSpec, and multi-document YAML round-trip via p
     assert cr_yaml.ends_with("\n")
     assert !cr_yaml.contains("resourceNames:")
 
-    let cr_doc = yaml.parse(cr_yaml)?
+    let cr_doc = yaml.Doc.parse(cr_yaml)?
     let .Some(cr_root) = cr_doc.root_id() else { assert false; return }
     let .Some(cr_api) = cr_doc.get(cr_root, "apiVersion") else { assert false; return }
     let .Some(cr_kind) = cr_doc.get(cr_root, "kind") else { assert false; return }
@@ -102,7 +102,7 @@ test "AC-110 ClusterRoleSpec, RoleSpec, and multi-document YAML round-trip via p
         .rules([PolicyRule.new([""], ["configmaps"], [.All])])
 
     let role_yaml = role.to_yaml()?
-    let role_doc = yaml.parse(role_yaml)?
+    let role_doc = yaml.Doc.parse(role_yaml)?
     let .Some(r_root) = role_doc.root_id() else { assert false; return }
     let .Some(r_kind) = role_doc.get(r_root, "kind") else { assert false; return }
     assert role_doc.as_str(r_kind) == .Some("Role")
@@ -127,7 +127,7 @@ test "AC-110 ClusterRoleSpec, RoleSpec, and multi-document YAML round-trip via p
     // Multi-document bundle: CRD + ClusterRole + Role
     let crd_yaml = crd.to_yaml()?
     let bundle = join_yaml_documents([crd_yaml, cr_yaml, role_yaml])
-    let parsed_all = yaml.parse_all(bundle)?
+    let parsed_all = yaml.Doc.parse(bundle, yaml.Options { documents: .Stream })?
     assert parsed_all.doc_count() == 3
 
     let .Some(d0) = parsed_all.doc_root(0) else { assert false; return }

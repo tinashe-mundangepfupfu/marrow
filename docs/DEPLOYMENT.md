@@ -4,7 +4,7 @@ This pre-alpha example manages `batch.example.io/v1` CronJobs. It creates native
 
 ## Try it locally
 
-Use Blood 0.0.28, Clang 16+, libcurl headers, Python 3, GNU Make, Docker with BuildKit, kubectl with Kustomize, kind and Helm. See the [build instructions](../README.md#quickstart). Run commands from the repository root.
+Use Blood 0.0.30, Clang 16+ on x86-64 or Clang 18+ (Apple Clang 17+) on ARM64, libcurl headers, Python 3, GNU Make, Docker with BuildKit, kubectl with Kustomize, kind and Helm. See the [build instructions](../README.md#quickstart). Run commands from the repository root.
 
 ```sh
 blood pkg fetch
