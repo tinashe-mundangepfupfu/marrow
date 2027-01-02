@@ -494,14 +494,12 @@ priv fn run_scripted_informer(
     defer StoreReader.close(move reader)
     let script = api_script_new(lists, watches)
     defer api_script_close(move script)
-    let logs = log_capture_new()
-    defer log_capture_close(move logs)
     let ended_ok = false
     let stop_ns = 0u64
     let cancel_src = std.tasks.CancelSource.new()
     defer cancel_src.close()
     let cancel_tok = cancel_src.token()
-    provide { CaptureLog(logs), marrow.kube.Api.Memory(cluster), ScriptedReads(script) } {
+    let warnings = provide { std.Log.Sim, marrow.kube.Api.Memory(cluster), ScriptedReads(script) } {
         scope {
             let runner = fork {
                 let inf = Informer.new<TestWidget>(
@@ -521,6 +519,7 @@ priv fn run_scripted_informer(
             stop_ns = std.sys.Clock.now() - asked_ns
             let _ = created?
         }
+        logged_messages(.Warn)
     }
     script.state.with_mutex { mut st =>
         ScriptedRun {
@@ -530,7 +529,7 @@ priv fn run_scripted_informer(
             list_ns: st.list_ns.clone(),
             watch_ns: st.watch_ns.clone(),
             continue_tokens: st.continue_tokens.clone(),
-            warnings: logs.state.with_mutex { mut l => l.warn_msgs.clone() },
+            warnings: warnings.clone(),
             stop_ns: stop_ns,
         }
     }

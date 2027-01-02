@@ -120,14 +120,12 @@ test "EventRecorder.Live lets the server name events, so instances do not collid
 
         let cluster = make_event_cluster()
         defer marrow.kube.MemoryCluster.close(move cluster)
-        let logs = log_capture_new()
-        defer log_capture_close(move logs)
-        provide { marrow.kube.Api.Memory(cluster), CaptureLog(logs) } {
+        provide { marrow.kube.Api.Memory(cluster), std.Log.Sim } {
             provide { EventRecorder.Live("pod-a") } { EventRecorder.record(event) }
             provide { EventRecorder.Live("pod-b") } { EventRecorder.record(event) }
+            assert logged_messages(.Warn).is_empty()
         }
         assert stored_events(cluster)? == 2
-        assert logs.state.with_mutex { mut st => st.warn_msgs.len() } == 0
     }
 }
 
@@ -136,19 +134,17 @@ test "EventRecorder.Live logs one warning when an event is rejected" {
         let _ = std.sys.Clock.now()
         let cluster = make_event_cluster()
         defer marrow.kube.MemoryCluster.close(move cluster)
-        let logs = log_capture_new()
-        defer log_capture_close(move logs)
         provide {
             marrow.kube.Api.Memory(cluster),
             marrow.kube.Api.Faults(marrow.kube.FaultPlan.new().on_op(.Create, 1, .Forbidden403)),
-            CaptureLog(logs),
+            std.Log.Sim,
             EventRecorder.Live("ctrl"),
         } {
             record_warning(make_widget("default", "alpha", "img:1", 1), "Denied", "no")
+            let warnings = logged_messages(.Warn)
+            assert warnings.len() == 1
+            assert warnings[0] == "event not recorded"
         }
         assert stored_events(cluster)? == 0
-        let warnings = logs.state.with_mutex { mut st => st.warn_msgs.clone() }
-        assert warnings.len() == 1
-        assert warnings[0] == "event not recorded"
     }
 }
