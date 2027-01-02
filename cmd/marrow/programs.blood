@@ -3,8 +3,8 @@ namespace marrow.cli
 // The programs and the image that `marrow create` writes. The CronJob example is rendered from the
 // same templates, and a test compares them, so change a template and the example together.
 
-priv const AMD64_DIGEST: str = "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
-priv const ARM64_DIGEST: str = "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
+priv const AMD64_DIGEST: str = "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
+priv const ARM64_DIGEST: str = "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387"
 
 priv const MANAGER_TEMPLATE: str = r#"namespace @NAMESPACE@
 

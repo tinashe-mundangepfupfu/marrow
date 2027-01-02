@@ -1,82 +1,11 @@
 namespace marrow.ctrl
 
-priv struct CaptureLogState {
-    debug_msgs: Vec<str>,
-    warn_msgs: Vec<str>,
-    span_names: Vec<str>,
-    span_statuses: Vec<std.log.SpanStatus>,
-    next_span_id: u64,
-}
-
-priv struct LogCapture {
-    state: std.sync.Shared<std.sync.Mutex<CaptureLogState>>,
-}
-
-priv fn log_capture_new() -> LogCapture {
-    LogCapture {
-        state: std.sync.Shared.new_mutex<CaptureLogState>(CaptureLogState {
-            debug_msgs: [],
-            warn_msgs: [],
-            span_names: [],
-            span_statuses: [],
-            next_span_id: 1,
-        }),
+priv fn logged_messages(level: std.log.Level) -> Vec<str> needs { std.sim.Log } {
+    let messages: Vec<str> = []
+    for event in std.sim.Log.events() {
+        if event.level == level { messages.push(event.msg.clone()) }
     }
-}
-
-priv fn log_capture_close(move c: LogCapture) {
-    let LogCapture { state } = move c
-    std.sync.Shared.release_mutex(move state)
-}
-
-priv layer CaptureLog(cap: LogCapture): std.Log {
-    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
-
-    fn emit(
-        level: std.log.Level,
-        _target: str,
-        _ctx: Option<std.log.SpanContext>,
-        msg: str,
-        _fields: [std.log.Field],
-    ) {
-        cap.state.with_mutex { mut st =>
-            match level {
-                .Debug => st.debug_msgs.push(msg.clone())
-                .Warn => st.warn_msgs.push(msg.clone())
-                _ => {}
-            }
-        }
-    }
-
-    fn begin_span(
-        _level: std.log.Level,
-        _target: str,
-        _parent: Option<std.log.SpanContext>,
-        name: str,
-        _fields: [std.log.Field],
-    ) -> Option<std.log.SpanOpen> {
-        let id = cap.state.with_mutex { mut st =>
-            st.span_names.push(name.clone())
-            let cur = st.next_span_id
-            st.next_span_id += 1
-            cur
-        }
-        let .Some(tid) = std.log.TraceId.from_u64s(1, id) else { return .None }
-        let .Some(sid) = std.log.SpanId.from_u64(id) else { return .None }
-        let ctx = std.log.SpanContext { trace_id: tid, span_id: sid, flags: 1u8 }
-        .Some(std.log.SpanOpen.new(ctx, .None, 0u64))
-    }
-
-    fn end_span(
-        move open: std.log.SpanOpen,
-        status: std.log.SpanStatus,
-        _fields: [std.log.Field],
-    ) {
-        let _ = open.into_parts()
-        cap.state.with_mutex { mut st =>
-            st.span_statuses.push(status)
-        }
-    }
+    messages
 }
 
 test "AC-309 flat middleware stack recovers from 503/429, logs, and traces" {
@@ -96,14 +25,11 @@ test "AC-309 flat middleware stack recovers from 503/429, logs, and traces" {
             .on_op(.Get, 1, .ServiceUnavailable503 { retry_after_seconds: .Some(1) })
             .on_op(.Get, 2, .TooManyRequests429 { retry_after_seconds: 2 })
 
-        let cap = log_capture_new()
-        defer log_capture_close(move cap)
-
         let retry_cfg = RetryConfig.new(3)
 
         // Single flat provide block stacking Memory -> Faults -> ApiRetry -> ApiLog -> ApiTrace!
         provide {
-            CaptureLog(cap),
+            std.Log.Sim,
             marrow.kube.Api.Memory(cluster),
             marrow.kube.Api.Faults(faults),
             ApiRetry(retry_cfg),
@@ -124,19 +50,16 @@ test "AC-309 flat middleware stack recovers from 503/429, logs, and traces" {
             )?
             assert created.metadata.name == "w2"
             marrow.kube.delete<TestWidget>("default", "w2", marrow.kube.DeleteOptions.new())?
-        }
 
-        // Verify ApiLog emitted debug (3 successes) + warn (1 error) and ApiTrace opened 4 spans
-        cap.state.with_mutex { mut st =>
-            assert st.debug_msgs.len() == 3
-            assert st.warn_msgs.len() == 1
-            assert st.span_names.len() == 4
-            assert st.span_names[0] == "kube.get"
-            assert st.span_names[1] == "kube.get"
-            assert st.span_names[2] == "kube.create"
-            assert st.span_names[3] == "kube.delete"
-            assert st.span_statuses.len() == 4
-            assert st.span_statuses[1] == std.log.SpanStatus.Error
+            assert logged_messages(.Debug).len() == 3
+            assert logged_messages(.Warn).len() == 1
+            let spans = std.sim.Log.spans()
+            assert spans.len() == 4
+            assert spans[0].msg == "kube.get"
+            assert spans[1].msg == "kube.get"
+            assert spans[2].msg == "kube.create"
+            assert spans[3].msg == "kube.delete"
+            assert spans[1].status == std.log.SpanStatus.Error
         }
     }
 }
@@ -173,12 +96,10 @@ test "ApiRetry respects max_attempts, skips non-retryable 404/422, and optionall
         assert tracker.count() == 3
 
         // 2. Does NOT retry 404 or 422 (only 1 attempt made)
-        let attempts = log_capture_new()
-        defer log_capture_close(move attempts)
         let del_w = w.clone()
         del_w.metadata = del_w.metadata.with_finalizer("marrow.io/keep")
         provide {
-            CaptureLog(attempts),
+            std.Log.Sim,
             marrow.kube.Api.Memory(cluster),
             ApiLog,
             ApiRetry(RetryConfig.new(4)),
@@ -198,9 +119,10 @@ test "ApiRetry respects max_attempts, skips non-retryable 404/422, and optionall
             let r_nf = try marrow.kube.get<TestWidget>("default", "missing")
             let .Err(e_nf) = r_nf else { assert false; return }
             assert e_nf.is_not_found()
+
+            // ApiLog sees one failed attempt for each of the 422 and 404 responses.
+            assert logged_messages(.Warn).len() == 2
         }
-        // The log below ApiRetry sees one failed attempt for the 422 and one for the 404.
-        assert attempts.state.with_mutex { mut st => st.warn_msgs.len() } == 2
 
         // 3. 409 Conflict retried ONLY when retry_conflicts == true
         let conflict_once = marrow.kube.FaultPlan.new().on_op(.Get, 1, .Conflict409)

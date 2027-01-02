@@ -8,9 +8,8 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["marrow_tls_*"]
-        common: Link {
-            c_sources: ["c/marrow_tls.c"]
-            libs: ["curl"]
-        }
+        links: [
+            Link { c_sources: ["c/marrow_tls.c"], libs: ["curl"] }
+        ]
     }
 }

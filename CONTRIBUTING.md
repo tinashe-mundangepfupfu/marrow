@@ -6,7 +6,7 @@ Thank you for contributing to Marrow! Marrow is built on strict compile-time gua
 
 ## Local Development Workflow
 
-1. Install the pinned Blood toolchain listed in [`workspace.blood`](workspace.blood) (`0.0.28`).
+1. Install the pinned Blood toolchain listed in [`workspace.blood`](workspace.blood) (`0.0.30`).
 2. Run fast inner-loop tests on the package you are editing:
    ```sh
    blood test pkg/core
@@ -65,7 +65,7 @@ Every pull request must uphold these invariants:
 
 ## Security & Pre-Alpha TLS Note
 
-Blood `0.0.28`'s `pkg/tls`, its AWS-LC binding `tls.awslc` and `pkg/http/tls` are unaudited pre-alpha. Do not expose `pkg/tls` internals in public Marrow APIs; TLS clients implement `marrow.kube.http.FfiTlsDriver` (`pkg/kube_http/ffitls.blood`), as `LibcurlDriver` and `AwsLcDriver` do. A program can provide `AwsLcDriver` only directly in `main`, and its package has to list `tls.awslc`.
+Blood `0.0.30`'s `pkg/tls`, its AWS-LC binding `tls.awslc` and `pkg/http/tls` are unaudited pre-alpha. Do not expose `pkg/tls` internals in public Marrow APIs; TLS clients implement `marrow.kube.http.FfiTlsDriver` (`pkg/kube_http/ffitls.blood`), as `LibcurlDriver` and `AwsLcDriver` do. A program can provide `AwsLcDriver` only directly in `main`, and its package has to list `tls.awslc`.
 
 ## CI and release integrity
 

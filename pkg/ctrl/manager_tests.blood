@@ -563,23 +563,21 @@ priv fn lead_with_denied_requests(
     defer MetricsRegistry.close(move metrics)
     let calls = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move calls)
-    let logs = log_capture_new()
-    defer log_capture_close(move logs)
     let cancel_src = std.tasks.CancelSource.new()
     defer cancel_src.close()
     let started_ns = 0u64
     let config = ManagerConfig.new("denied").with_leader_election(lease)
-    let outcome = provide {
+    provide {
         marrow.kube.Api.Memory(cluster),
         DeniedLeaseRequests(calls, allow_first, denied),
-        CaptureLog(logs),
+        std.Log.Sim,
     } {
-        run_managed(config, probes, metrics, cancel_src.token()) { workload =>
+        let outcome = run_managed(config, probes, metrics, cancel_src.token()) { workload =>
             started_ns = std.sys.Clock.now()
             let _ = workload.wait_timeout(lead_secs * 1_000_000_000u64)
         }?
+        (outcome, started_ns, logged_messages(.Warn))
     }
-    (outcome, started_ns, logs.state.with_mutex { mut st => st.warn_msgs.clone() })
 }
 
 test "A standby keeps trying through 401 and 403 and logs each failure" {

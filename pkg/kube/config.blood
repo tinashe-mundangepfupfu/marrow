@@ -212,7 +212,7 @@ priv fn validate_server_url(url: str) fails { ConfigError } {
 /// `client-certificate-data`, `client-key-data`) and records file-based credential paths for
 /// downstream host loaders.
 pub fn parse_kubeconfig(yaml_text: str, context_override: Option<str>) -> ClusterConfig fails { ConfigError } {
-    let doc = yaml.parse(yaml_text) catch {
+    let doc = yaml.Doc.parse(yaml_text) catch {
         err => fail ConfigError.InvalidYaml { detail: std.text.show(err) }
     }
     let .Some(raw_root) = doc.root_id() else {

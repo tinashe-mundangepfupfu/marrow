@@ -9,7 +9,7 @@ priv fn assert_yaml_str_roundtrip(input: str, expect_quoted: bool) fails { yaml.
     } else {
         assert !text.starts_with("val: \"")
     }
-    let doc = yaml.parse(text)?
+    let doc = yaml.Doc.parse(text)?
     let .Some(root) = doc.root_id() else { assert false; return }
     let .Some(node) = doc.get(root, "val") else { assert false; return }
     assert doc.as_str(node) == .Some(input.clone())
@@ -103,7 +103,7 @@ test "JSON validation and JSON-to-YAML rendering round-trip via pkg/yaml" {
     write_json_enum_yaml(mut out, 0, "enumVals", ["\"Allow\"", "\"True\"", "42", "{\"k\": true}"], "p")?
 
     let text = out.to_str()?
-    let doc = yaml.parse(text)?
+    let doc = yaml.Doc.parse(text)?
     let .Some(root) = doc.root_id() else { assert false; return }
 
     let .Some(n_str) = doc.get(root, "defStr") else { assert false; return }
@@ -147,7 +147,7 @@ test "join_yaml_documents handles empty inputs and joins multi-doc YAML" {
     assert join_yaml_documents(["", "a: 1", "", "b: 2\n"]) == "a: 1\n---\nb: 2\n"
 
     let multi = join_yaml_documents(["kind: First\n", "kind: Second\n"])
-    let parsed = yaml.parse_all(multi)?
+    let parsed = yaml.Doc.parse(multi, yaml.Options { documents: .Stream })?
     assert parsed.doc_count() == 2
     let .Some(r0) = parsed.doc_root(0) else { assert false; return }
     let .Some(r1) = parsed.doc_root(1) else { assert false; return }

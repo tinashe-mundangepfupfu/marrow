@@ -69,7 +69,7 @@ test "Schema constructors and fluent builders populate all OpenAPI v3 fields" {
     let out = std.bytes.Bytes.with_capacity(512)
     write_schema_yaml(mut out, s, 0, "schema", 0)?
     let yaml_text = out.to_str()?
-    let doc = yaml.parse(yaml_text)?
+    let doc = yaml.Doc.parse(yaml_text)?
     let .Some(root) = doc.root_id() else { assert false; return }
     let .Some(props) = doc.get(root, "properties") else { assert false; return }
     let .Some(port) = doc.get(props, "port") else { assert false; return }

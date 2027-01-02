@@ -26,19 +26,17 @@ priv fn run_workers_after_status_fault(
     defer MetricsRegistry.close(move metrics)
     let state = widget_handler_state_new(.None, false, false)
     defer widget_handler_state_close(move state)
-    let logs = log_capture_new()
-    defer log_capture_close(move logs)
     let cfg = ControllerConfig.new("recovery").with_queue_config(RateLimiterConfig.fast_for_tests())
     let ctrl = Controller.new<TestWidget>(cfg).with_metrics(metrics)
     defer Controller.close(move ctrl)
     ctrl.enqueue(marrow.core.NamespacedName.new("default", "app"))
 
-    provide {
+    let warnings = provide {
         marrow.kube.Api.Memory(cluster),
         marrow.kube.Api.Faults(marrow.kube.FaultPlan.new().on_op(.UpdateStatus, 1, kind)),
         EventRecorder.Memory(events),
         WidgetReconcileHandler(state),
-        CaptureLog(logs),
+        std.Log.Sim,
     } {
         let cancel_src = std.tasks.CancelSource.new()
         defer cancel_src.close()
@@ -49,6 +47,7 @@ priv fn run_workers_after_status_fault(
             cancel_src.cancel()
             runner.join_ok()
         }
+        logged_messages(.Warn).len()
     }
     let converged = provide { marrow.kube.Api.Memory(cluster) } {
         marrow.kube.get<TestWidget>("default", "app")?.status.ready_replicas == 3
@@ -56,7 +55,7 @@ priv fn run_workers_after_status_fault(
     RecoveryRun {
         applies: state.apply_calls.with { a => a.load(std.sync.Ordering.SeqCst) },
         errors: reconciles(metrics, "recovery", "error"),
-        warnings: logs.state.with_mutex { mut st => st.warn_msgs.len() },
+        warnings: warnings,
         converged: converged,
     }
 }

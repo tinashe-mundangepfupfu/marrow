@@ -1,7 +1,7 @@
 # Marrow — Product Requirements Document (PRD)
 
 > **Version:** 1.4 (Phases 1–6 Implemented — Final QA Exit Gate Audit)  
-> **Target Toolchain:** Blood `0.0.28` (pinned in root `workspace.blood`)  
+> **Target Toolchain:** Blood `0.0.30` (pinned in root `workspace.blood`)\
 > **Architecture Source:** [`PLAN.md`](../PLAN.md)  
 > **Phase 2 Detailed Spec:** [`PHASE2_REQUIREMENTS.md`](./PHASE2_REQUIREMENTS.md) (Signed Off)  
 > **Phase 3 Detailed Spec:** [`PHASE3_REQUIREMENTS.md`](./PHASE3_REQUIREMENTS.md) (Signed Off)  
@@ -230,7 +230,7 @@ All 5 Blood `v0.0.23` product/DX decisions were verified and resolved during Pha
 
 ---
 
-## 6. Toolchain Evolution & Upgradeability Policy (`0.0.28` → `1.0`)
+## 6. Toolchain Evolution & Upgradeability Policy (`0.0.30` → `1.0`)
 
 Because Blood is pre-1.0 (`0.x`) with no backward-compatibility guarantee across minor compiler or `pkg/*` releases, Marrow treats **toolchain upgradeability as a first-class product requirement**. Upgrading Blood MUST be a localized, mechanical drill inside Marrow's internal adapters—never a breaking rewrite for downstream operator authors.
 
@@ -261,7 +261,7 @@ Before Product Owner sign-off on **Phases 2, 3, 4, 5, and 6**, **all four** stan
 |---|---|---|---|---|
 | **DEBT-001** | `namespace` is a reserved keyword in Blood (`namespace foo.bar`), so struct fields cannot be named `namespace` without raw-identifier ergonomics friction. | Structs (`NamespacedName`, `ObjectMeta`, `RoleSpec`) use idiomatic field name `ns` with `@std.Json(rename: "namespace")` and YAML `"namespace:"` emission. | `pkg/core`, `pkg/schema` | **Active (Permanent DX choice)** — keep clean `ns` field unless a future Blood release warrants revisiting; wire compatibility is 100% preserved. |
 | **DEBT-002** | `std.SecureMap.new()` requires `std.sys.Random`, which violates `caps: []` hermeticity in pure core/reconciler packages. | Wrapped behind `marrow.core.StringMap`: uses `std.SecureMap.with_key` (`StringMap.new()` deterministic seed for `caps: []` code/tests) and `StringMap.with_seed_bytes([u8; 16])` for randomized Phase 2/5 network ingress. | `pkg/core`, `pkg/kube`, `pkg/kube_http`, `pkg/webhook` | **Active (`std.crypto.SipKey` public API watch item: Closed in Phase 2)** — `StringMap.with_seed(SipKey)` removed in Phase 2; only `StringMap.with_seed_bytes([u8; 16])` is public, giving zero `std.crypto.*` public exposure. Continue monitoring `std.SecureMap` stability across Blood `0.x -> 1.0`. |
-| **DEBT-003** | Blood `pkg/yaml` (`0.1.0`) is parser/re-emitter only and does not expose a public AST builder for deterministic block-style YAML generation. | Internal deterministic YAML emitter in `pkg/schema/yaml_emit.blood` over `std.bytes.Bytes`, with `yaml.parse` round-trip verification in `pkg/schema` tests (`pkg/yaml` never appears in `pub` signatures). | `pkg/schema` | **Active** — re-evaluate if `pkg/yaml` adds a public deterministic block-YAML builder before Blood `1.0`; zero public API impact either way. |
+| **DEBT-003** | Blood `pkg/yaml` (`0.1.0`) is parser/re-emitter only and does not expose a public AST builder for deterministic block-style YAML generation. | Internal deterministic YAML emitter in `pkg/schema/yaml_emit.blood` over `std.bytes.Bytes`, with `yaml.Doc.parse` round-trip verification in `pkg/schema` tests (`pkg/yaml` never appears in `pub` signatures). | `pkg/schema` | **Active** — re-evaluate if `pkg/yaml` adds a public deterministic block-YAML builder before Blood `1.0`; zero public API impact either way. |
 | **DEBT-004** | Blood native TLS remains pre-alpha and unaudited. | Operators can provide `LibcurlDriver` with `FfiTls` for outbound Kubernetes requests and streaming watches. The private `CurlTls` service uses system libcurl. `AwsLcDriver` uses AWS-LC through Blood's `tls.awslc`, which is linked statically and also unaudited. Inbound webhook HTTPS uses system OpenSSL 3 through `marrow.webhook.tls`, Linux only, in its own binary. | `pkg/kube_http`, `pkg/kube_ffitls`, `pkg/webhook_tls` | **Closed in v0.2 (IMP-02)** for outbound transport. **Worked around** for inbound webhooks: the C code is new and has had no outside audit. Reassess both FFI dependencies after a native TLS audit. |
 | **DEBT-005** | Blood `0.0.23` native TLS lacks client certificates and configurable verification. | `build_ffitls_config` supports client certificates, custom CA bundles and explicit `insecure-skip-tls-verify`. The latter disables both peer and hostname verification. `AwsLcDriver` (Blood `0.0.28`) rejects client certificates and disabled verification: `tls.awslc` has neither. Its TLS server cannot ask for a client certificate either, so webhooks and their optional client certificates stay on OpenSSL. | `pkg/kube_http`, `pkg/kube_ffitls` | **Closed in v0.2 (IMP-02)** via libcurl. Reassess when native TLS supports equivalent configuration. |
 | **DEBT-006** | Simple generic traits pass on `0.0.23` and `0.0.25`. Trait operations still reject `needs` rows, by design as of `0.0.28`. | Modeled reconciler dispatch as `pub shareable service ReconcileHandler` with typed `handle_apply_json<T, S>` / `handle_cleanup_json<T>` bridges and pure `StatusResource` / `ObservedGeneration` / `HasConditions` traits—zero `dyn` and zero reflection. | `pkg/ctrl` | **Active** — revisit if Blood adds effect-polymorphic traits before `1.0`. |

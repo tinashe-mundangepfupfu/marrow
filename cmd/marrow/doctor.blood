@@ -536,7 +536,7 @@ priv fn run_doctor(dir: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process
                     .Fail,
                     "toolchain",
                     "workspace.blood declares an empty toolchain pin",
-                    "set toolchain: \"0.0.28\" in workspace.blood",
+                    "set toolchain: \"0.0.30\" in workspace.blood",
                 )
                 ""
             } else {
@@ -549,7 +549,7 @@ priv fn run_doctor(dir: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process
                 .Fail,
                 "toolchain",
                 "workspace.blood is missing a top-level toolchain pin",
-                "add 'toolchain: \"0.0.28\"' to workspace.blood",
+                "add 'toolchain: \"0.0.30\"' to workspace.blood",
             )
             ""
         }

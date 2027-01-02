@@ -18,9 +18,9 @@ fetch() { # file, URL, AMD64 digest, ARM64 digest
 for tool in "$@"; do
     case $tool in
         blood)
-            fetch blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-$blood_arch.tar.gz" \
-                6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b \
-                657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+            fetch blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-$blood_arch.tar.gz" \
+                634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab \
+                db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
             tar -xzf "$tools/blood.tar.gz" -C "$tools"
             "$tools/blood" --version ;;
         helm)

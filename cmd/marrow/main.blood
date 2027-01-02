@@ -267,7 +267,7 @@ priv fn validate_verify_options(
     if engine == .Vm && release {
         fail cli_error(
             "'--release' cannot be combined with '--engine vm'",
-            "Blood 0.0.28 VM-fiber/SimClock tests run under '--engine vm' without '--release'; use 'marrow verify --engine native --release' for optimized native tests",
+            "Blood 0.0.30 VM-fiber/SimClock tests run under '--engine vm' without '--release'; use 'marrow verify --engine native --release' for optimized native tests",
         )
     }
     let clean_target: Option<str> = match target {

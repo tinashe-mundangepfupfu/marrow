@@ -1,6 +1,6 @@
 Workspace {
     members: ["pkg/core", "pkg/schema", "pkg/cron", "pkg/kube", "pkg/k8s", "pkg/kube_http", "pkg/kube_ffitls", "pkg/ctrl", "pkg/ctrl_http", "pkg/verify", "pkg/webhook", "pkg/webhook_http", "pkg/webhook_tls", "cmd/marrow", "examples/cronjob", "examples/cronjob_manager", "examples/cronjob_webhook", "scripts/e2e-schemas"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
